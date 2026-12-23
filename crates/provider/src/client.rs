@@ -1,6 +1,10 @@
 //! Blocking HTTP client for invoking OpenAI-compatible, Anthropic, and Gemini endpoints.
 
-use std::{collections::BTreeMap, env, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    time::{Duration, Instant},
+};
 
 use openharness_protocol::{ChatMessage, ToolCall, ToolCallPolicy, ToolSchema, Usage};
 use reqwest::blocking::Client;
@@ -8,13 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    AnthropicLanguageModelConfig, GeminiLanguageModelConfig, OpenAiLanguageModelConfig,
-    ProviderStreamEvent, build_anthropic_payload, build_gemini_payload, build_openai_chat_payload,
-    build_openai_responses_payload, normalize_anthropic_events, normalize_anthropic_response,
+    AnthropicLanguageModelConfig, FailoverChain, GeminiLanguageModelConfig, NormalizedUsage,
+    OpenAiLanguageModelConfig, ProviderError, ProviderErrorKind, ProviderExecutionResult,
+    ProviderStreamEvent, RetryPolicy, build_anthropic_payload, build_gemini_payload,
+    build_openai_chat_payload, build_openai_responses_payload, classify_http_error,
+    extract_normalized_usage, normalize_anthropic_events, normalize_anthropic_response,
     normalize_gemini_events, normalize_openai_chat_response, normalize_openai_chat_sse_chunks,
     normalize_openai_responses_response, normalize_openai_responses_stream_events,
     normalize_provider, provider_default_base_url, provider_default_model,
-    provider_requires_api_key, summarize_http_error_body,
+    provider_requires_api_key, resilience::duration_to_ms,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -140,6 +146,15 @@ pub struct ProviderStepResponse {
     pub events: Vec<ProviderStreamEvent>,
 }
 
+pub(crate) struct SingleAttemptOutput {
+    pub response: ProviderStepResponse,
+    pub usage: NormalizedUsage,
+    pub latency_ms: u64,
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+}
+
 /// Executes one live model completion step over HTTP and returns normalized text, tool calls, and usage.
 pub fn call_provider_step(
     config: &ProviderRequestConfig,
@@ -147,7 +162,56 @@ pub fn call_provider_step(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<ProviderStepResponse, String> {
-    let provider = normalize_provider(Some(&config.provider))?;
+    call_provider_step_typed(config, system_prompt, messages, tools)
+        .map(|result| result.response)
+        .map_err(|err| err.to_string())
+}
+
+/// Executes a single typed provider request with normalized usage and latency telemetry.
+pub fn call_provider_step_typed(
+    config: &ProviderRequestConfig,
+    system_prompt: Option<&str>,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+) -> Result<ProviderExecutionResult, ProviderError> {
+    call_provider_step_with_retry(
+        config,
+        &RetryPolicy::no_retry(),
+        system_prompt,
+        messages,
+        tools,
+    )
+}
+
+/// Executes a typed provider request with bounded exponential backoff and `Retry-After` handling.
+pub fn call_provider_step_with_retry(
+    config: &ProviderRequestConfig,
+    retry_policy: &RetryPolicy,
+    system_prompt: Option<&str>,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+) -> Result<ProviderExecutionResult, ProviderError> {
+    FailoverChain::new(config.clone())
+        .with_retry_policy(retry_policy.clone())
+        .execute(system_prompt, messages, tools)
+}
+
+pub(crate) fn call_provider_step_once(
+    config: &ProviderRequestConfig,
+    system_prompt: Option<&str>,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+) -> Result<SingleAttemptOutput, ProviderError> {
+    let provider = normalize_provider(Some(&config.provider)).map_err(|err| {
+        ProviderError::new(
+            ProviderErrorKind::InvalidRequest,
+            &config.provider,
+            &config.model,
+            None,
+            Some("invalid_provider".to_string()),
+            err,
+        )
+    })?;
     let api_key = config.resolved_api_key();
     let requires_key = provider_requires_api_key(&provider).unwrap_or(true);
     let base_url = config.resolved_base_url().trim_end_matches('/').to_string();
@@ -155,16 +219,37 @@ pub fn call_provider_step(
         || base_url.starts_with("http://localhost")
         || base_url.starts_with("http://[::1]");
     if requires_key && api_key.is_none() && !is_local_endpoint {
-        return Err(format!(
-            "missing API key for provider `{provider}` (set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENHARNESS_API_KEY)"
+        return Err(ProviderError::new(
+            ProviderErrorKind::AuthenticationFailed,
+            &provider,
+            &config.model,
+            None,
+            Some("missing_api_key".to_string()),
+            format!(
+                "missing API key for provider `{provider}` (set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENHARNESS_API_KEY)"
+            ),
         ));
     }
 
+    let effective_timeout_ms = if config.timeout_ms == 0 {
+        default_timeout_ms()
+    } else {
+        config.timeout_ms
+    };
     let client = Client::builder()
-        .timeout(Duration::from_millis(config.timeout_ms.max(1_000)))
+        .timeout(Duration::from_millis(effective_timeout_ms))
         .no_proxy()
         .build()
-        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+        .map_err(|err| {
+            ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                &provider,
+                &config.model,
+                None,
+                Some("http_client_build_failed".to_string()),
+                format!("failed to build HTTP client: {err}"),
+            )
+        })?;
 
     let mut options = BTreeMap::new();
     if let Some(max_tokens) = config.max_output_tokens {
@@ -273,50 +358,132 @@ pub fn call_provider_step(
         request = request.header(&name, &value);
     }
 
-    let response = request
-        .send()
-        .map_err(|err| format!("provider HTTP request failed ({endpoint}): {err}"))?;
+    let started = Instant::now();
+    let response = request.send().map_err(|err| {
+        ProviderError::new(
+            ProviderErrorKind::TransientUpstream { status: None },
+            &provider,
+            &config.model,
+            None,
+            Some(if err.is_timeout() {
+                "request_timeout".to_string()
+            } else if err.is_connect() {
+                "connect_error".to_string()
+            } else {
+                "connection_reset_before_first_byte".to_string()
+            }),
+            format!("provider HTTP request failed ({endpoint}): {err}"),
+        )
+    })?;
+
     let status = response.status();
-    let content_type = response
-        .headers()
+    let status_code = status.as_u16();
+    let mut response_headers = BTreeMap::new();
+    for (name, value) in response.headers() {
+        if let Ok(text) = value.to_str() {
+            response_headers.insert(name.as_str().to_ascii_lowercase(), text.to_string());
+        }
+    }
+    let content_type = response_headers
         .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let raw_body = response
-        .text()
-        .map_err(|err| format!("failed to read provider response body: {err}"))?;
+        .cloned()
+        .unwrap_or_default();
+
+    let raw_body = response.text().map_err(|err| {
+        if status.is_success() {
+            ProviderError::new(
+                ProviderErrorKind::MalformedStream,
+                &provider,
+                &config.model,
+                Some(status_code),
+                Some("stream_read_interrupted".to_string()),
+                format!("provider response stream interrupted after HTTP {status_code}: {err}"),
+            )
+        } else {
+            classify_http_error(
+                &provider,
+                &config.model,
+                status_code,
+                &response_headers,
+                &format!("failed to read error body: {err}"),
+                &content_type,
+            )
+        }
+    })?;
 
     if !status.is_success() {
-        let summary = summarize_http_error_body(&raw_body, &content_type);
-        return Err(format!(
-            "provider returned HTTP {}: {summary}",
-            status.as_u16()
+        return Err(classify_http_error(
+            &provider,
+            &config.model,
+            status_code,
+            &response_headers,
+            &raw_body,
+            &content_type,
         ));
     }
 
-    let events = if content_type.contains("text/event-stream") || raw_body.starts_with("data:") {
-        let chunks = parse_sse_json_chunks(&raw_body);
-        match provider.as_str() {
+    let is_sse = content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+        || raw_body.trim_start().starts_with("data:");
+
+    let (events, usage) = if is_sse {
+        let chunks = parse_sse_json_chunks_strict(&raw_body).map_err(|err| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedStream,
+                &provider,
+                &config.model,
+                Some(status_code),
+                Some("malformed_sse_frame".to_string()),
+                err,
+            )
+        })?;
+        let events = match provider.as_str() {
             "anthropic" => normalize_anthropic_events(&chunks),
             "gemini" => normalize_gemini_events(&chunks),
             _ if config.wire_api == "responses" => {
                 normalize_openai_responses_stream_events(&chunks)
             }
             _ => normalize_openai_chat_sse_chunks(&chunks),
-        }
+        };
+        let usage = extract_normalized_usage(&provider, &config.wire_api, &chunks, true);
+        (events, usage)
     } else {
-        let parsed: Value = serde_json::from_str(&raw_body)
-            .map_err(|err| format!("invalid JSON from provider: {err}"))?;
-        match provider.as_str() {
+        let parsed: Value = serde_json::from_str(&raw_body).map_err(|err| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedStream,
+                &provider,
+                &config.model,
+                Some(status_code),
+                Some("invalid_json_body".to_string()),
+                format!("invalid JSON from provider: {err}"),
+            )
+        })?;
+        let events = match provider.as_str() {
             "anthropic" => normalize_anthropic_response(&parsed),
-            "gemini" => normalize_gemini_events(&[parsed]),
+            "gemini" => normalize_gemini_events(std::slice::from_ref(&parsed)),
             _ if config.wire_api == "responses" => normalize_openai_responses_response(&parsed),
             _ => normalize_openai_chat_response(&parsed),
-        }
+        };
+        let usage = extract_normalized_usage(
+            &provider,
+            &config.wire_api,
+            std::slice::from_ref(&parsed),
+            false,
+        );
+        (events, usage)
     };
 
-    Ok(assemble_provider_step(events))
+    let latency_ms = duration_to_ms(started.elapsed());
+    let response = assemble_provider_step(events);
+    Ok(SingleAttemptOutput {
+        response,
+        usage: usage.with_latency_ms(latency_ms),
+        latency_ms,
+        provider,
+        model: config.model.clone(),
+        base_url,
+    })
 }
 
 #[must_use]
@@ -359,20 +526,32 @@ pub fn assemble_provider_step(events: Vec<ProviderStreamEvent>) -> ProviderStepR
     }
 }
 
-fn parse_sse_json_chunks(raw: &str) -> Vec<Value> {
+fn parse_sse_json_chunks_strict(raw: &str) -> Result<Vec<Value>, String> {
     let mut chunks = Vec::new();
-    for line in raw.lines() {
+    let mut saw_done = false;
+    for (line_idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         let Some(data) = trimmed.strip_prefix("data:") else {
             continue;
         };
         let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload.is_empty() {
             continue;
         }
-        if let Ok(value) = serde_json::from_str::<Value>(payload) {
-            chunks.push(value);
+        if payload == "[DONE]" {
+            saw_done = true;
+            continue;
         }
+        let value = serde_json::from_str::<Value>(payload).map_err(|err| {
+            format!(
+                "malformed JSON in SSE data frame at line {}: {err}",
+                line_idx + 1
+            )
+        })?;
+        chunks.push(value);
     }
-    chunks
+    if chunks.is_empty() && !saw_done {
+        return Err("SSE stream contained no valid JSON frames".to_string());
+    }
+    Ok(chunks)
 }

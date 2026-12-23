@@ -11,9 +11,11 @@ use serde_json::{Map, Value, json};
 
 pub mod client;
 mod gemini;
+pub mod resilience;
 mod tool_calling;
 
 pub use client::*;
+pub use resilience::*;
 
 pub use gemini::{
     DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, GeminiLanguageModelConfig, build_gemini_payload,
