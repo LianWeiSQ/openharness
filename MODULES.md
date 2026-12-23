@@ -1,23 +1,25 @@
 # OpenHarness Modules
 
+OpenHarness is organized into 7 layered Rust crates under `crates/` with a strict acyclic dependency graph:
+
+```text
+openharness-cli  ──▶  openharness-http  ──▶  openharness-core
+                                               ├──▶ openharness-provider ──▶ openharness-protocol
+                                               ├──▶ openharness-session  ──▶ openharness-protocol
+                                               └──▶ openharness-tools    ──▶ openharness-protocol
+```
+
 | Directory | Crate | Ownership |
 | --- | --- | --- |
-| `src` | `openagent-core` | Agent loop, context, policy, profiles, and skills |
-| `src/protocol` | `openagent-protocol` | Shared serialized contracts |
-| `src/provider` | `openagent-provider` | Provider configuration and stream events |
-| `src/session` | `openagent-session` | Durable sessions, messages, parts, and trace data |
-| `src/tools` | `openagent-tools` | Tool registry, permissions, and built-in tools |
-| `src/mcp` | `openagent-mcp` | MCP configuration, discovery, and lifecycle |
-| `src/lsp` | `openagent-lsp` | Language-server discovery and queries |
-| `cli` | `openagent-cli` | `openagent` CLI |
-| `runtime/bridge-server` | `openagent-bridge-server` | Bridge protocol and server state |
-| `runtime/bridge-server-client` | `openagent-bridge-server-client` | Bridge client primitives |
-| `runtime/http` | `openagent-http-runtime` | HTTP/SSE routes and durable turn scheduler |
-| `runtime/tui` | `openagent-tui` | Terminal UI over the Bridge API |
-| `swarm` | `openagent-swarm` | Agent-agnostic runner orchestration |
-| `eval` | `openagent-eval` | Eval, replay, and benchmark contracts |
+| `crates/protocol` | `openharness-protocol` | Shared message, tool, permission (`PermissionManager`), task contract, and Sidecar SSE event types |
+| `crates/provider` | `openharness-provider` | OpenAI (Chat Completions + Responses), Anthropic, and Gemini payload builders, stream normalizers, and blocking HTTP client |
+| `crates/session` | `openharness-session` | Durable JSONL session/message/part/event ledger, artifact store (`artifacts/<id>.txt`), and durable execution lifecycle & recovery |
+| `crates/tools` | `openharness-tools` | Tool registry, governance manifest, built-in workspace tools (`read`, `write`, `edit`, `glob`, `grep`, `ls`, `bash`, `web_fetch`, `code_search`, `read_artifact`, `todoread`, `todowrite`), and MCP bridge (`mcp` module) |
+| `crates/core` | `openharness-core` | Deterministic `ContextPack`, oversized tool-output folding + pair integrity, `ExecutionGuard` (adaptive step budgets, remaining-step warnings, repeat & read-heavy loop guards, closeout verification), and unified `AgentLoop` |
+| `crates/http` | `openharness-http` | Zero-framework-bloat HTTP/SSE sidecar server (`TcpListener`), cursor-resumable SSE streams, approval gate suspension/resume, idempotent cancel, and startup turn recovery |
+| `crates/cli` | `openharness-cli` | Single `openharness` binary exposing `serve`, `run`, `doctor`, and `session` |
 
-The React/Tauri Desktop app is intentionally outside this workspace at
-`../app`. Cross-surface behavior should be implemented in a shared Rust crate
-or the Bridge API, not duplicated in the app. The local `desktop/` directory is
-legacy prototype material and is not a product ownership boundary.
+## Embedding Boundaries
+
+- **Rust library embedding**: depend on `openharness-core` (and optionally `openharness-http` to embed the sidecar server in-process via `SidecarServer::spawn`).
+- **Process sidecar embedding**: run the single `openharness serve` binary and integrate over JSON HTTP + SSE (`Last-Event-ID`).

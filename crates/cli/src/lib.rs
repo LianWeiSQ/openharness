@@ -1,0 +1,698 @@
+//! Lean single-binary CLI (`openharness`) for the OpenHarness Agent Runtime & Sidecar.
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use openharness_core::{
+    AllowAllApprovalGate, CloseoutSpec, DEFAULT_FOLD_HEAD_LINES, DEFAULT_FOLD_MAX_BYTES,
+    DEFAULT_FOLD_MAX_LINES, DEFAULT_FOLD_TAIL_LINES, DEFAULT_INSPECTION_LOOP_THRESHOLD,
+    DEFAULT_REMAINING_STEP_WARN_THRESHOLD, DEFAULT_REPEAT_CALL_THRESHOLD, DenyAllApprovalGate,
+    ExecutionGuardConfig, HttpModelDriver, TaskComplexity, ToolOutputFoldConfig, TurnConfig,
+    TurnStatus, run_agent_turn,
+};
+use openharness_http::{SidecarConfig, SidecarServer};
+use openharness_protocol::{PermissionManager, PermissionRuleset};
+use openharness_provider::{
+    ProviderRequestConfig, known_provider_ids, normalize_provider, provider_default_base_url,
+    provider_default_model, provider_requires_api_key, resolve_api_key_from_env,
+};
+use openharness_session::{FileSessionStore, Session};
+use openharness_tools::{Toolkit, mcp::load_mcp_config};
+use serde_json::{Value, json};
+
+pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
+pub const BIN_NAME: &str = "openharness";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CliOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CliOutput {
+    #[must_use]
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn err(exit_code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+#[must_use]
+pub fn run_cli(args: &[String]) -> CliOutput {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        return CliOutput::ok(root_help());
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        return CliOutput::ok(format!("{BIN_NAME} {VERSION}\n"));
+    }
+
+    match args[0].as_str() {
+        "serve" => cmd_serve(&args[1..]),
+        "run" => cmd_run(&args[1..]),
+        "doctor" => cmd_doctor(&args[1..]),
+        "session" => cmd_session(&args[1..]),
+        other => CliOutput::err(2, format!("unknown command: `{other}`\n\n{}", root_help())),
+    }
+}
+
+fn root_help() -> String {
+    format!(
+        "{BIN_NAME} {VERSION} - Embeddable Rust Agent Runtime & HTTP/SSE Sidecar\n\n\
+Usage:\n  \
+  {BIN_NAME} serve   [options]          Start HTTP/SSE Agent Runtime Sidecar\n  \
+  {BIN_NAME} run     \"<prompt>\" [opts]  Execute a single headless agent turn\n  \
+  {BIN_NAME} doctor  [--format json]    Zero-secret runtime & configuration check\n  \
+  {BIN_NAME} session <list|show|artifacts> [opts]  Inspect durable session ledger\n\n\
+Run `{BIN_NAME} <command> --help` for command-specific flags.\n"
+    )
+}
+
+fn serve_help() -> String {
+    format!(
+        "Usage: {BIN_NAME} serve [options]\n\n\
+Options:\n  \
+  --host <addr>           Bind address (default: 127.0.0.1)\n  \
+  --port <port>           Bind port (default: 8787)\n  \
+  --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --session-root <dir>    Durable session ledger directory\n  \
+  --auth-token <token>    Optional Bearer / X-OpenHarness-Token secret\n  \
+  --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n"
+    )
+}
+
+fn run_help() -> String {
+    format!(
+        "Usage: {BIN_NAME} run \"<prompt>\" [options]\n\n\
+Options:\n  \
+  --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --session-root <dir>    Durable session ledger directory\n  \
+  --session <id>          Resume or target a specific session ID\n  \
+  --provider <name>       Provider id (openai, anthropic, gemini, ...)\n  \
+  --model <id>            Model identifier\n  \
+  --base-url <url>        Override provider base URL\n  \
+  --wire-api <mode>       chat_completions | responses (default: chat_completions)\n  \
+  --complexity <tier>     quick | inspection | engineering | multi_file | benchmark\n  \
+  --max-steps <n>         Explicit step budget override\n  \
+  --require-file <path>   Required closeout deliverable file (repeatable)\n  \
+  --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n  \
+  --yes                   Approve tools matching `ask` rules automatically\n  \
+  --format <text|json>    Output format (default: text)\n"
+    )
+}
+
+fn doctor_help() -> String {
+    format!(
+        "Usage: {BIN_NAME} doctor [options]\n\n\
+Options:\n  \
+  --format <text|json>    Output format (default: text)\n  \
+  --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --mcp-config <path>     Optional MCP JSON config file to validate\n"
+    )
+}
+
+fn session_help() -> String {
+    format!(
+        "Usage: {BIN_NAME} session <list|show <id>|artifacts <id>> [options]\n\n\
+Options:\n  \
+  --session-root <dir>    Durable session ledger directory\n  \
+  --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --format <text|json>    Output format (default: text)\n"
+    )
+}
+
+fn cmd_serve(args: &[String]) -> CliOutput {
+    if has_help(args) {
+        return CliOutput::ok(serve_help());
+    }
+    let workspace = flag_value(args, "--workspace")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_workspace);
+    let mut cfg = SidecarConfig::new(&workspace);
+    if let Some(host) = flag_value(args, "--host") {
+        cfg.host = host;
+    }
+    if let Some(port_raw) = flag_value(args, "--port") {
+        match port_raw.parse::<u16>() {
+            Ok(port) => cfg.port = port,
+            Err(err) => return CliOutput::err(2, format!("invalid --port `{port_raw}`: {err}\n")),
+        }
+    }
+    if let Some(session_root) = flag_value(args, "--session-root") {
+        cfg.session_root = PathBuf::from(session_root);
+    }
+    cfg.auth_token = flag_value(args, "--auth-token").or_else(|| {
+        env::var("OPENHARNESS_SERVER_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
+    if let Some(perm) = flag_value(args, "--permission") {
+        match parse_ruleset(&perm) {
+            Some(ruleset) => cfg.permission_ruleset = ruleset,
+            None => {
+                return CliOutput::err(
+                    2,
+                    format!(
+                        "unsupported --permission `{perm}` (expected plan_only|readonly|full)\n"
+                    ),
+                );
+            }
+        }
+    }
+
+    match SidecarServer::serve_forever(cfg) {
+        Ok(()) => CliOutput::ok(""),
+        Err(err) => CliOutput::err(1, format!("sidecar server error: {err}\n")),
+    }
+}
+
+fn cmd_run(args: &[String]) -> CliOutput {
+    if has_help(args) {
+        return CliOutput::ok(run_help());
+    }
+    let prompt = positional_prompt(args);
+    if prompt.is_empty() {
+        return CliOutput::err(2, format!("missing prompt argument\n\n{}", run_help()));
+    }
+
+    let workspace = flag_value(args, "--workspace")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_workspace);
+    let session_root = flag_value(args, "--session-root")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace.join(".openharness").join("sessions"));
+    let format = flag_value(args, "--format").unwrap_or_else(|| "text".to_string());
+
+    let mut provider_cfg = ProviderRequestConfig::from_env();
+    if let Some(provider) = flag_value(args, "--provider") {
+        provider_cfg.provider = provider;
+    }
+    if let Some(model) = flag_value(args, "--model") {
+        provider_cfg.model = model;
+    }
+    if let Some(base_url) = flag_value(args, "--base-url") {
+        provider_cfg.base_url = Some(base_url);
+    }
+    if let Some(wire_api) = flag_value(args, "--wire-api") {
+        provider_cfg.wire_api = wire_api;
+    }
+
+    let complexity = match flag_value(args, "--complexity") {
+        Some(raw) => match TaskComplexity::parse(&raw) {
+            Some(tier) => tier,
+            None => {
+                return CliOutput::err(
+                    2,
+                    format!(
+                        "invalid --complexity `{raw}` (expected quick|inspection|engineering|multi_file|benchmark)\n"
+                    ),
+                );
+            }
+        },
+        None => TaskComplexity::Engineering,
+    };
+    let explicit_max_steps = match flag_value(args, "--max-steps") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(steps) => Some(steps),
+            Err(err) => {
+                return CliOutput::err(2, format!("invalid --max-steps `{raw}`: {err}\n"));
+            }
+        },
+        None => None,
+    };
+    let ruleset = match flag_value(args, "--permission") {
+        Some(raw) => match parse_ruleset(&raw) {
+            Some(r) => r,
+            None => {
+                return CliOutput::err(2, format!("invalid --permission `{raw}`\n"));
+            }
+        },
+        None => PermissionRuleset::PlanOnly,
+    };
+    let auto_approve = args.iter().any(|a| a == "--yes" || a == "-y");
+    let required_files = repeated_flag_values(args, "--require-file");
+
+    let store = FileSessionStore::new(&session_root);
+    let session_id = flag_value(args, "--session").unwrap_or_else(|| format!("sess_{}", now_ms()));
+    let mut session = store
+        .load_session(&session_id)
+        .unwrap_or_else(|_| Session::new(&session_id, &workspace));
+    let turn_id = format!("turn_{}", now_ms());
+
+    let mut turn_cfg = TurnConfig::new(&workspace, &session.id, &turn_id, &prompt);
+    turn_cfg.provider_name = provider_cfg.provider.clone();
+    turn_cfg.model_id = provider_cfg.model.clone();
+    turn_cfg.permission_ruleset = ruleset.clone();
+    turn_cfg.guard = ExecutionGuardConfig {
+        complexity,
+        explicit_max_steps,
+        closeout: CloseoutSpec {
+            required_files,
+            required_commands: Vec::new(),
+        },
+        ..ExecutionGuardConfig::default()
+    };
+    turn_cfg.fold = ToolOutputFoldConfig::default();
+
+    let toolkit = Toolkit::with_builtins();
+    let permissions = PermissionManager::from_ruleset(ruleset);
+    let mut driver = HttpModelDriver::new(provider_cfg);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut allow_gate = AllowAllApprovalGate;
+    let mut deny_gate = DenyAllApprovalGate;
+    let gate: &mut dyn openharness_core::ApprovalGate = if auto_approve {
+        &mut allow_gate
+    } else {
+        &mut deny_gate
+    };
+
+    let outcome = match run_agent_turn(
+        &turn_cfg,
+        &store,
+        &mut session,
+        permissions,
+        &toolkit,
+        &mut driver,
+        gate,
+        &cancel,
+        &mut |_| {},
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => return CliOutput::err(1, format!("turn error: {err}\n")),
+    };
+
+    let exit_code = match outcome.status {
+        TurnStatus::Completed => 0,
+        TurnStatus::Incomplete => 3,
+        TurnStatus::Cancelled => 130,
+        TurnStatus::Failed => 1,
+    };
+
+    if format == "json" {
+        let out = serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".to_string());
+        CliOutput {
+            exit_code,
+            stdout: format!("{out}\n"),
+            stderr: String::new(),
+        }
+    } else {
+        let mut stdout = String::new();
+        if !outcome.answer.is_empty() {
+            stdout.push_str(&outcome.answer);
+            if !stdout.ends_with('\n') {
+                stdout.push('\n');
+            }
+        }
+        let mut stderr = String::new();
+        if let Some(err) = &outcome.error {
+            stderr.push_str(&format!("error: {err}\n"));
+        }
+        for warn in &outcome.warnings {
+            stderr.push_str(&format!("warning [{}]: {}\n", warn.code, warn.message));
+        }
+        CliOutput {
+            exit_code,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+/// Zero-secret environment and configuration self-check (`openharness doctor`).
+#[must_use]
+pub fn build_doctor_payload(workspace: &Path, mcp_config_path: Option<&Path>) -> Value {
+    let provider_cfg = ProviderRequestConfig::from_env();
+    let provider_id =
+        normalize_provider(Some(&provider_cfg.provider)).unwrap_or_else(|_| "openai".to_string());
+    let key_configured = resolve_api_key_from_env(&provider_id).is_some();
+    let key_required = provider_requires_api_key(&provider_id).unwrap_or(true);
+    let base_url = provider_cfg
+        .base_url
+        .clone()
+        .or_else(|| provider_default_base_url(&provider_id).ok().flatten())
+        .unwrap_or_default();
+    let default_model = provider_default_model(&provider_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| provider_cfg.model.clone());
+
+    let toolkit = Toolkit::with_builtins();
+    let builtin_tools: Vec<String> = toolkit
+        .get_all_tools("local")
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+
+    let mcp_status = match mcp_config_path {
+        Some(path) => match load_mcp_config(&path.to_string_lossy()) {
+            Ok(cfg) => json!({
+                "configured": true,
+                "valid": true,
+                "server_count": cfg.servers.len(),
+                "enabled_servers": cfg.servers.iter().filter(|s| s.enabled).count(),
+            }),
+            Err(err) => json!({
+                "configured": true,
+                "valid": false,
+                "error": err,
+            }),
+        },
+        None => json!({
+            "configured": false,
+            "valid": true,
+            "server_count": 0,
+            "enabled_servers": 0,
+        }),
+    };
+
+    json!({
+        "ok": true,
+        "binary": BIN_NAME,
+        "version": VERSION,
+        "workspace": workspace.to_string_lossy(),
+        "provider": {
+            "active": provider_id,
+            "model": provider_cfg.model,
+            "default_model": default_model,
+            "base_url": base_url,
+            "wire_api": provider_cfg.wire_api,
+            "api_key_required": key_required,
+            "api_key_configured": key_configured,
+            "supported_providers": known_provider_ids(),
+        },
+        "tools": {
+            "builtin_count": builtin_tools.len(),
+            "builtins": builtin_tools,
+        },
+        "mcp": mcp_status,
+        "guard_defaults": {
+            "complexity": TaskComplexity::Engineering.as_str(),
+            "step_budgets": {
+                "quick": TaskComplexity::Quick.default_max_steps(),
+                "inspection": TaskComplexity::Inspection.default_max_steps(),
+                "engineering": TaskComplexity::Engineering.default_max_steps(),
+                "multi_file": TaskComplexity::MultiFile.default_max_steps(),
+                "benchmark": TaskComplexity::Benchmark.default_max_steps(),
+            },
+            "remaining_step_warn_threshold": DEFAULT_REMAINING_STEP_WARN_THRESHOLD,
+            "repeat_call_threshold": DEFAULT_REPEAT_CALL_THRESHOLD,
+            "inspection_loop_threshold": DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        },
+        "context_pack_defaults": {
+            "fold_max_bytes": DEFAULT_FOLD_MAX_BYTES,
+            "fold_max_lines": DEFAULT_FOLD_MAX_LINES,
+            "fold_head_lines": DEFAULT_FOLD_HEAD_LINES,
+            "fold_tail_lines": DEFAULT_FOLD_TAIL_LINES,
+        },
+    })
+}
+
+fn cmd_doctor(args: &[String]) -> CliOutput {
+    if has_help(args) {
+        return CliOutput::ok(doctor_help());
+    }
+    let workspace = flag_value(args, "--workspace")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_workspace);
+    let mcp_path = flag_value(args, "--mcp-config").map(PathBuf::from);
+    let format = flag_value(args, "--format").unwrap_or_else(|| "text".to_string());
+    let payload = build_doctor_payload(&workspace, mcp_path.as_deref());
+
+    if format == "json" {
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+        CliOutput::ok(format!("{body}\n"))
+    } else {
+        let provider = &payload["provider"];
+        let tools = &payload["tools"];
+        let guard = &payload["guard_defaults"];
+        let fold = &payload["context_pack_defaults"];
+        let mcp = &payload["mcp"];
+        let text = format!(
+            "{BIN_NAME} {VERSION}\n\
+workspace: {}\n\
+provider: {} (model={}, wire_api={}, api_key_configured={})\n\
+tools: {} built-in ({})\n\
+mcp: configured={} valid={} servers={}\n\
+guard: default_complexity={} engineering_steps={} warn_threshold={} repeat_threshold={} inspection_threshold={}\n\
+context_pack: fold_max_bytes={} fold_max_lines={}\n",
+            payload["workspace"].as_str().unwrap_or("."),
+            provider["active"].as_str().unwrap_or("openai"),
+            provider["model"].as_str().unwrap_or(""),
+            provider["wire_api"].as_str().unwrap_or(""),
+            provider["api_key_configured"].as_bool().unwrap_or(false),
+            tools["builtin_count"].as_u64().unwrap_or(0),
+            tools["builtins"]
+                .as_array()
+                .map(|arr| arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default(),
+            mcp["configured"].as_bool().unwrap_or(false),
+            mcp["valid"].as_bool().unwrap_or(true),
+            mcp["server_count"].as_u64().unwrap_or(0),
+            guard["complexity"].as_str().unwrap_or("engineering"),
+            guard["step_budgets"]["engineering"].as_u64().unwrap_or(24),
+            guard["remaining_step_warn_threshold"].as_u64().unwrap_or(2),
+            guard["repeat_call_threshold"].as_u64().unwrap_or(3),
+            guard["inspection_loop_threshold"].as_u64().unwrap_or(5),
+            fold["fold_max_bytes"].as_u64().unwrap_or(16384),
+            fold["fold_max_lines"].as_u64().unwrap_or(200),
+        );
+        CliOutput::ok(text)
+    }
+}
+
+fn cmd_session(args: &[String]) -> CliOutput {
+    if args.is_empty() || has_help(args) {
+        return CliOutput::ok(session_help());
+    }
+    let workspace = flag_value(args, "--workspace")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_workspace);
+    let session_root = flag_value(args, "--session-root")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace.join(".openharness").join("sessions"));
+    let format = flag_value(args, "--format").unwrap_or_else(|| "text".to_string());
+    let store = FileSessionStore::new(&session_root);
+
+    match args[0].as_str() {
+        "list" => {
+            let mut items = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&session_root) {
+                for entry in entries.flatten() {
+                    if !entry.path().is_dir() {
+                        continue;
+                    }
+                    let id = entry.file_name().to_string_lossy().to_string();
+                    if id.starts_with('.') {
+                        continue;
+                    }
+                    if let Ok(session) = store.load_session(&id) {
+                        items.push(json!({
+                            "session_id": session.id,
+                            "status": format!("{:?}", session.status).to_ascii_lowercase(),
+                            "message_count": session.messages.len(),
+                        }));
+                    }
+                }
+            }
+            items.sort_by(|a, b| {
+                b["updated_at_ms"]
+                    .as_u64()
+                    .cmp(&a["updated_at_ms"].as_u64())
+            });
+            if format == "json" {
+                let out = serde_json::to_string_pretty(&json!({"sessions": items}))
+                    .unwrap_or_else(|_| "{}".to_string());
+                CliOutput::ok(format!("{out}\n"))
+            } else if items.is_empty() {
+                CliOutput::ok("No sessions found.\n")
+            } else {
+                let mut out = String::new();
+                for item in items {
+                    out.push_str(&format!(
+                        "{}\tstatus={}\tmessages={}\n",
+                        item["session_id"].as_str().unwrap_or(""),
+                        item["status"].as_str().unwrap_or(""),
+                        item["message_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+                CliOutput::ok(out)
+            }
+        }
+        "show" => {
+            let Some(session_id) = args.get(1).filter(|s| !s.starts_with('-')) else {
+                return CliOutput::err(2, "usage: openharness session show <session_id>\n");
+            };
+            match store.load_session(session_id) {
+                Ok(session) => {
+                    let payload = json!({
+                        "session_id": session.id,
+                        "workspace": session.directory.to_string_lossy(),
+                        "messages": session.messages,
+                        "metadata": session.metadata,
+                    });
+                    if format == "json" {
+                        let out = serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        CliOutput::ok(format!("{out}\n"))
+                    } else {
+                        let mut out = format!(
+                            "session: {} (messages={})\n",
+                            session.id,
+                            session.messages.len()
+                        );
+                        for msg in &session.messages {
+                            out.push_str(&format!("[{:?}] {}\n", msg.role, msg.content));
+                        }
+                        CliOutput::ok(out)
+                    }
+                }
+                Err(err) => CliOutput::err(1, format!("session not found ({session_id}): {err}\n")),
+            }
+        }
+        "artifacts" => {
+            let Some(session_id) = args.get(1).filter(|s| !s.starts_with('-')) else {
+                return CliOutput::err(2, "usage: openharness session artifacts <session_id>\n");
+            };
+            match store.list_artifacts(session_id) {
+                Ok(records) => {
+                    if format == "json" {
+                        let out = serde_json::to_string_pretty(&json!({"artifacts": records}))
+                            .unwrap_or_else(|_| "{}".to_string());
+                        CliOutput::ok(format!("{out}\n"))
+                    } else if records.is_empty() {
+                        CliOutput::ok("No folded artifacts for this session.\n")
+                    } else {
+                        let mut out = String::new();
+                        for rec in records {
+                            out.push_str(&format!(
+                                "{}\ttool={}\tbytes={}\tlines={}\n",
+                                rec.artifact_id, rec.tool_name, rec.bytes, rec.lines
+                            ));
+                        }
+                        CliOutput::ok(out)
+                    }
+                }
+                Err(err) => CliOutput::err(1, format!("failed to list artifacts: {err}\n")),
+            }
+        }
+        other => CliOutput::err(
+            2,
+            format!(
+                "unknown session subcommand: `{other}`\n\n{}",
+                session_help()
+            ),
+        ),
+    }
+}
+
+fn has_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn repeated_flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag
+            && let Some(val) = args.get(i + 1)
+        {
+            values.push(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            values.push(rest.to_string());
+        }
+        i += 1;
+    }
+    values
+}
+
+fn positional_prompt(args: &[String]) -> String {
+    let value_flags = [
+        "--workspace",
+        "--session-root",
+        "--session",
+        "--provider",
+        "--model",
+        "--base-url",
+        "--wire-api",
+        "--complexity",
+        "--max-steps",
+        "--require-file",
+        "--permission",
+        "--format",
+    ];
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if value_flags.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        positionals.push(arg.as_str());
+        i += 1;
+    }
+    positionals.join(" ")
+}
+
+fn parse_ruleset(raw: &str) -> Option<PermissionRuleset> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" => Some(PermissionRuleset::Full),
+        "none" => Some(PermissionRuleset::None),
+        "plan_only" | "plan-only" | "ask" => Some(PermissionRuleset::PlanOnly),
+        "readonly" | "read_only" => Some(PermissionRuleset::Readonly),
+        _ => None,
+    }
+}
+
+fn default_workspace() -> PathBuf {
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
