@@ -628,10 +628,20 @@ impl ExecutionGuard {
         Some(warning)
     }
 
-    /// Verifies required closeout files and verification commands before accepting final answer (Issue #3).
-    pub fn check_closeout(&mut self, workspace: &Path) -> CloseoutCheckResult {
+    #[must_use]
+    pub fn closeout_spec(&self) -> &CloseoutSpec {
+        &self.config.closeout
+    }
+
+    #[must_use]
+    pub fn succeeded_commands(&self) -> &BTreeSet<String> {
+        &self.succeeded_commands
+    }
+
+    /// Evaluates required closeout deliverables without mutating guard state.
+    #[must_use]
+    pub fn inspect_closeout(&self, workspace: &Path) -> CloseoutCheckResult {
         if self.config.closeout.is_empty() {
-            self.closeout_status = CloseoutStatus::NotRequired;
             return CloseoutCheckResult {
                 status: CloseoutStatus::NotRequired,
                 missing_files: Vec::new(),
@@ -671,12 +681,18 @@ impl ExecutionGuard {
         } else {
             CloseoutStatus::Incomplete
         };
-        self.closeout_status = status;
         CloseoutCheckResult {
             status,
             missing_files,
             missing_commands,
         }
+    }
+
+    /// Verifies required closeout files and verification commands before accepting final answer (Issue #3).
+    pub fn check_closeout(&mut self, workspace: &Path) -> CloseoutCheckResult {
+        let result = self.inspect_closeout(workspace);
+        self.closeout_status = result.status;
+        result
     }
 
     pub fn record_closeout_incomplete_warning(
