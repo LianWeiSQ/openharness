@@ -1,0 +1,330 @@
+//! Sidecar HTTP/SSE event contracts, canonical fingerprinting, and task contracts.
+
+use std::{collections::BTreeMap, error::Error, fmt};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+pub const SIDECAR_EVENT_SCHEMA_VERSION: &str = "openharness.sidecar_event.v1";
+pub const SIDECAR_PROTOCOL_VERSION: u64 = 2;
+pub const TASK_CONTRACT_SCHEMA_VERSION: &str = "openharness.task.v1";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+impl ApprovalDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ApprovalRequestRecord {
+    pub request_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub pattern: String,
+    pub input: Value,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ApprovalDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SidecarEvent {
+    pub event_id: String,
+    pub schema_version: String,
+    pub protocol_version: u64,
+    pub session_id: String,
+    pub turn_id: String,
+    pub sequence: u64,
+    pub method: String,
+    pub params: Value,
+    pub created_at_ms: u64,
+}
+
+impl SidecarEvent {
+    #[must_use]
+    pub fn new(
+        session_id: impl Into<String>,
+        turn_id: impl Into<String>,
+        sequence: u64,
+        method: impl Into<String>,
+        params: Value,
+        created_at_ms: u64,
+    ) -> Self {
+        let session_id = session_id.into();
+        let turn_id = turn_id.into();
+        Self {
+            event_id: format!("evt:{session_id}:{turn_id}:{sequence}"),
+            schema_version: SIDECAR_EVENT_SCHEMA_VERSION.to_string(),
+            protocol_version: SIDECAR_PROTOCOL_VERSION,
+            session_id,
+            turn_id,
+            sequence,
+            method: method.into(),
+            params,
+            created_at_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn to_sse_frame(&self) -> String {
+        format_sse_frame(
+            self.sequence,
+            &self.method,
+            &serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string()),
+        )
+    }
+
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.method.as_str(),
+            "turn/completed" | "turn/failed" | "turn/cancelled" | "turn/interrupted"
+        )
+    }
+}
+
+#[must_use]
+pub fn format_sse_frame(id: u64, event: &str, data_json: &str) -> String {
+    format!("id: {id}\nevent: {event}\ndata: {data_json}\n\n")
+}
+
+#[must_use]
+pub fn sse_ping_frame() -> &'static str {
+    ": ping\n\n"
+}
+
+#[must_use]
+pub fn replay_events_after(events: &[SidecarEvent], last_sequence: u64) -> Vec<SidecarEvent> {
+    events
+        .iter()
+        .filter(|event| event.sequence > last_sequence)
+        .cloned()
+        .collect()
+}
+
+#[must_use]
+pub fn canonical_json_fingerprint(value: &Value) -> String {
+    let canonical = canonicalize(value);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn canonicalize(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
+        Value::Object(items) => {
+            let mut keys = items.keys().collect::<Vec<_>>();
+            keys.sort_unstable();
+            let mut result = Map::new();
+            for key in keys {
+                if let Some(value) = items.get(key) {
+                    result.insert(key.clone(), canonicalize(value));
+                }
+            }
+            Value::Object(result)
+        }
+        _ => value.clone(),
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TraceContext {
+    pub trace_id: String,
+    #[serde(default)]
+    pub span_id: String,
+}
+
+impl TraceContext {
+    #[must_use]
+    pub fn new_root(_sampled: bool) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        Self {
+            trace_id: format!("{id:032x}"),
+            span_id: format!("{id:016x}"),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.trace_id.trim().is_empty() {
+            return Err("trace_id must not be empty".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSurface {
+    Cli,
+    Http,
+    Embedded,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct RuntimeBudgets {
+    pub profile: Option<String>,
+    pub source: Option<String>,
+    pub max_steps: Option<u64>,
+    pub max_total_tokens: Option<u64>,
+    pub max_tool_calls: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentIdentity {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelIdentity {
+    pub provider: String,
+    pub model: String,
+    pub family: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VersionIdentity {
+    pub harness_version: String,
+    pub agent_version: String,
+    pub prompt_version: String,
+    pub skill_set_version: String,
+    pub tool_set_version: String,
+    pub config_fingerprint: String,
+}
+
+impl VersionIdentity {
+    #[must_use]
+    pub fn current_harness(
+        agent_version: impl Into<String>,
+        prompt_version: impl Into<String>,
+        skill_set_version: impl Into<String>,
+        tool_set_version: impl Into<String>,
+        config: &Value,
+    ) -> Self {
+        Self {
+            harness_version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_version: agent_version.into(),
+            prompt_version: prompt_version.into(),
+            skill_set_version: skill_set_version.into(),
+            tool_set_version: tool_set_version.into(),
+            config_fingerprint: canonical_json_fingerprint(config),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskContractV1 {
+    pub schema_version: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub parent_run_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub surface: RunSurface,
+    pub agent: AgentIdentity,
+    pub model: ModelIdentity,
+    pub versions: VersionIdentity,
+    pub budgets: RuntimeBudgets,
+    pub trace: TraceContext,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+impl TaskContractV1 {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        task_id: impl Into<String>,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        surface: RunSurface,
+        agent: AgentIdentity,
+        model: ModelIdentity,
+        versions: VersionIdentity,
+        budgets: RuntimeBudgets,
+        trace: TraceContext,
+        created_at_ms: u64,
+    ) -> Self {
+        Self {
+            schema_version: TASK_CONTRACT_SCHEMA_VERSION.to_string(),
+            task_id: task_id.into(),
+            session_id: session_id.into(),
+            run_id: run_id.into(),
+            parent_run_id: None,
+            idempotency_key: None,
+            surface,
+            agent,
+            model,
+            versions,
+            budgets,
+            trace,
+            created_at_ms,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.schema_version != TASK_CONTRACT_SCHEMA_VERSION {
+            return Err(ContractError::UnsupportedSchema(
+                self.schema_version.clone(),
+            ));
+        }
+        for (field, value) in [
+            ("task_id", self.task_id.as_str()),
+            ("session_id", self.session_id.as_str()),
+            ("run_id", self.run_id.as_str()),
+            ("agent.name", self.agent.name.as_str()),
+            ("model.provider", self.model.provider.as_str()),
+            ("model.model", self.model.model.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(ContractError::MissingField(field));
+            }
+        }
+        self.trace
+            .validate()
+            .map_err(ContractError::InvalidTraceContext)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContractError {
+    UnsupportedSchema(String),
+    MissingField(&'static str),
+    InvalidTraceContext(String),
+}
+
+impl fmt::Display for ContractError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedSchema(value) => write!(formatter, "unsupported task schema: {value}"),
+            Self::MissingField(field) => write!(formatter, "task contract field is empty: {field}"),
+            Self::InvalidTraceContext(error) => write!(formatter, "invalid trace context: {error}"),
+        }
+    }
+}
+
+impl Error for ContractError {}

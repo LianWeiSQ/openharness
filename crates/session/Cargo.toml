@@ -1,0 +1,20 @@
+[package]
+name = "openharness-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fs2.workspace = true
+openharness-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lib]
+path = "src/session_store.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "openharness-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+openharness-protocol.workspace = true
+openharness-provider.workspace = true
+openharness-session.workspace = true
+openharness-tools.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true
