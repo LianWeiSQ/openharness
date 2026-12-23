@@ -2,10 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
-    fs::{self, OpenOptions},
+    env, fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,8 +18,14 @@ use serde_json::{Map, Value, json};
 
 mod artifacts;
 mod durable_engine;
+mod effect_receipts;
+mod lease;
+mod wal;
 pub use artifacts::*;
 pub use durable_engine::*;
+pub use effect_receipts::*;
+pub use lease::*;
+pub use wal::*;
 
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 pub const SESSION_STORE_METADATA_KEY: &str = "session_store";
@@ -314,12 +319,159 @@ pub struct StartRunOptions {
 #[derive(Clone, Debug)]
 pub struct FileSessionStore {
     pub root: PathBuf,
+    sync_policy: SyncPolicy,
 }
 
 impl FileSessionStore {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            sync_policy: SyncPolicy::Balanced,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_sync_policy(mut self, sync_policy: SyncPolicy) -> Self {
+        self.sync_policy = sync_policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn sync_policy(&self) -> SyncPolicy {
+        self.sync_policy
+    }
+
+    #[must_use]
+    pub fn lease_manager(&self) -> SessionLeaseManager {
+        SessionLeaseManager::new(&self.root)
+    }
+
+    #[must_use]
+    pub fn effect_receipt_store(&self) -> EffectReceiptStore {
+        EffectReceiptStore::new(&self.root).with_sync_policy(self.sync_policy)
+    }
+
+    /// Scans and self-heals any torn trailing records across all JSONL WAL files
+    /// belonging to `session_id` (`transcript.jsonl`, `checkpoints/index.jsonl`,
+    /// `lifecycle.jsonl`, `effects/receipts.jsonl`, and per-run `events.jsonl` / `parts.jsonl`).
+    pub fn recover_session_wals(
+        &self,
+        session_id: &str,
+    ) -> SessionResult<BTreeMap<String, WalRecoveryReport>> {
+        let mut reports = BTreeMap::new();
+        let session_dir = self.session_dir(session_id);
+        if !session_dir.exists() {
+            return Ok(reports);
+        }
+
+        let static_targets = [
+            (
+                "transcript.jsonl".to_string(),
+                self.transcript_path(session_id),
+            ),
+            (
+                "checkpoints/index.jsonl".to_string(),
+                self.checkpoints_index_path(session_id),
+            ),
+            (
+                "lifecycle.jsonl".to_string(),
+                session_dir.join("lifecycle.jsonl"),
+            ),
+            (
+                "effects/receipts.jsonl".to_string(),
+                self.effect_receipt_store().wal_path(session_id),
+            ),
+        ];
+        for (label, path) in static_targets {
+            if path.exists() {
+                let report = JsonlWal::with_sync_policy(&path, self.sync_policy).recover()?;
+                reports.insert(label, report);
+            }
+        }
+
+        let runs_dir = session_dir.join("runs");
+        if runs_dir.exists() {
+            let mut entries = fs::read_dir(&runs_dir)?
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let run_id = entry.file_name().to_string_lossy().to_string();
+                for file_name in ["events.jsonl", "parts.jsonl"] {
+                    let path = entry.path().join(file_name);
+                    if path.exists() {
+                        let report =
+                            JsonlWal::with_sync_policy(&path, self.sync_policy).recover()?;
+                        reports.insert(format!("runs/{run_id}/{file_name}"), report);
+                    }
+                }
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Lease-fenced variant of `save_state`. Rejects stale holders before writing.
+    pub fn save_state_fenced(
+        &self,
+        session: &Session,
+        run_id: Option<&str>,
+        lease: &SessionLease,
+    ) -> SessionResult<()> {
+        ensure_store_lease_session(&session.id, lease)?;
+        self.lease_manager()
+            .fenced_write(lease, |_guard| self.save_state(session, run_id))
+    }
+
+    /// Lease-fenced variant of `append_message`. Rejects stale holders before writing.
+    pub fn append_message_fenced(
+        &self,
+        session: &Session,
+        message: &ChatMessage,
+        run_id: &str,
+        index: u64,
+        lease: &SessionLease,
+    ) -> SessionResult<()> {
+        ensure_store_lease_session(&session.id, lease)?;
+        self.lease_manager().fenced_write(lease, |_guard| {
+            self.append_message(session, message, run_id, index)
+        })
+    }
+
+    /// Lease-fenced variant of `record_event`. Rejects stale holders before writing.
+    pub fn record_event_fenced(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        event: &str,
+        options: SessionEventOptions,
+        lease: &SessionLease,
+    ) -> SessionResult<SessionEventRecord> {
+        ensure_store_lease_session(session_id, lease)?;
+        self.lease_manager().fenced_write(lease, |_guard| {
+            self.record_event(session_id, run_id, event, options)
+        })
+    }
+
+    /// Lease-fenced variant of `append_part`. Rejects stale holders before writing.
+    pub fn append_part_fenced(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        part_type: &str,
+        options: SessionPartOptions,
+        lease: &SessionLease,
+    ) -> SessionResult<SessionPartRecord> {
+        ensure_store_lease_session(session_id, lease)?;
+        self.lease_manager().fenced_write(lease, |_guard| {
+            self.append_part(session_id, run_id, part_type, options)
+        })
+    }
+
+    fn append_store_jsonl(&self, path: &Path, payload: &impl Serialize) -> SessionResult<()> {
+        append_jsonl_with_policy(path, payload, self.sync_policy)?;
+        Ok(())
     }
 
     pub fn from_options(options: Option<&Value>, base_dir: Option<&Path>) -> Option<Self> {
@@ -431,7 +583,7 @@ impl FileSessionStore {
             SESSION_STORE_METADATA_KEY.to_string(),
             serde_json::to_value(&metadata)?,
         );
-        append_jsonl(
+        self.append_store_jsonl(
             &self.index_path(),
             &json!({"event": "run.started", "session_id": session.id, "run_id": options.run_id, "timestamp_ms": started}),
         )?;
@@ -472,7 +624,7 @@ impl FileSessionStore {
     ) -> SessionResult<()> {
         let message_id = message_id(message, index);
         let timestamp_ms = now_ms();
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(&session.id),
             &json!({
                 "schema_version": "openagent.message.v1",
@@ -539,7 +691,7 @@ impl FileSessionStore {
             duration_ms: options.duration_ms,
             attributes: options.attributes,
         };
-        append_jsonl(&event_path, &payload)?;
+        self.append_store_jsonl(&event_path, &payload)?;
         self.write_run_summary(session_id, run_id)?;
         Ok(payload)
     }
@@ -578,7 +730,7 @@ impl FileSessionStore {
             status: normalize_part_status(&status),
             attributes,
         };
-        append_jsonl(&parts_path, &payload)?;
+        self.append_store_jsonl(&parts_path, &payload)?;
         if let Some(message_id) = message_id.as_deref() {
             let part = MessagePart {
                 id: payload.part_id.clone(),
@@ -686,7 +838,7 @@ impl FileSessionStore {
             status: MessageStatus::Completed,
             metadata,
         };
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(&session.id),
             &StoredMessageV2 {
                 schema_version: "openagent.message.v2".to_string(),
@@ -748,7 +900,7 @@ impl FileSessionStore {
                 },
                 metadata: message.metadata.clone(),
             };
-            append_jsonl(
+            self.append_store_jsonl(
                 &self.transcript_path(&session.id),
                 &StoredMessageV2 {
                     schema_version: "openagent.message.v2".to_string(),
@@ -780,7 +932,7 @@ impl FileSessionStore {
     }
 
     fn append_message_part_v2(&self, session_id: &str, part: MessagePart) -> SessionResult<()> {
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(session_id),
             &StoredMessagePartV2 {
                 schema_version: "openagent.message_part.v2".to_string(),
@@ -1200,8 +1352,8 @@ impl FileSessionStore {
             files,
         };
         write_json(&checkpoint_dir.join("checkpoint.json"), &record)?;
-        append_jsonl(&self.checkpoints_index_path(session_id), &record)?;
-        append_jsonl(
+        self.append_store_jsonl(&self.checkpoints_index_path(session_id), &record)?;
+        self.append_store_jsonl(
             &self.transcript_path(session_id),
             &json!({
                 "schema_version": "openagent.checkpoint.v1",
@@ -1282,7 +1434,7 @@ impl FileSessionStore {
             &self.checkpoint_files_dir(session_id, checkpoint_id),
             &checkpoint,
         )?;
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(session_id),
             &json!({
                 "schema_version": "openagent.revert.v1",
@@ -1432,7 +1584,7 @@ impl FileSessionStore {
             status: MessageStatus::Completed,
             metadata: metadata.clone(),
         };
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(&session.id),
             &StoredMessageV2 {
                 schema_version: "openagent.message.v2".to_string(),
@@ -1678,7 +1830,7 @@ impl FileSessionStore {
             }),
         )?;
         for (index, message) in remapped.iter().enumerate() {
-            append_jsonl(
+            self.append_store_jsonl(
                 &self.transcript_path(target_session_id),
                 &StoredMessageV2 {
                     schema_version: "openagent.message.v2".to_string(),
@@ -1707,7 +1859,7 @@ impl FileSessionStore {
         run_id: &str,
         message_id: &str,
     ) -> SessionResult<()> {
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(session_id),
             &json!({
                 "schema_version": "openagent.message_tombstone.v2",
@@ -1737,7 +1889,7 @@ impl FileSessionStore {
         message_id: &str,
         part_id: Option<&str>,
     ) -> SessionResult<()> {
-        append_jsonl(
+        self.append_store_jsonl(
             &self.transcript_path(session_id),
             &json!({
                 "schema_version": "openagent.message_part_tombstone.v2",
@@ -4017,13 +4169,19 @@ fn replace_json_file(temporary: &Path, target: &Path) -> SessionResult<()> {
     }
 }
 
-fn append_jsonl(path: &Path, payload: &impl Serialize) -> SessionResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn ensure_store_lease_session(session_id: &str, lease: &SessionLease) -> SessionResult<()> {
+    if lease.session_id != session_id {
+        return Err(LeaseError::InvalidInput(format!(
+            "lease session_id '{}' does not match target session '{}'",
+            lease.session_id, session_id
+        ))
+        .into());
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(serde_json::to_string(payload)?.as_bytes())?;
-    file.write_all(b"\n")?;
+    Ok(())
+}
+
+fn append_jsonl(path: &Path, payload: &impl Serialize) -> SessionResult<()> {
+    append_jsonl_with_policy(path, payload, SyncPolicy::Balanced)?;
     Ok(())
 }
 
