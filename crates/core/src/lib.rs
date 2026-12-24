@@ -1658,7 +1658,8 @@ fn normalize_context_pack_input(mut input: ContextPackInput) -> ContextPackInput
             .copied()
             .or_else(|| history.message_position_map.last().copied());
     }
-    input.messages = history.messages;
+    input.messages =
+        compaction::disambiguate_replay_ids(std::borrow::Cow::Owned(history.messages)).into_owned();
     if input.work_state.is_none() {
         input.work_state = history.work_state;
     }

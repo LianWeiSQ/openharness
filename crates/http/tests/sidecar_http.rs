@@ -562,7 +562,7 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
         let (status, head, html) = request_raw(&addr, "GET", path, &[], None);
         assert_eq!(status, 200);
         assert!(head.contains("Content-Type: text/html; charset=utf-8"));
-        assert!(html.contains("OpenHarness"));
+        assert_eq!(html, include_str!("../assets/studio.html"));
     }
     let assets = root.join("crates/http/assets");
     fs::create_dir_all(&assets).expect("test fixture");
@@ -945,6 +945,131 @@ fn strict_chat_server_accepts_three_step_tool_history() {
     mock.join().expect("strict mock");
     drop(handle);
     fs::remove_dir_all(root).expect("clean up");
+}
+
+#[test]
+fn strict_chat_replays_live_tools_after_resuming_the_same_session() {
+    fn read_pair(pair: &[Value], id: &str, file: &str) -> bool {
+        let [call, result, ..] = pair else {
+            return false;
+        };
+        !id.is_empty()
+            && call["role"] == "assistant"
+            && call["tool_calls"] == json!([tool(id, "read", json!({"file_path":file}))])
+            && result["role"] == "tool"
+            && result["tool_call_id"] == id
+            && result["content"]
+                .as_str()
+                .is_some_and(|s| s.contains(&format!("contents of {file}")))
+    }
+
+    // Some providers restart their ID sequence with each turn.
+    for (second_id, async_mode) in [("new_read", false), ("read_1", false), ("read_1", true)] {
+        let root = temp_dir("multi-turn");
+        for file in ["same_target.txt", "buggy.rs"] {
+            fs::write(root.join(file), format!("contents of {file}")).expect("read fixture");
+        }
+        let read = |id: &str, file: &str| {
+            (
+                200,
+                calls(vec![tool(id, "read", json!({"file_path":file}))]),
+            )
+        };
+        let (url, mock) = spawn_validating_mock(
+            vec![
+                read("read_1", "same_target.txt"),
+                (200, answer("T1-DONE")),
+                read(second_id, "buggy.rs"),
+                (200, answer("T2-DONE")),
+            ],
+            move |step, body| {
+                let Some(messages) = body["messages"].as_array() else {
+                    return false;
+                };
+                let expected = step.div_ceil(2);
+                if messages.iter().filter(|m| m["role"] == "tool").count() != expected
+                    || messages
+                        .iter()
+                        .filter(|m| m.get("tool_calls").is_some())
+                        .count()
+                        != expected
+                {
+                    return false;
+                }
+                // A budget warning may follow the live tool result. Check the
+                // exchange directly after each prompt and preserve the prior answer.
+                let Some(first) = messages
+                    .iter()
+                    .position(|m| m["role"] == "user" && m["content"] == "first task")
+                else {
+                    return false;
+                };
+                let history = &messages[first + 1..];
+                if step == 0 {
+                    return history.is_empty();
+                }
+                let Some(old_id) = history
+                    .first()
+                    .and_then(|m| m["tool_calls"][0]["id"].as_str())
+                else {
+                    return false;
+                };
+                if !read_pair(history, old_id, "same_target.txt") {
+                    return false;
+                }
+                match step {
+                    1 => old_id == "read_1",
+                    2 | 3
+                        if history.len() >= 4
+                            && history[2]["role"] == "assistant"
+                            && history[2]["content"] == "T1-DONE"
+                            && history[3]["role"] == "user"
+                            && history[3]["content"] == "second task" =>
+                    {
+                        if step == 2 {
+                            old_id == "read_1" && history.len() == 4
+                        } else {
+                            old_id != second_id && read_pair(&history[4..], second_id, "buggy.rs")
+                        }
+                    }
+                    _ => false,
+                }
+            },
+        );
+        let handle = server(&root);
+        let addr = handle.addr().to_string();
+        test_session(&addr, &url, "repo-doctor");
+        for (prompt, expected) in [("first task", "T1-DONE"), ("second task", "T2-DONE")] {
+            let turn = post(
+                &addr,
+                "/v1/sessions/test/turns",
+                json!({"prompt":prompt,"async":async_mode,"max_steps":4}),
+                if async_mode { 202 } else { 200 },
+            );
+            let id = turn["turn_id"].as_str().expect("turn id");
+            assert_terminal_views(&addr, id, "completed", "completed");
+            let snapshot = get_json(&addr, &format!("/v1/turns/{id}"));
+            assert_eq!(snapshot["steps"], 2);
+            assert_eq!(snapshot["answer"], expected);
+            assert_eq!(snapshot["guard_metrics"]["repeat_blocks"], 0);
+        }
+        let session = get_json(&addr, "/v1/sessions/test");
+        let results: Vec<_> = session["messages"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().expect("call id"))
+            .collect();
+        assert_eq!(
+            results,
+            ["read_1", second_id],
+            "wire aliases must not change durable IDs"
+        );
+        mock.join().expect("multi-turn mock");
+        drop(handle);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Deterministic large tool-output folding and `tool_call` / `tool_result` pair integrity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use openharness_protocol::{ChatMessage, Role};
+use openharness_protocol::ChatMessage;
 use openharness_session::{FileSessionStore, SessionArtifactRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -258,87 +258,9 @@ pub fn extract_folded_artifact_ref(message: &ChatMessage) -> Option<FoldedArtifa
 /// `Role::Tool` results or dangling assistant `tool_calls` without matching results.
 #[must_use]
 pub fn enforce_tool_pair_integrity(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    let mut declared_calls = BTreeSet::new();
-    let mut valid_ids = BTreeSet::new();
-
-    for message in &messages {
-        if message.role == Role::Assistant {
-            for call_id in assistant_tool_call_ids(message) {
-                declared_calls.insert(call_id);
-            }
-        } else if message.role == Role::Tool
-            && let Some(call_id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty())
-            && declared_calls.contains(call_id)
-        {
-            valid_ids.insert(call_id.to_string());
-        }
-    }
-
-    let mut emitted_tool_ids = BTreeSet::new();
-    let mut result = Vec::with_capacity(messages.len());
-    for mut message in messages {
-        match message.role {
-            Role::Tool => {
-                let keep = message.tool_call_id.as_deref().is_some_and(|id| {
-                    valid_ids.contains(id) && emitted_tool_ids.insert(id.to_string())
-                });
-                if keep {
-                    result.push(message);
-                }
-            }
-            Role::Assistant => {
-                if let Some(raw_calls) = message
-                    .metadata
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .cloned()
-                {
-                    let mut seen_in_msg = BTreeSet::new();
-                    let filtered: Vec<Value> = raw_calls
-                        .into_iter()
-                        .filter(|call| {
-                            call_id_from_value(call).is_some_and(|id| {
-                                valid_ids.contains(id) && seen_in_msg.insert(id.to_string())
-                            })
-                        })
-                        .collect();
-                    if filtered.is_empty() {
-                        message.metadata.remove("tool_calls");
-                        if !message.content.trim().is_empty() {
-                            result.push(message);
-                        }
-                    } else {
-                        message
-                            .metadata
-                            .insert("tool_calls".to_string(), Value::Array(filtered));
-                        result.push(message);
-                    }
-                } else {
-                    result.push(message);
-                }
-            }
-            _ => result.push(message),
-        }
-    }
-    result
-}
-
-fn assistant_tool_call_ids(message: &ChatMessage) -> Vec<String> {
-    message
-        .metadata
-        .get("tool_calls")
-        .and_then(Value::as_array)
+    crate::compaction::partition_atomic_units(&messages)
+        .0
         .into_iter()
-        .flatten()
-        .filter_map(call_id_from_value)
-        .map(str::to_string)
+        .flat_map(|unit| unit.messages)
         .collect()
-}
-
-fn call_id_from_value(value: &Value) -> Option<&str> {
-    value
-        .get("call_id")
-        .or_else(|| value.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
 }
