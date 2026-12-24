@@ -510,11 +510,17 @@ impl ExecutionGuard {
 
         for (tool_name, input, succeeded) in executed {
             let kind = classify_tool_action(tool_name, input);
-            if *succeeded
-                && tool_name == "bash"
+            if *succeeded && matches!(tool_name.as_str(), "write" | "edit") {
+                self.succeeded_commands.clear();
+            }
+            if tool_name == "bash"
                 && let Some(cmd) = input.get("command").and_then(Value::as_str)
             {
-                self.succeeded_commands.insert(cmd.trim().to_string());
+                if *succeeded {
+                    self.succeeded_commands.insert(cmd.trim().to_string());
+                } else {
+                    self.succeeded_commands.remove(cmd.trim());
+                }
             }
             match kind {
                 ToolActionKind::Mutation if *succeeded => {
@@ -649,17 +655,14 @@ impl ExecutionGuard {
             };
         }
 
+        let boundary = openharness_tools::WorkspaceBoundary::new(workspace);
         let mut missing_files = Vec::new();
         for rel in &self.config.closeout.required_files {
-            let candidate = if Path::new(rel).is_absolute() {
-                Path::new(rel).to_path_buf()
-            } else {
-                workspace.join(rel)
-            };
-            let ok = candidate.is_file()
-                && std::fs::metadata(&candidate)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false);
+            let ok = boundary
+                .resolve_file(rel)
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|meta| meta.is_file() && meta.len() > 0);
             if !ok {
                 missing_files.push(rel.clone());
             }
@@ -667,11 +670,7 @@ impl ExecutionGuard {
 
         let mut missing_commands = Vec::new();
         for required_cmd in &self.config.closeout.required_commands {
-            let matched = self
-                .succeeded_commands
-                .iter()
-                .any(|ran| ran.contains(required_cmd.as_str()));
-            if !matched {
+            if !self.succeeded_commands.contains(required_cmd.trim()) {
                 missing_commands.push(required_cmd.clone());
             }
         }

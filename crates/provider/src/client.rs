@@ -102,10 +102,11 @@ impl ProviderRequestConfig {
 
     #[must_use]
     pub fn resolved_api_key(&self) -> Option<String> {
-        self.api_key
-            .clone()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| resolve_api_key_from_env(&self.provider))
+        match &self.api_key {
+            // An explicit empty key opts out of ambient credentials for custom endpoints.
+            Some(key) => (!key.trim().is_empty()).then(|| key.clone()),
+            None => resolve_api_key_from_env(&self.provider),
+        }
     }
 
     #[must_use]

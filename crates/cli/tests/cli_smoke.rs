@@ -2,9 +2,10 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{SystemTime, UNIX_EPOCH},
@@ -59,35 +60,7 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
     let sessions = root.join("sessions");
     fs::create_dir_all(&workspace).expect("workspace");
 
-    // Local OpenAI-compatible mock responding with a single completion
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
-    let mock_addr = listener.local_addr().expect("addr");
-    let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let body = serde_json::to_vec(&json!({
-                "id": "chatcmpl-cli-1",
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {
-                        "role": "assistant",
-                        "content": "Headless run completed cleanly."
-                    }
-                }],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 6}
-            }))
-            .expect("json");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.write_all(&body);
-        }
-    });
-
-    let base_url = format!("http://{mock_addr}");
+    let (base_url, server) = model_server(vec![(200, "gpt-test")]);
     let out = run_cli(&strings(&[
         "run",
         "Summarize repository",
@@ -124,5 +97,312 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
     assert_eq!(listed["sessions"][0]["session_id"], "sess_cli_test");
 
     let _ = server.join();
+    let _ = fs::remove_dir_all(root);
+}
+
+fn model_server(steps: Vec<(u16, &'static str)>) -> (String, thread::JoinHandle<()>) {
+    scripted_server(steps, None)
+}
+
+fn scripted_server(
+    steps: Vec<(u16, &'static str)>,
+    first: Option<Value>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let server = thread::spawn(move || {
+        let mut first = first;
+        for (status, expected) in steps {
+            let (mut stream, _) = listener.accept().expect("mock connection");
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0;
+            for line in reader.by_ref().lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = n.parse::<usize>().expect("length");
+                }
+            }
+            let mut input = vec![0; len];
+            reader.read_exact(&mut input).expect("request");
+            let payload: Value = serde_json::from_slice(&input).expect("payload");
+            assert_eq!(payload["model"], expected);
+            let body = first.take().unwrap_or_else(|| json!({
+                "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Headless run completed cleanly."}}],
+                "usage":{"prompt_tokens":12,"completion_tokens":6}
+            })).to_string();
+            write!(stream,"HTTP/1.1 {status} Mock\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).expect("response");
+        }
+    });
+    (url, server)
+}
+
+#[test]
+fn init_does_not_overwrite_and_run_loads_defaults_and_respects_overrides() {
+    let root = temp_dir("init");
+    let dir = root.to_str().expect("path");
+    let config = root.join(".openharness.toml");
+    let init = run_cli(&strings(&[
+        "init",
+        "--workspace",
+        dir,
+        "--preset",
+        "repo-doctor",
+    ]));
+    assert_eq!(init.exit_code, 0, "{}", init.stderr);
+    let template = fs::read_to_string(&config).expect("config");
+    assert!(template.contains("repo-doctor") && template.contains("工作区"));
+    let again = run_cli(&strings(&["init", "--workspace", dir]));
+    assert_ne!(again.exit_code, 0);
+    assert_eq!(fs::read_to_string(&config).expect("config"), template);
+
+    let (url, server) = model_server(vec![(200, "configured"), (200, "explicit")]);
+    fs::write(
+        &config,
+        format!("{template}\nmodel = 'configured'\ncontext_budget = 12_345 # custom\n"),
+    )
+    .expect("configure");
+    let args = strings(&[
+        "run",
+        "--workspace",
+        dir,
+        "--provider",
+        "openai",
+        "--base-url",
+        &url,
+        "--wire-api",
+        "chat_completions",
+        "--format",
+        "json",
+    ]);
+    let mut defaults = args.clone();
+    defaults.push("inspect".into());
+    let out = run_cli(&defaults);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let result: Value = serde_json::from_str(&out.stdout).expect("turn");
+    assert_eq!(result["preset"], "repo-doctor");
+    assert_eq!(result["context_token_budget"], 12345);
+    assert_eq!(result["guard_metrics"]["complexity"], "inspection");
+    assert_eq!(result["guard_metrics"]["max_steps"], 12);
+    assert_eq!(result["kernel_protection"]["lease_fencing_token"], 1);
+    assert_eq!(result["usage"]["total_tokens"], 18);
+
+    let mut overridden = args;
+    overridden.extend(strings(&[
+        "--model",
+        "explicit",
+        "--preset",
+        "guarded-fix",
+        "--context-budget",
+        "4567",
+        "--require-cmd",
+        "cargo test",
+        "--max-steps",
+        "1",
+        "repair",
+    ]));
+    let out = run_cli(&overridden);
+    assert_eq!(out.exit_code, 3, "{}", out.stderr);
+    let result: Value = serde_json::from_str(&out.stdout).expect("turn");
+    assert_eq!(result["preset"], "guarded-fix");
+    assert_eq!(result["context_token_budget"], 4567);
+    assert_eq!(result["guard_metrics"]["max_steps"], 1);
+    assert_eq!(result["missing_artifacts"], json!(["cargo test"]));
+    server.join().expect("provider");
+    let force = run_cli(&strings(&["init", "--workspace", dir, "--force"]));
+    assert_eq!(force.exit_code, 0);
+    assert!(
+        fs::read_to_string(&config)
+            .expect("config")
+            .contains("preset = \"guarded-fix\"")
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_retries_and_overrides_config_fallback_without_leaking_a_session_lease() {
+    let root = temp_dir("retry");
+    fs::write(
+        root.join(".openharness.toml"),
+        "model = \"primary\"\nfallback_models = [\"configured\"]\n",
+    )
+    .expect("config");
+    let (url, server) = model_server(vec![
+        (429, "primary"),
+        (429, "primary"),
+        (429, "primary"),
+        (200, "cli-backup"),
+    ]);
+    let args = strings(&[
+        "run",
+        "--workspace",
+        root.to_str().expect("path"),
+        "--session",
+        "retry",
+        "--provider",
+        "openai",
+        "--base-url",
+        &url,
+        "--wire-api",
+        "chat_completions",
+        "--fallback-model",
+        "cli-backup",
+        "--format",
+        "json",
+        "inspect",
+    ]);
+    let manager = openharness_session::SessionLeaseManager::new(root.join(".openharness/sessions"));
+    let owner = manager.acquire("retry", "sidecar", 60_000).expect("lease");
+    let blocked = run_cli(&args);
+    assert_ne!(blocked.exit_code, 0);
+    assert!(blocked.stderr.contains("lease_conflict") && blocked.stderr.contains("sidecar"));
+    manager.release(&owner).expect("release");
+    let out = run_cli(&args);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let result: Value = serde_json::from_str(&out.stdout).expect("turn");
+    assert_eq!(result["kernel_protection"]["failover_used"], true);
+    assert_eq!(result["kernel_protection"]["lease_fencing_token"], 2);
+    assert!(manager.inspect("retry").expect("inspect").is_none());
+    server.join().expect("provider");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn serve_reads_workspace_model_fallback_budget_preset_and_studio_override() {
+    let root = temp_dir("serve");
+    fs::write(
+        root.join(".openharness.toml"),
+        r#"
+preset = "log-triage"
+model = "primary"
+fallback_models = [
+  "backup", # retry when the primary is down
+]
+context_budget = 6789
+"#,
+    )
+    .expect("config");
+    let html = root.join("custom.html");
+    fs::write(&html, "<html>Custom studio</html>").expect("studio");
+    let (url, server) = model_server(vec![
+        (429, "primary"),
+        (429, "primary"),
+        (429, "primary"),
+        (200, "backup"),
+    ]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_openharness"))
+        .current_dir(&root)
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--provider",
+            "openai",
+            "--wire-api",
+            "chat_completions",
+            "--base-url",
+            &url,
+        ])
+        .env_remove("OPENHARNESS_SERVER_TOKEN")
+        .env("OPENHARNESS_STUDIO_HTML", html)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("CLI");
+    let mut first = String::new();
+    BufReader::new(child.stderr.take().expect("stderr"))
+        .read_line(&mut first)
+        .expect("address");
+    let addr = first
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("http://"))
+        .expect("address");
+    let send = |method: &str, path: &str, input: &str| {
+        let mut socket = std::net::TcpStream::connect(addr).expect("connect");
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        write!(socket,"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{input}",input.len()).expect("request");
+        let mut output = String::new();
+        socket.read_to_string(&mut output).expect("response");
+        output.split_once("\r\n\r\n").expect("body").1.to_string()
+    };
+    let studio = send("GET", "/", "");
+    let _ = send("POST", "/v1/sessions", r#"{"session_id":"s"}"#);
+    let response = send(
+        "POST",
+        "/v1/sessions/s/turns",
+        r#"{"async":false,"prompt":"inspect"}"#,
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(studio, "<html>Custom studio</html>");
+    let result: Value = serde_json::from_str(&response).expect("snapshot");
+    assert_eq!(result["preset"], "log-triage", "{result}");
+    assert_eq!(result["context_token_budget"], 6789);
+    assert_eq!(result["kernel_protection"]["failover_used"], true);
+    server.join().expect("provider");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_fix_sanitizes_subprocess_env_and_blocks_outside_paths() {
+    let root = temp_dir("boundary");
+    let work = root.join("workspace");
+    fs::create_dir_all(&work).expect("workspace");
+    fs::write(root.join("outside"), "not-for-the-model").expect("outside");
+    std::os::unix::fs::symlink(root.join("outside"), work.join("link")).expect("symlink");
+    let check = r#"test -z "$OPENHARNESS_SERVER_TOKEN" && test -z "$OPENHARNESS_SECRET_TEST""#;
+    let call = |id: &str, name: &str, args: Value| {
+        json!({
+            "id":id, "type":"function", "function":{"name":name,"arguments":args.to_string()}
+        })
+    };
+    let first = json!({"choices":[{"finish_reason":"tool_calls","message":{
+        "role":"assistant","content":"","tool_calls":[
+            call("s","read",json!({"file_path":"link"})),
+            call("p","read",json!({"file_path":"../outside"})),
+            call("w","bash",json!({"workdir":"..","command":"touch escaped"})),
+            call("v","bash",json!({"command":check}))
+        ]
+    }}]});
+    let (url, server) = scripted_server(vec![(200, "guard"), (200, "guard")], Some(first));
+    let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+        .current_dir(&work)
+        .args([
+            "run",
+            "--preset",
+            "guarded-fix",
+            "--provider",
+            "openai",
+            "--wire-api",
+            "chat_completions",
+            "--model",
+            "guard",
+            "--base-url",
+            &url,
+            "--yes",
+            "--require-cmd",
+            check,
+            "--session",
+            "protected",
+            "--format",
+            "json",
+            "check",
+        ])
+        .env("OPENHARNESS_SERVER_TOKEN", "test-only")
+        .env("OPENHARNESS_SECRET_TEST", "test-only")
+        .output()
+        .expect("CLI");
+    let turn: Value = serde_json::from_slice(&out.stdout).expect("turn");
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(turn["closeout_status"], "complete");
+    assert_eq!(turn["guard_metrics"]["max_steps"], 24);
+    let ledger = fs::read_to_string(work.join(".openharness/sessions/protected/transcript.jsonl"))
+        .expect("ledger");
+    assert!(!ledger.contains("not-for-the-model"));
+    assert!(!root.join("escaped").exists());
+    server.join().expect("provider");
     let _ = fs::remove_dir_all(root);
 }

@@ -1,5 +1,7 @@
 //! Lean single-binary CLI (`openharness`) for the OpenHarness Agent Runtime & Sidecar.
 
+mod config;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -11,16 +13,16 @@ use openharness_core::{
     AllowAllApprovalGate, CloseoutSpec, DEFAULT_FOLD_HEAD_LINES, DEFAULT_FOLD_MAX_BYTES,
     DEFAULT_FOLD_MAX_LINES, DEFAULT_FOLD_TAIL_LINES, DEFAULT_INSPECTION_LOOP_THRESHOLD,
     DEFAULT_REMAINING_STEP_WARN_THRESHOLD, DEFAULT_REPEAT_CALL_THRESHOLD, DenyAllApprovalGate,
-    ExecutionGuardConfig, HttpModelDriver, TaskComplexity, ToolOutputFoldConfig, TurnConfig,
-    TurnStatus, run_agent_turn,
+    HttpModelDriver, TaskComplexity, TurnConfig, TurnLease, TurnStatus, parse_ruleset,
+    run_leased_turn,
 };
 use openharness_http::{SidecarConfig, SidecarServer};
-use openharness_protocol::{PermissionManager, PermissionRuleset};
+
 use openharness_provider::{
     ProviderRequestConfig, known_provider_ids, normalize_provider, provider_default_base_url,
     provider_default_model, provider_requires_api_key, resolve_api_key_from_env,
 };
-use openharness_session::{FileSessionStore, Session};
+use openharness_session::{FileSessionStore, LeaseError, Session};
 use openharness_tools::{Toolkit, mcp::load_mcp_config};
 use serde_json::{Value, json};
 
@@ -64,7 +66,24 @@ pub fn run_cli(args: &[String]) -> CliOutput {
         return CliOutput::ok(format!("{BIN_NAME} {VERSION}\n"));
     }
 
+    for (index, arg) in args.iter().enumerate() {
+        if matches!(
+            arg.as_str(),
+            "--preset"
+                | "--workspace"
+                | "--require-cmd"
+                | "--fallback-model"
+                | "--context-budget"
+                | "--mcp-config"
+        ) && args
+            .get(index + 1)
+            .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+        {
+            return CliOutput::err(2, format!("missing value for {arg}\n"));
+        }
+    }
     match args[0].as_str() {
+        "init" => config::init(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
@@ -77,6 +96,7 @@ fn root_help() -> String {
     format!(
         "{BIN_NAME} {VERSION} - Embeddable Rust Agent Runtime & HTTP/SSE Sidecar\n\n\
 Usage:\n  \
+  {BIN_NAME} init    [options]          Create .openharness.toml in the workspace\n  \
   {BIN_NAME} serve   [options]          Start HTTP/SSE Agent Runtime Sidecar\n  \
   {BIN_NAME} run     \"<prompt>\" [opts]  Execute a single headless agent turn\n  \
   {BIN_NAME} doctor  [--format json]    Zero-secret runtime & configuration check\n  \
@@ -89,10 +109,18 @@ fn serve_help() -> String {
     format!(
         "Usage: {BIN_NAME} serve [options]\n\n\
 Options:\n  \
+  --provider <name>       Provider id\n  \
+  --model <id>            Default model identifier\n  \
+  --base-url <url>        Override provider base URL\n  \
+  --wire-api <mode>       chat_completions | responses\n  \
   --host <addr>           Bind address (default: 127.0.0.1)\n  \
   --port <port>           Bind port (default: 8787)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
+  --preset <name>         repo-doctor | guarded-fix | log-triage\n  \
+  --context-budget <n>    Input token budget\n  \
+  --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
+  --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --auth-token <token>    Optional Bearer / X-OpenHarness-Token secret\n  \
   --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n"
     )
@@ -104,6 +132,10 @@ fn run_help() -> String {
 Options:\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
+  --preset <name>         repo-doctor | guarded-fix | log-triage\n  \
+  --context-budget <n>    Input token budget\n  \
+  --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
+  --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --session <id>          Resume or target a specific session ID\n  \
   --provider <name>       Provider id (openai, anthropic, gemini, ...)\n  \
   --model <id>            Model identifier\n  \
@@ -111,6 +143,7 @@ Options:\n  \
   --wire-api <mode>       chat_completions | responses (default: chat_completions)\n  \
   --complexity <tier>     quick | inspection | engineering | multi_file | benchmark\n  \
   --max-steps <n>         Explicit step budget override\n  \
+  --require-cmd <cmd>     Require a successful command before completion (repeatable)\n  \
   --require-file <path>   Required closeout deliverable file (repeatable)\n  \
   --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n  \
   --yes                   Approve tools matching `ask` rules automatically\n  \
@@ -145,7 +178,16 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     let workspace = flag_value(args, "--workspace")
         .map(PathBuf::from)
         .unwrap_or_else(default_workspace);
+    let settings = match config::Settings::load(&workspace, args) {
+        Ok(settings) => settings,
+        Err(e) => return CliOutput::err(2, format!("{e}\n")),
+    };
     let mut cfg = SidecarConfig::new(&workspace);
+    cfg.provider = settings.provider;
+    cfg.fallback_models = settings.fallbacks;
+    cfg.preset = settings.preset;
+    cfg.context_token_budget = settings.context_budget;
+    cfg.mcp = settings.mcp;
     if let Some(host) = flag_value(args, "--host") {
         cfg.host = host;
     }
@@ -165,7 +207,7 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     });
     if let Some(perm) = flag_value(args, "--permission") {
         match parse_ruleset(&perm) {
-            Some(ruleset) => cfg.permission_ruleset = ruleset,
+            Some(ruleset) => cfg.permission_override = Some(ruleset),
             None => {
                 return CliOutput::err(
                     2,
@@ -200,23 +242,14 @@ fn cmd_run(args: &[String]) -> CliOutput {
         .unwrap_or_else(|| workspace.join(".openharness").join("sessions"));
     let format = flag_value(args, "--format").unwrap_or_else(|| "text".to_string());
 
-    let mut provider_cfg = ProviderRequestConfig::from_env();
-    if let Some(provider) = flag_value(args, "--provider") {
-        provider_cfg.provider = provider;
-    }
-    if let Some(model) = flag_value(args, "--model") {
-        provider_cfg.model = model;
-    }
-    if let Some(base_url) = flag_value(args, "--base-url") {
-        provider_cfg.base_url = Some(base_url);
-    }
-    if let Some(wire_api) = flag_value(args, "--wire-api") {
-        provider_cfg.wire_api = wire_api;
-    }
-
+    let settings = match config::Settings::load(&workspace, args) {
+        Ok(settings) => settings,
+        Err(e) => return CliOutput::err(2, format!("{e}\n")),
+    };
+    let provider_cfg = settings.provider;
     let complexity = match flag_value(args, "--complexity") {
         Some(raw) => match TaskComplexity::parse(&raw) {
-            Some(tier) => tier,
+            Some(tier) => Some(tier),
             None => {
                 return CliOutput::err(
                     2,
@@ -226,10 +259,11 @@ fn cmd_run(args: &[String]) -> CliOutput {
                 );
             }
         },
-        None => TaskComplexity::Engineering,
+        None => None,
     };
     let explicit_max_steps = match flag_value(args, "--max-steps") {
         Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => return CliOutput::err(2, "--max-steps must be positive\n"),
             Ok(steps) => Some(steps),
             Err(err) => {
                 return CliOutput::err(2, format!("invalid --max-steps `{raw}`: {err}\n"));
@@ -239,41 +273,54 @@ fn cmd_run(args: &[String]) -> CliOutput {
     };
     let ruleset = match flag_value(args, "--permission") {
         Some(raw) => match parse_ruleset(&raw) {
-            Some(r) => r,
+            Some(r) => Some(r),
             None => {
                 return CliOutput::err(2, format!("invalid --permission `{raw}`\n"));
             }
         },
-        None => PermissionRuleset::PlanOnly,
+        None => None,
     };
     let auto_approve = args.iter().any(|a| a == "--yes" || a == "-y");
     let required_files = repeated_flag_values(args, "--require-file");
 
     let store = FileSessionStore::new(&session_root);
     let session_id = flag_value(args, "--session").unwrap_or_else(|| format!("sess_{}", now_ms()));
-    let mut session = store
-        .load_session(&session_id)
-        .unwrap_or_else(|_| Session::new(&session_id, &workspace));
-    let turn_id = format!("turn_{}", now_ms());
-
+    let turn_id = format!("turn_{}_{}", now_ms(), std::process::id());
+    let lease = match TurnLease::acquire(&store, &session_id, &turn_id) {
+        Ok(lease) => lease,
+        Err(e @ LeaseError::LeaseConflict { .. }) => {
+            return CliOutput::err(1, format!("lease_conflict: {e}\n"));
+        }
+        Err(e) => return CliOutput::err(1, format!("session lease error: {e}\n")),
+    };
+    let mut session = match store.load_session(&session_id) {
+        Ok(session) => session,
+        Err(e) if e.to_string().starts_with("Session state not found:") => {
+            Session::new(&session_id, &workspace)
+        }
+        Err(e) => return CliOutput::err(1, format!("cannot resume session: {e}\n")),
+    };
     let mut turn_cfg = TurnConfig::new(&workspace, &session.id, &turn_id, &prompt);
+    if let Some(name) = settings.preset
+        && let Err(e) = turn_cfg.apply_preset(&name)
+    {
+        return CliOutput::err(2, format!("{e}\n"));
+    }
     turn_cfg.provider_name = provider_cfg.provider.clone();
     turn_cfg.model_id = provider_cfg.model.clone();
-    turn_cfg.permission_ruleset = ruleset.clone();
-    turn_cfg.guard = ExecutionGuardConfig {
-        complexity,
-        explicit_max_steps,
-        closeout: CloseoutSpec {
-            required_files,
-            required_commands: Vec::new(),
-        },
-        ..ExecutionGuardConfig::default()
+    if let Some(ruleset) = ruleset {
+        turn_cfg.permission_ruleset = ruleset;
+    }
+    turn_cfg.set_budget(complexity, explicit_max_steps);
+    turn_cfg.guard.closeout = CloseoutSpec {
+        required_files,
+        required_commands: repeated_flag_values(args, "--require-cmd"),
     };
-    turn_cfg.fold = ToolOutputFoldConfig::default();
-
+    turn_cfg.context_token_budget = settings.context_budget.or(turn_cfg.context_token_budget);
+    turn_cfg.mcp = settings.mcp;
     let toolkit = Toolkit::with_builtins();
-    let permissions = PermissionManager::from_ruleset(ruleset);
-    let mut driver = HttpModelDriver::new(provider_cfg);
+    let permissions = turn_cfg.permissions();
+    let mut driver = HttpModelDriver::new(provider_cfg).with_fallbacks(settings.fallbacks);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut allow_gate = AllowAllApprovalGate;
     let mut deny_gate = DenyAllApprovalGate;
@@ -283,7 +330,7 @@ fn cmd_run(args: &[String]) -> CliOutput {
         &mut deny_gate
     };
 
-    let outcome = match run_agent_turn(
+    let outcome = match run_leased_turn(
         &turn_cfg,
         &store,
         &mut session,
@@ -293,6 +340,7 @@ fn cmd_run(args: &[String]) -> CliOutput {
         gate,
         &cancel,
         &mut |_| {},
+        lease.lease(),
     ) {
         Ok(outcome) => outcome,
         Err(err) => return CliOutput::err(1, format!("turn error: {err}\n")),
@@ -655,6 +703,11 @@ fn positional_prompt(args: &[String]) -> String {
         "--complexity",
         "--max-steps",
         "--require-file",
+        "--require-cmd",
+        "--preset",
+        "--fallback-model",
+        "--context-budget",
+        "--mcp-config",
         "--permission",
         "--format",
     ];
@@ -674,16 +727,6 @@ fn positional_prompt(args: &[String]) -> String {
         i += 1;
     }
     positionals.join(" ")
-}
-
-fn parse_ruleset(raw: &str) -> Option<PermissionRuleset> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "full" => Some(PermissionRuleset::Full),
-        "none" => Some(PermissionRuleset::None),
-        "plan_only" | "plan-only" | "ask" => Some(PermissionRuleset::PlanOnly),
-        "readonly" | "read_only" => Some(PermissionRuleset::Readonly),
-        _ => None,
-    }
 }
 
 fn default_workspace() -> PathBuf {

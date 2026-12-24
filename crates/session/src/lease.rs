@@ -421,6 +421,23 @@ impl SessionLeaseManager {
         read_lease_state(&self.lease_path(session_id))
     }
 
+    /// Run maintenance without racing a new acquisition or incrementing the fencing token.
+    /// The callback holds the session lock and must not call other lease operations.
+    pub fn with_idle_session<T>(
+        &self,
+        session_id: &str,
+        maintain: impl FnOnce() -> SessionResult<T>,
+    ) -> SessionResult<Option<T>> {
+        validate_session_id(session_id)?;
+        let _lock = self.lock_session(session_id)?;
+        if read_lease_state(&self.lease_path(session_id))?
+            .is_some_and(|state| state.active && state.expires_at_ms > current_time_ms())
+        {
+            return Ok(None);
+        }
+        maintain().map(Some)
+    }
+
     /// Verifies that `lease` is still the active, unexpired owner with the latest fencing token.
     pub fn verify(&self, lease: &SessionLease) -> Result<(), LeaseError> {
         self.verify_at(lease, current_time_ms())

@@ -1,0 +1,177 @@
+//! Persist only supported session defaults. Resolve turn overrides before
+//! applying a preset, so a preset switch never inherits derived values.
+use std::collections::BTreeMap;
+
+use openharness_core::{
+    FallbackModel, HttpModelDriver, TaskComplexity, TurnConfig, apply_endpoint, parse_ruleset,
+    scenario_preset,
+};
+use openharness_protocol::{PermissionAction, PermissionManager, permission_rule};
+use openharness_session::Session;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::SidecarConfig;
+
+#[derive(Deserialize, Serialize)]
+struct Rule {
+    tool: String,
+    action: PermissionAction,
+    pattern: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Options {
+    preset: Option<String>,
+    complexity: Option<String>,
+    max_steps: Option<u64>,
+    required_files: Option<Vec<String>>,
+    required_commands: Option<Vec<String>>,
+    permission_ruleset: Option<String>,
+    permission_rules: Option<Vec<Rule>>,
+    remaining_step_warn_threshold: Option<u64>,
+    repeat_call_threshold: Option<usize>,
+    inspection_loop_threshold: Option<usize>,
+    fold_max_bytes: Option<usize>,
+    fold_max_lines: Option<usize>,
+    context_token_budget: Option<u64>,
+    model: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    wire_api: Option<String>,
+    fallback_models: Option<Vec<FallbackModel>>,
+}
+
+impl Options {
+    fn parse(body: &Value, inherited: &BTreeMap<String, Value>) -> Result<Self, String> {
+        let fields = body.as_object().ok_or("expected a JSON object")?;
+        let mut settings = json!(inherited);
+        for (k, value) in fields {
+            let key = match k.as_str() {
+                "context_budget" => "context_token_budget",
+                "permission" => "permission_ruleset",
+                "fallback_endpoints" | "fallback_model" => "fallback_models",
+                _ => k,
+            };
+            settings[key] = if key == "fallback_models" && value.is_string() {
+                json!([value])
+            } else {
+                value.clone()
+            };
+        }
+        let options: Self = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+        if let Some(preset) = &options.preset {
+            scenario_preset(preset)?;
+        }
+        if let Some(tier) = &options.complexity
+            && TaskComplexity::parse(tier).is_none()
+        {
+            return Err("unknown complexity".into());
+        }
+        if let Some(name) = &options.permission_ruleset
+            && parse_ruleset(name).is_none()
+        {
+            return Err("unknown permission_ruleset".into());
+        }
+        if options.context_token_budget == Some(0) || options.max_steps == Some(0) {
+            return Err("context_token_budget and max_steps must be positive".into());
+        }
+        Ok(options)
+    }
+}
+
+pub(super) fn session_defaults(body: &Value) -> Result<BTreeMap<String, Value>, String> {
+    let options = Options::parse(body, &BTreeMap::new())?;
+    let mut metadata: BTreeMap<String, Value> =
+        serde_json::from_value(json!(options)).map_err(|e| e.to_string())?;
+    metadata.retain(|_, v| !v.is_null());
+    if let Some(title) = body.get("title").and_then(Value::as_str) {
+        metadata.insert("title".into(), json!(title));
+    }
+    Ok(metadata)
+}
+
+pub(super) fn prepare_turn(
+    config: &SidecarConfig,
+    session: &Session,
+    turn_id: &str,
+    prompt: &str,
+    body: &Value,
+) -> Result<(TurnConfig, PermissionManager, HttpModelDriver), String> {
+    let options = Options::parse(body, &session.metadata)?;
+    let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
+    turn.permission_ruleset = config.permission_ruleset.clone();
+    if let Some(name) = options.preset.as_ref().or(config.preset.as_ref()) {
+        turn.apply_preset(name)?;
+    }
+    if let Some(ruleset) = options
+        .permission_ruleset
+        .as_deref()
+        .and_then(parse_ruleset)
+        .or_else(|| config.permission_override.clone())
+    {
+        turn.permission_ruleset = ruleset;
+    }
+    let mut permissions = turn.permissions();
+    for rule in options.permission_rules.unwrap_or_default() {
+        permissions.add_rule(permission_rule(
+            &rule.tool,
+            rule.action,
+            rule.pattern.as_deref(),
+        ));
+    }
+
+    turn.set_budget(
+        options
+            .complexity
+            .as_deref()
+            .and_then(TaskComplexity::parse),
+        options.max_steps,
+    );
+    turn.guard.closeout.required_files = options.required_files.unwrap_or_default();
+    turn.guard.closeout.required_commands = options.required_commands.unwrap_or_default();
+    if let Some(v) = options.remaining_step_warn_threshold {
+        turn.guard.remaining_step_warn_threshold = v;
+    }
+    if let Some(v) = options.repeat_call_threshold {
+        turn.guard.repeat_call_threshold = v;
+    }
+    if let Some(v) = options.inspection_loop_threshold {
+        turn.guard.inspection_loop_threshold = v;
+    }
+    if let Some(v) = options.fold_max_bytes {
+        turn.fold.max_bytes = v;
+    }
+    if let Some(v) = options.fold_max_lines {
+        turn.fold.max_lines = v;
+    }
+    turn.context_token_budget = options
+        .context_token_budget
+        .or(config.context_token_budget)
+        .or(turn.context_token_budget);
+    turn.system_prompt = body
+        .get("system_prompt")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    turn.mcp = config.mcp.clone();
+
+    let mut provider = config.provider.clone();
+    apply_endpoint(
+        &mut provider,
+        options.provider.as_deref(),
+        options.base_url.as_deref(),
+        options.wire_api.as_deref(),
+        body.get("api_key").and_then(Value::as_str),
+    );
+    if let Some(model) = options.model {
+        provider.model = model;
+    }
+    turn.model_id = provider.model.clone();
+    turn.provider_name = provider.provider.clone();
+    let driver = HttpModelDriver::new(provider).with_fallbacks(
+        options
+            .fallback_models
+            .unwrap_or_else(|| config.fallback_models.clone()),
+    );
+    Ok((turn, permissions, driver))
+}

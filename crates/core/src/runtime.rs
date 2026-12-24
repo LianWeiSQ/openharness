@@ -12,26 +12,28 @@ use std::{
 };
 
 use openharness_protocol::{
-    ApprovalDecision, ApprovalRequestRecord, ChatMessage, PermissionManager, PermissionRuleset,
-    Role, SidecarEvent, ToolCall, ToolResult, ToolSchema, Usage, pattern_for,
+    ApprovalDecision, ApprovalRequestRecord, ChatMessage, KernelProtection, PermissionManager,
+    PermissionRuleset, Role, SidecarEvent, ToolResult, ToolSchema, Usage, pattern_for,
 };
-use openharness_provider::{ProviderRequestConfig, ProviderStepResponse, call_provider_step};
+use openharness_provider::{NormalizedUsage, ProviderExecutionMetadata, ProviderStepResponse};
 use openharness_session::{
-    FileSessionStore, Session, SessionArtifactRecord, SessionEventOptions, SessionStatus,
-    StartRunOptions,
+    FileSessionStore, Session, SessionArtifactRecord, SessionEventOptions, SessionLease,
+    SessionStatus, StartRunOptions,
 };
-use openharness_tools::{ToolContext, Toolkit};
+use openharness_tools::{SecretRedactor, Toolkit, mcp::McpConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    ContextPackBuildOptions, ContextPackBuilder, ContextPackInput,
+    ContextPackBuildOptions, ContextPackBuilder, ContextPackInput, TurnLease,
     compaction::{CompactionContext, ContextBudgetConfig, MicroCompactor},
-    folding::{ToolOutputFoldConfig, enforce_tool_pair_integrity, fold_tool_output},
+    folding::{ToolOutputFoldConfig, fold_tool_output},
     guard::{
         CloseoutStatus, ExecutionGuard, ExecutionGuardConfig, GuardMetricsSnapshot, GuardWarning,
         ToolCallGuardDecision,
     },
+    live_model::accumulate_usage,
+    turn_tools::TurnTools,
 };
 
 pub trait ModelDriver: Send {
@@ -41,30 +43,13 @@ pub trait ModelDriver: Send {
         messages: &[ChatMessage],
         tools: &[ToolSchema],
     ) -> Result<ProviderStepResponse, String>;
-}
 
-/// Live HTTP provider driver using `openharness-provider`.
-pub struct HttpModelDriver {
-    pub config: ProviderRequestConfig,
-}
-
-impl HttpModelDriver {
-    #[must_use]
-    pub fn new(config: ProviderRequestConfig) -> Self {
-        Self { config }
+    fn execution_metadata(&self) -> Option<&ProviderExecutionMetadata> {
+        None
     }
 }
 
-impl ModelDriver for HttpModelDriver {
-    fn step(
-        &mut self,
-        system_prompt: Option<&str>,
-        messages: &[ChatMessage],
-        tools: &[ToolSchema],
-    ) -> Result<ProviderStepResponse, String> {
-        call_provider_step(&self.config, system_prompt, messages, tools)
-    }
-}
+pub use crate::live_model::HttpModelDriver;
 
 /// Deterministic scripted driver for tests and offline reproducible examples.
 pub struct ScriptedModelDriver {
@@ -167,6 +152,11 @@ pub struct TurnConfig {
     pub turn_id: String,
     pub prompt: String,
     #[serde(default)]
+    pub preset: Option<String>,
+    /// Only the embedding host may configure executable MCP servers.
+    #[serde(skip)]
+    pub mcp: McpConfig,
+    #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub provider_name: String,
@@ -202,11 +192,13 @@ impl TurnConfig {
             turn_id: turn_id.into(),
             prompt: prompt.into(),
             system_prompt: None,
+            preset: None,
+            mcp: McpConfig::default(),
             provider_name: "openai".to_string(),
             model_id: "gpt-4o-mini".to_string(),
             guard: ExecutionGuardConfig::default(),
             fold: ToolOutputFoldConfig::default(),
-            context_token_budget: None,
+            context_token_budget: Some(crate::DEFAULT_MAX_INPUT_TOKENS),
             compaction: None,
             permission_ruleset: PermissionRuleset::PlanOnly,
         }
@@ -242,7 +234,13 @@ pub struct TurnOutcome {
     pub answer: String,
     pub steps: u64,
     pub tool_calls: u64,
-    pub usage: Usage,
+    pub usage: NormalizedUsage,
+    #[serde(default)]
+    pub kernel_protection: KernelProtection,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub context_token_budget: Option<u64>,
     pub closeout_status: CloseoutStatus,
     pub missing_artifacts: Vec<String>,
     pub warnings: Vec<GuardWarning>,
@@ -267,6 +265,44 @@ pub fn run_agent_turn(
     cancel_flag: &Arc<AtomicBool>,
     event_sink: &mut dyn FnMut(SidecarEvent),
 ) -> Result<TurnOutcome, String> {
+    let lease = TurnLease::acquire(store, &config.session_id, &config.turn_id)
+        .map_err(|e| e.to_string())?;
+    run_leased_turn(
+        config,
+        store,
+        session,
+        permissions,
+        toolkit,
+        driver,
+        approval_gate,
+        cancel_flag,
+        event_sink,
+        lease.lease(),
+    )
+}
+
+/// Execute after acquiring the session lease at admission, before the session was loaded.
+#[allow(clippy::too_many_arguments)]
+pub fn run_leased_turn(
+    config: &TurnConfig,
+    store: &FileSessionStore,
+    session: &mut Session,
+    permissions: PermissionManager,
+    toolkit: &Toolkit,
+    driver: &mut dyn ModelDriver,
+    approval_gate: &mut dyn ApprovalGate,
+    cancel_flag: &Arc<AtomicBool>,
+    event_sink: &mut dyn FnMut(SidecarEvent),
+    lease: &SessionLease,
+) -> Result<TurnOutcome, String> {
+    if session.id != config.session_id || lease.session_id != config.session_id {
+        return Err("turn/session lease mismatch".into());
+    }
+    let mut protection = KernelProtection {
+        lease_fencing_token: lease.fencing_token_value(),
+        ..Default::default()
+    };
+    let redactor = SecretRedactor::new();
     let mut seq = 0_u64;
     let mut emit = |method: &str, params: Value| {
         seq += 1;
@@ -286,19 +322,22 @@ pub fn run_agent_turn(
 
     session.status = SessionStatus::Running;
     store
-        .start_run(
-            session,
-            StartRunOptions {
-                run_id: config.turn_id.clone(),
-                trace_id: format!("trace_{}", config.turn_id),
-                agent_name: "openharness".to_string(),
-                model_id: Some(config.model_id.clone()),
-                provider_id: Some(config.provider_name.clone()),
-                permission: config.permission_ruleset.as_str().to_string(),
-                max_steps,
-                started_at_ms: None,
-            },
-        )
+        .lease_manager()
+        .fenced_write(lease, |_| {
+            store.start_run(
+                session,
+                StartRunOptions {
+                    run_id: config.turn_id.clone(),
+                    trace_id: format!("trace_{}", config.turn_id),
+                    agent_name: "openharness".to_string(),
+                    model_id: Some(config.model_id.clone()),
+                    provider_id: Some(config.provider_name.clone()),
+                    permission: config.permission_ruleset.as_str().to_string(),
+                    max_steps,
+                    started_at_ms: None,
+                },
+            )
+        })
         .map_err(|err| format!("failed to start durable run: {err}"))?;
 
     // Append user prompt to durable session ledger.
@@ -306,7 +345,7 @@ pub fn run_agent_turn(
     let user_index = session.messages.len() as u64;
     session.add(user_msg.clone());
     store
-        .append_message(session, &user_msg, &config.turn_id, user_index)
+        .append_message_fenced(session, &user_msg, &config.turn_id, user_index, lease)
         .map_err(|err| format!("failed to persist user message: {err}"))?;
 
     emit(
@@ -314,64 +353,59 @@ pub fn run_agent_turn(
         json!({
             "session_id": config.session_id,
             "turn_id": config.turn_id,
+            "preset": config.preset,
+            "kernel_protection": protection,
+            "context_token_budget": config.context_token_budget,
             "complexity": guard.budget().complexity.as_str(),
             "max_steps": max_steps,
             "explicit_max_steps": guard.budget().explicit_override,
         }),
     );
 
-    let all_tools: Vec<ToolSchema> = toolkit.get_all_tools("local");
-
-    let mut tool_ctx = ToolContext::new(&config.workspace);
-    // ExecutionGuard owns permission enforcement and approval gating above the toolkit.
-    tool_ctx.dangerously_skip_permissions = true;
-    tool_ctx.agent_options.insert(
-        "artifacts_dir".to_string(),
-        json!(store.artifacts_dir(&config.session_id).to_string_lossy()),
-    );
-
-    let mut total_usage = Usage::default();
+    let mut tools = TurnTools::new(config, store, lease, toolkit).inspect_err(|_| {
+        session.status = SessionStatus::Stop;
+        let _ = store.save_state_fenced(session, Some(&config.turn_id), lease);
+    })?;
+    let all_tools = tools.schemas();
+    let mut total_usage = NormalizedUsage::default();
     let mut total_tool_calls = 0_u64;
-    let mut compactions = 0_u64;
+    let mut failure = None;
+    let save_status = |session: &mut Session, status| -> Result<(), String> {
+        session.status = status;
+        store
+            .save_state_fenced(session, Some(&config.turn_id), lease)
+            .map_err(|e| e.to_string())
+    };
     let mut folded_artifacts: Vec<SessionArtifactRecord> = Vec::new();
     let mut steering_messages: Vec<String> = Vec::new();
     let mut final_answer = String::new();
     let mut steps_completed = 0_u64;
 
-    let active_compaction_budget = config.compaction.clone().or_else(|| {
-        config
-            .context_token_budget
-            .map(ContextBudgetConfig::from_input_limit)
+    let active_compaction_budget = config.compaction.clone().unwrap_or_else(|| {
+        let mut budget = ContextBudgetConfig::from_input_limit(
+            config
+                .context_token_budget
+                .unwrap_or(crate::DEFAULT_MAX_INPUT_TOKENS),
+        );
+        if config.preset.as_deref() == Some("log-triage") {
+            budget.compaction_trigger_ratio = 0.75;
+            budget.recent_verbatim_turns = 3;
+        }
+        budget
     });
-
-    for step in 1..=max_steps {
+    let status = 'turn: loop {
+        if steps_completed >= max_steps {
+            break if guard.check_closeout(&config.workspace).is_complete()
+                && !final_answer.is_empty()
+            {
+                TurnStatus::Completed
+            } else {
+                TurnStatus::Incomplete
+            };
+        }
+        let step = steps_completed + 1;
         if cancel_flag.load(Ordering::SeqCst) {
-            session.status = SessionStatus::Stop;
-            let _ = store.save_state(session, Some(&config.turn_id));
-            emit(
-                "turn/cancelled",
-                json!({
-                    "session_id": config.session_id,
-                    "turn_id": config.turn_id,
-                    "step": step,
-                }),
-            );
-            return Ok(TurnOutcome {
-                session_id: config.session_id.clone(),
-                turn_id: config.turn_id.clone(),
-                status: TurnStatus::Cancelled,
-                answer: final_answer,
-                steps: steps_completed,
-                tool_calls: total_tool_calls,
-                usage: total_usage,
-                closeout_status: guard.metrics().closeout_status,
-                missing_artifacts: Vec::new(),
-                warnings: guard.warnings().to_vec(),
-                folded_artifacts,
-                guard_metrics: guard.metrics(),
-                compactions,
-                error: None,
-            });
+            break 'turn TurnStatus::Cancelled;
         }
 
         steps_completed = step;
@@ -389,11 +423,7 @@ pub fn run_agent_turn(
             steering_messages.clear();
         }
         let pack_options = ContextPackBuildOptions {
-            token_budget: if active_compaction_budget.is_some() {
-                None
-            } else {
-                config.context_token_budget
-            },
+            token_budget: None,
             trace_only: false,
             tool_context_preview_bytes: config.fold.max_bytes as u64,
             tool_context_preview_lines: config.fold.max_lines as u64,
@@ -406,7 +436,7 @@ pub fn run_agent_turn(
             tools: step_tools.clone(),
             ..ContextPackInput::default()
         });
-        let projected_messages = if let Some(budget_cfg) = active_compaction_budget.as_ref() {
+        let projected_messages = {
             let closeout_spec =
                 (!guard.closeout_spec().is_empty()).then(|| guard.closeout_spec().clone());
             let closeout_check = closeout_spec
@@ -423,14 +453,21 @@ pub fn run_agent_turn(
                 guard_warnings: guard.warnings().to_vec(),
                 workspace: Some(config.workspace.clone()),
             };
-            let projection =
-                MicroCompactor::new(budget_cfg.clone()).compact(&pack.messages, &compaction_ctx);
+            let projection = MicroCompactor::new(active_compaction_budget.clone())
+                .compact(&pack.messages, &compaction_ctx);
             if projection.compacted {
-                compactions += 1;
+                protection.compaction_runs += 1;
+                protection.compacted_tokens_saved =
+                    protection.compacted_tokens_saved.saturating_add(
+                        projection
+                            .original_tokens
+                            .saturating_sub(projection.projected_tokens),
+                    );
                 emit(
                     "context/compacted",
                     json!({
                         "step": step,
+                        "kernel_protection": protection,
                         "original_tokens": projection.original_tokens,
                         "projected_tokens": projection.projected_tokens,
                         "effective_input_budget": projection.effective_input_budget,
@@ -442,8 +479,6 @@ pub fn run_agent_turn(
                 );
             }
             projection.messages
-        } else {
-            enforce_tool_pair_integrity(pack.messages)
         };
 
         let step_response = match driver.step(
@@ -453,59 +488,33 @@ pub fn run_agent_turn(
         ) {
             Ok(resp) => resp,
             Err(err) => {
-                session.status = SessionStatus::Stop;
-                let _ = store.save_state(session, Some(&config.turn_id));
-                emit(
-                    "turn/failed",
-                    json!({
-                        "session_id": config.session_id,
-                        "turn_id": config.turn_id,
-                        "step": step,
-                        "error": err,
-                    }),
-                );
-                return Ok(TurnOutcome {
-                    session_id: config.session_id.clone(),
-                    turn_id: config.turn_id.clone(),
-                    status: TurnStatus::Failed,
-                    answer: final_answer,
-                    steps: steps_completed,
-                    tool_calls: total_tool_calls,
-                    usage: total_usage,
-                    closeout_status: guard.metrics().closeout_status,
-                    missing_artifacts: Vec::new(),
-                    warnings: guard.warnings().to_vec(),
-                    folded_artifacts,
-                    guard_metrics: guard.metrics(),
-                    compactions,
-                    error: Some(err),
-                });
+                failure = Some(redactor.redact_str(&err));
+                break 'turn TurnStatus::Failed;
             }
         };
-
-        total_usage.input_tokens = total_usage
-            .input_tokens
-            .saturating_add(step_response.usage.input_tokens);
-        total_usage.output_tokens = total_usage
-            .output_tokens
-            .saturating_add(step_response.usage.output_tokens);
-        total_usage.cost += step_response.usage.cost;
-
-        if !step_response.text.is_empty() {
-            final_answer = step_response.text.clone();
+        let metadata = driver.execution_metadata();
+        protection.failover_used |= metadata.is_some_and(|m| m.failover_occurred);
+        accumulate_usage(&mut total_usage, metadata, &step_response.usage);
+        emit(
+            "provider/usage",
+            json!({"step": step, "usage": total_usage, "kernel_protection": protection}),
+        );
+        let text = redactor.redact_str(&step_response.text);
+        if !text.is_empty() {
+            final_answer.clone_from(&text);
             emit(
                 "item/agentMessage/delta",
                 json!({
                     "session_id": config.session_id,
                     "turn_id": config.turn_id,
                     "step": step,
-                    "delta": step_response.text,
+                    "delta": text,
                 }),
             );
         }
 
         // Persist assistant message (with tool_calls metadata when present).
-        let mut assistant_msg = ChatMessage::new(Role::Assistant, step_response.text.clone());
+        let mut assistant_msg = ChatMessage::new(Role::Assistant, text);
         if !step_response.tool_calls.is_empty() {
             let calls_json: Vec<Value> = step_response
                 .tool_calls
@@ -514,7 +523,7 @@ pub fn run_agent_turn(
                     json!({
                         "call_id": c.call_id,
                         "name": c.name,
-                        "input": c.input,
+                        "input": redactor.redact_value(&c.input).0,
                     })
                 })
                 .collect();
@@ -524,7 +533,15 @@ pub fn run_agent_turn(
         }
         let assistant_index = session.messages.len() as u64;
         session.add(assistant_msg.clone());
-        let _ = store.append_message(session, &assistant_msg, &config.turn_id, assistant_index);
+        store
+            .append_message_fenced(
+                session,
+                &assistant_msg,
+                &config.turn_id,
+                assistant_index,
+                lease,
+            )
+            .map_err(|e| e.to_string())?;
 
         // If the model emitted no tool calls, verify closeout deliverables before finishing (Issue #3).
         if step_response.tool_calls.is_empty() {
@@ -536,113 +553,24 @@ pub fn run_agent_turn(
                     }
                     continue;
                 }
-                let warn = guard.record_closeout_incomplete_warning(step, &closeout);
-                emit("guard/warning", json!(warn));
-                let mut missing = closeout.missing_files.clone();
-                missing.extend(closeout.missing_commands.clone());
-                session.status = SessionStatus::Stop;
-                let _ = store.save_state(session, Some(&config.turn_id));
-                emit(
-                    "turn/completed",
-                    json!({
-                        "session_id": config.session_id,
-                        "turn_id": config.turn_id,
-                        "status": TurnStatus::Incomplete.as_str(),
-                        "closeout_status": closeout.status.as_str(),
-                        "missing_artifacts": missing,
-                        "answer": final_answer,
-                        "steps": steps_completed,
-                        "tool_calls": total_tool_calls,
-                    }),
-                );
-                return Ok(TurnOutcome {
-                    session_id: config.session_id.clone(),
-                    turn_id: config.turn_id.clone(),
-                    status: TurnStatus::Incomplete,
-                    answer: final_answer,
-                    steps: steps_completed,
-                    tool_calls: total_tool_calls,
-                    usage: total_usage,
-                    closeout_status: closeout.status,
-                    missing_artifacts: missing,
-                    warnings: guard.warnings().to_vec(),
-                    folded_artifacts,
-                    guard_metrics: guard.metrics(),
-                    compactions,
-                    error: None,
-                });
+                break 'turn TurnStatus::Incomplete;
             }
-
-            session.status = SessionStatus::Stop;
-            let _ = store.save_state(session, Some(&config.turn_id));
-            emit(
-                "turn/completed",
-                json!({
-                    "session_id": config.session_id,
-                    "turn_id": config.turn_id,
-                    "status": TurnStatus::Completed.as_str(),
-                    "closeout_status": closeout.status.as_str(),
-                    "answer": final_answer,
-                    "steps": steps_completed,
-                    "tool_calls": total_tool_calls,
-                }),
-            );
-            return Ok(TurnOutcome {
-                session_id: config.session_id.clone(),
-                turn_id: config.turn_id.clone(),
-                status: TurnStatus::Completed,
-                answer: final_answer,
-                steps: steps_completed,
-                tool_calls: total_tool_calls,
-                usage: total_usage,
-                closeout_status: closeout.status,
-                missing_artifacts: Vec::new(),
-                warnings: guard.warnings().to_vec(),
-                folded_artifacts,
-                guard_metrics: guard.metrics(),
-                compactions,
-                error: None,
-            });
+            break 'turn TurnStatus::Completed;
         }
 
-        // Execute tool calls for this step with ExecutionGuard + Approval Gate + ContextPack Folding.
-        let mut step_executed: Vec<(String, Value, bool)> = Vec::new();
+        let mut step_executed = Vec::new();
         for call in &step_response.tool_calls {
             if cancel_flag.load(Ordering::SeqCst) {
-                session.status = SessionStatus::Stop;
-                let _ = store.save_state(session, Some(&config.turn_id));
-                emit(
-                    "turn/cancelled",
-                    json!({
-                        "session_id": config.session_id,
-                        "turn_id": config.turn_id,
-                        "step": step,
-                    }),
-                );
-                return Ok(TurnOutcome {
-                    session_id: config.session_id.clone(),
-                    turn_id: config.turn_id.clone(),
-                    status: TurnStatus::Cancelled,
-                    answer: final_answer,
-                    steps: steps_completed,
-                    tool_calls: total_tool_calls,
-                    usage: total_usage,
-                    closeout_status: guard.metrics().closeout_status,
-                    missing_artifacts: Vec::new(),
-                    warnings: guard.warnings().to_vec(),
-                    folded_artifacts,
-                    guard_metrics: guard.metrics(),
-                    compactions,
-                    error: None,
-                });
+                break 'turn TurnStatus::Cancelled;
             }
 
             let decision = guard.before_tool_call(&call.name, &call.input);
             let tool_result = match decision {
                 ToolCallGuardDecision::Allow => {
-                    execute_guarded_tool(call, toolkit, &mut tool_ctx, step, &mut emit)
+                    tools.execute(call, step, &mut protection, &mut emit)?
                 }
                 ToolCallGuardDecision::Deny { reason, .. } => {
+                    let reason = redactor.redact_str(&reason);
                     emit(
                         "item/toolCall/failed",
                         json!({
@@ -688,22 +616,20 @@ pub fn run_agent_turn(
                         turn_id: config.turn_id.clone(),
                         tool_call_id: call.call_id.clone(),
                         tool_name: tool.clone(),
-                        pattern: pattern.clone(),
-                        input: call.input.clone(),
+                        pattern: redactor.redact_str(&pattern),
+                        input: redactor.redact_value(&call.input).0,
                         created_at_ms: now_ms(),
                         decision: None,
                         reason: None,
                         resolved_at_ms: None,
                     };
-                    session.status = SessionStatus::Paused;
-                    let _ = store.save_state(session, Some(&config.turn_id));
+                    save_status(session, SessionStatus::Paused)?;
                     emit("turn/approval_requested", json!(approval_req));
 
                     let outcome = approval_gate.request_approval(approval_req);
                     match outcome {
                         ApprovalOutcome::Approved => {
-                            session.status = SessionStatus::Running;
-                            let _ = store.save_state(session, Some(&config.turn_id));
+                            save_status(session, SessionStatus::Running)?;
                             emit(
                                 "turn/approval_resolved",
                                 json!({
@@ -713,13 +639,9 @@ pub fn run_agent_turn(
                                 }),
                             );
                             match guard.check_repeat_loop(&call.name, &call.input) {
-                                ToolCallGuardDecision::Allow => execute_guarded_tool(
-                                    call,
-                                    toolkit,
-                                    &mut tool_ctx,
-                                    step,
-                                    &mut emit,
-                                ),
+                                ToolCallGuardDecision::Allow => {
+                                    tools.execute(call, step, &mut protection, &mut emit)?
+                                }
                                 ToolCallGuardDecision::BlockedRepeatLoop { message, .. } => {
                                     steering_messages.push(format!("[EXECUTION GUARD] {message}"));
                                     ToolResult {
@@ -741,8 +663,8 @@ pub fn run_agent_turn(
                             }
                         }
                         ApprovalOutcome::Denied(reason) => {
-                            session.status = SessionStatus::Running;
-                            let _ = store.save_state(session, Some(&config.turn_id));
+                            let reason = redactor.redact_str(&reason);
+                            save_status(session, SessionStatus::Running)?;
                             emit(
                                 "turn/approval_resolved",
                                 json!({
@@ -762,34 +684,7 @@ pub fn run_agent_turn(
                                 )]),
                             }
                         }
-                        ApprovalOutcome::Cancelled => {
-                            session.status = SessionStatus::Stop;
-                            let _ = store.save_state(session, Some(&config.turn_id));
-                            emit(
-                                "turn/cancelled",
-                                json!({
-                                    "session_id": config.session_id,
-                                    "turn_id": config.turn_id,
-                                    "step": step,
-                                }),
-                            );
-                            return Ok(TurnOutcome {
-                                session_id: config.session_id.clone(),
-                                turn_id: config.turn_id.clone(),
-                                status: TurnStatus::Cancelled,
-                                answer: final_answer,
-                                steps: steps_completed,
-                                tool_calls: total_tool_calls,
-                                usage: total_usage,
-                                closeout_status: guard.metrics().closeout_status,
-                                missing_artifacts: Vec::new(),
-                                warnings: guard.warnings().to_vec(),
-                                folded_artifacts,
-                                guard_metrics: guard.metrics(),
-                                compactions,
-                                error: None,
-                            });
-                        }
+                        ApprovalOutcome::Cancelled => break 'turn TurnStatus::Cancelled,
                     }
                 }
             };
@@ -804,6 +699,10 @@ pub fn run_agent_turn(
                 .as_ref()
                 .map(|err| format!("ERROR: {err}"))
                 .unwrap_or_else(|| tool_result.output.clone());
+            let fence = store
+                .lease_manager()
+                .guard_write(lease)
+                .map_err(|e| e.to_string())?;
             let folded = fold_tool_output(
                 store,
                 &config.session_id,
@@ -814,6 +713,7 @@ pub fn run_agent_turn(
                 &config.fold,
             )?;
 
+            drop(fence);
             let mut tool_msg = ChatMessage::new(Role::Tool, folded.projected_content.clone());
             tool_msg.name = Some(call.name.clone());
             tool_msg.tool_call_id = Some(call.call_id.clone());
@@ -850,28 +750,36 @@ pub fn run_agent_turn(
 
             let tool_msg_index = session.messages.len() as u64;
             session.add(tool_msg.clone());
-            let _ = store.append_message(session, &tool_msg, &config.turn_id, tool_msg_index);
-            let _ = store.record_event(
-                &config.session_id,
-                &config.turn_id,
-                if succeeded {
-                    "tool.call.finished"
-                } else {
-                    "tool.call.failed"
-                },
-                SessionEventOptions {
-                    kind: "tool".to_string(),
-                    status: if succeeded { "ok" } else { "error" }.to_string(),
-                    attributes: BTreeMap::from([
-                        ("call_id".to_string(), json!(call.call_id)),
-                        ("tool".to_string(), json!(call.name)),
-                        ("pattern".to_string(), json!(pattern_for(&call.input))),
-                        ("folded".to_string(), json!(folded.folded)),
-                        ("original_bytes".to_string(), json!(folded.original_bytes)),
-                    ]),
-                    ..SessionEventOptions::default()
-                },
-            );
+            store
+                .append_message_fenced(session, &tool_msg, &config.turn_id, tool_msg_index, lease)
+                .map_err(|e| e.to_string())?;
+            store
+                .record_event_fenced(
+                    &config.session_id,
+                    &config.turn_id,
+                    if succeeded {
+                        "tool.call.finished"
+                    } else {
+                        "tool.call.failed"
+                    },
+                    SessionEventOptions {
+                        kind: "tool".to_string(),
+                        status: if succeeded { "ok" } else { "error" }.to_string(),
+                        attributes: BTreeMap::from([
+                            ("call_id".to_string(), json!(call.call_id)),
+                            ("tool".to_string(), json!(call.name)),
+                            (
+                                "pattern".to_string(),
+                                json!(redactor.redact_str(&pattern_for(&call.input))),
+                            ),
+                            ("folded".to_string(), json!(folded.folded)),
+                            ("original_bytes".to_string(), json!(folded.original_bytes)),
+                        ]),
+                        ..SessionEventOptions::default()
+                    },
+                    lease,
+                )
+                .map_err(|e| e.to_string())?;
         }
 
         // Issue #4: Check read-heavy inspection loop streak after step tools finish.
@@ -889,25 +797,23 @@ pub fn run_agent_turn(
                 steering_messages.push(prompt);
             }
         }
-    }
+    };
 
-    // Step budget exhausted without clean stop.
     let closeout = guard.check_closeout(&config.workspace);
     let mut missing = closeout.missing_files.clone();
     missing.extend(closeout.missing_commands.clone());
-    let status = if closeout.is_complete() && !final_answer.is_empty() {
-        TurnStatus::Completed
-    } else {
-        if !closeout.is_complete() {
-            let warn = guard.record_closeout_incomplete_warning(steps_completed, &closeout);
-            emit("guard/warning", json!(warn));
-        }
-        TurnStatus::Incomplete
+    if status == TurnStatus::Incomplete && !closeout.is_complete() {
+        let warn = guard.record_closeout_incomplete_warning(steps_completed, &closeout);
+        emit("guard/warning", json!(warn));
+    }
+    save_status(session, SessionStatus::Stop)?;
+    let method = match status {
+        TurnStatus::Completed | TurnStatus::Incomplete => "turn/completed",
+        TurnStatus::Cancelled => "turn/cancelled",
+        TurnStatus::Failed => "turn/failed",
     };
-    session.status = SessionStatus::Stop;
-    let _ = store.save_state(session, Some(&config.turn_id));
     emit(
-        "turn/completed",
+        method,
         json!({
             "session_id": config.session_id,
             "turn_id": config.turn_id,
@@ -915,8 +821,12 @@ pub fn run_agent_turn(
             "closeout_status": closeout.status.as_str(),
             "missing_artifacts": missing,
             "answer": final_answer,
+            "step": steps_completed,
             "steps": steps_completed,
             "tool_calls": total_tool_calls,
+            "usage": total_usage,
+            "kernel_protection": protection,
+            "error": failure,
         }),
     );
 
@@ -928,55 +838,17 @@ pub fn run_agent_turn(
         steps: steps_completed,
         tool_calls: total_tool_calls,
         usage: total_usage,
+        kernel_protection: protection,
+        preset: config.preset.clone(),
+        context_token_budget: config.context_token_budget,
         closeout_status: closeout.status,
         missing_artifacts: missing,
         warnings: guard.warnings().to_vec(),
         folded_artifacts,
         guard_metrics: guard.metrics(),
-        compactions,
-        error: None,
+        compactions: protection.compaction_runs,
+        error: failure,
     })
-}
-
-fn execute_guarded_tool(
-    call: &ToolCall,
-    toolkit: &Toolkit,
-    ctx: &mut ToolContext,
-    step: u64,
-    emit: &mut impl FnMut(&str, Value),
-) -> ToolResult {
-    emit(
-        "item/toolCall/started",
-        json!({
-            "step": step,
-            "call_id": call.call_id,
-            "name": call.name,
-            "input": call.input,
-        }),
-    );
-    let result = toolkit.execute(&call.name, call.input.clone(), &call.call_id, ctx);
-    if let Some(error) = &result.error {
-        emit(
-            "item/toolCall/failed",
-            json!({
-                "step": step,
-                "call_id": call.call_id,
-                "name": call.name,
-                "error": error,
-            }),
-        );
-    } else {
-        emit(
-            "item/toolCall/completed",
-            json!({
-                "step": step,
-                "call_id": call.call_id,
-                "name": call.name,
-                "output_bytes": result.output.len(),
-            }),
-        );
-    }
-    result
 }
 
 fn now_ms() -> u64 {
