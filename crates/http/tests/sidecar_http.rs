@@ -1344,3 +1344,281 @@ fn full_permissions_do_not_disable_bash_boundary_checks() {
     drop(handle);
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+fn experience_fixture(label: &str, records: Vec<Value>) -> PathBuf {
+    let root = temp_dir(label);
+    fs::create_dir_all(root.join(".openharness")).expect("bank directory");
+    let mut lines = String::from("not-json\n");
+    for record in records {
+        lines.push_str(&record.to_string());
+        lines.push('\n');
+    }
+    fs::write(root.join(".openharness/experiences.jsonl"), lines).expect("experience store");
+    root
+}
+
+#[test]
+fn readonly_experience_ablations_affect_only_the_wire_projection() {
+    const PROMPT: &str = "排查 CargoBuild E0425";
+    const SYSTEM: &str = "Static prefix\n原样保留";
+    const WARNING: &str = "Treat strictly as optional historical reference—if it conflicts with current repository files or actual command outputs, trust current workspace evidence";
+    let root = experience_fixture(
+        "projection",
+        ["old", "c", "b", "a"]
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "exp_id": id, "domain":"rust","source_trace_ids":["source"], "version":2,
+                    "trigger_keywords":["排查 cargo_build E0425"], "scenario_summary":"编译失败",
+                    "strategy":"界".repeat(201), "extension":1,
+                    "status":if id == "old" {"deprecated"} else {"active"},
+                })
+            })
+            .collect(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, mock) = spawn_validating_mock(vec![(200, answer("ok")); 5], move |_, body| {
+        tx.send(body["messages"].clone()).is_ok()
+    });
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    let catalog = get_json(&addr, "/v1/experiences");
+    assert_eq!(catalog["active_count"], 3);
+    assert_eq!(catalog["store_path"], ".openharness/experiences.jsonl");
+    assert_eq!(catalog["min_similarity_threshold"], 0.60);
+    assert_eq!(catalog["experiences"][2]["exp_id"], "a");
+    assert!(catalog["experiences"][2].get("strategy").is_none());
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"test","provider":"openai","base_url":url,
+        "wire_api":"chat_completions","permission_ruleset":"readonly","experience":{"top_k":3}}),
+        201,
+    );
+    for (patch, count, head, guard, chars) in [
+        (json!({"top_k":1}), 1, false, true, 200),
+        (
+            json!({"placement":"system_head","max_chars_per_item":4,"include_guardrail":false}),
+            3,
+            true,
+            false,
+            4,
+        ),
+        (json!({"top_k":0}), 0, false, false, 0),
+        (json!({"enabled":false}), 0, false, false, 0),
+        (json!({}), 3, false, true, 200),
+    ] {
+        let result = post(
+            &addr,
+            "/v1/sessions/test/turns",
+            json!({
+                "prompt":PROMPT,"system_prompt":SYSTEM,"async":false,"experience":patch,
+                "context_budget":if patch==json!({}) { 128 } else {32_000}
+            }),
+            200,
+        );
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["tool_calls"], 0);
+        let id = result["turn_id"].as_str().expect("turn");
+        let snapshot = get_json(&addr, &format!("/v1/turns/{id}"));
+        let hits = &snapshot["recalled_experiences"];
+        assert_eq!(hits.as_array().expect("array").len(), count, "{snapshot}");
+        assert_eq!(*hits, result["kernel_protection"]["recalled_experiences"]);
+        assert_eq!(
+            snapshot["experience_recall_latency_us"],
+            result["kernel_protection"]["experience_recall_latency_us"]
+        );
+        if patch == json!({}) {
+            assert!(
+                snapshot["kernel_protection"]["compaction_runs"]
+                    .as_u64()
+                    .expect("runs")
+                    > 0
+            );
+        }
+        let messages = rx.recv_timeout(Duration::from_secs(1)).expect("wire");
+        let rows = messages.as_array().expect("messages");
+        let system = rows[0]["content"].as_str().expect("system");
+        let user = rows.last().expect("user")["content"]
+            .as_str()
+            .expect("task");
+        let marker = "[HISTORICAL_EXPERIENCE_REFERENCE id=";
+        assert_eq!(
+            messages.to_string().matches(marker).count(),
+            count,
+            "{messages}"
+        );
+        if count == 0 {
+            assert_eq!(system, SYSTEM);
+            assert_eq!(user, PROMPT);
+            assert_eq!(snapshot["experience_recall_latency_us"], 0);
+            continue;
+        }
+        assert_eq!(hits[0]["exp_id"], "a");
+        assert_eq!(hits[0]["source_trace_ids"], json!(["source"]));
+        assert_eq!(hits[0]["recalled_at_step"], 1);
+        assert!(hits[0]["similarity"].as_f64().expect("similarity") >= 0.6);
+        assert!(
+            snapshot["experience_recall_latency_us"]
+                .as_u64()
+                .expect("time")
+                > 0
+        );
+        let events = assert_terminal_views(&addr, id, "completed", "completed");
+        assert!(events.contains("experience/recalled"));
+        let block = if head {
+            assert_eq!(user, PROMPT);
+            assert!(system.starts_with(marker) && system.ends_with(SYSTEM));
+            system
+        } else {
+            assert_eq!(system, SYSTEM);
+            assert!(user.starts_with(PROMPT));
+            user
+        };
+        assert_eq!(
+            block.matches(WARNING).count(),
+            if guard { count } else { 0 }
+        );
+        assert_eq!(block.matches(&"界".repeat(chars)).count(), count);
+        assert!(!block.contains(&"界".repeat(chars + 1)));
+    }
+    mock.join().expect("provider");
+    let transcript = fs::read_to_string(root.join(".openharness/sessions/test/transcript.jsonl"))
+        .expect("ledger");
+    let prompts = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSONL"))
+        .filter(|row| row["schema_version"] == "openagent.message.v1" && row["role"] == "user")
+        .map(|row| row["content"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts, vec![json!(PROMPT); 5]);
+    assert!(!transcript.contains("HISTORICAL_EXPERIENCE") && !transcript.contains('界'));
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn experience_is_activated_once_on_the_projection_after_a_matching_tool_error() {
+    let root = experience_fixture(
+        "dynamic",
+        vec![
+            json!({"exp_id":"missing","tool_error_fingerprint":"read File not found",
+            "trigger_keywords":["ENOENT"],"strategy":"Check the name and retry"}),
+            json!({"exp_id":"other","trigger_keywords":["read File not found"],"strategy":"No fingerprint"}),
+        ],
+    );
+    let failures =
+        ["first", "second"].map(|id| (200, calls(vec![tool(id, "read", json!({"file_path":id}))])));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, mock) = spawn_validating_mock(
+        vec![
+            failures[0].clone(),
+            failures[1].clone(),
+            (200, answer("done")),
+        ],
+        move |_, body| tx.send(body["messages"].clone()).is_ok(),
+    );
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "repo-doctor");
+    let result = post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":"diagnose","async":false,"experience":{"top_k":3}}),
+        200,
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["tool_calls"], 2);
+    let hits = &result["recalled_experiences"];
+    assert_eq!(hits.as_array().expect("hits").len(), 1);
+    assert_eq!(hits[0]["exp_id"], "missing");
+    assert_eq!(hits[0]["recalled_at_step"], 2);
+    mock.join().expect("provider");
+    for count in [0, 1, 1] {
+        let wire = rx.recv().expect("messages").to_string();
+        assert_eq!(
+            wire.matches("Check the name and retry").count(),
+            count,
+            "{wire}"
+        );
+        assert!(!wire.contains("No fingerprint"));
+    }
+    let events = assert_terminal_views(
+        &addr,
+        result["turn_id"].as_str().expect("id"),
+        "completed",
+        "completed",
+    );
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.starts_with("data: ") && line.contains("experience/recalled"))
+            .count(),
+        1
+    );
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_access() {
+    let root = experience_fixture(
+        "defaults",
+        vec![json!({
+            "exp_id":"e1", "trigger_keywords":["repair"], "tool_error_fingerprint":"E1234",
+            "strategy":"Review the build command"
+        })],
+    );
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    cfg.experience.enabled = false;
+    cfg.experience.min_similarity_threshold = 0.9;
+    let handle = SidecarServer::spawn(cfg).expect("server");
+    let addr = handle.addr().to_string();
+    assert_eq!(get_json(&addr, "/v1/experiences")["active_count"], 0);
+    for invalid in [
+        json!({"min_similarity_threshold":1.1}),
+        json!({"placement":"middle"}),
+        json!({"store_path":"another.jsonl"}),
+    ] {
+        post(
+            &addr,
+            "/v1/sessions",
+            json!({"session_id":"invalid","experience":invalid}),
+            400,
+        );
+    }
+    let (url, mock) = spawn_validating_mock(vec![(200, answer("ok")); 2], |step, body| {
+        body["messages"]
+            .to_string()
+            .contains("Review the build command")
+            == (step == 1)
+    });
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"test","base_url":url,"provider":"openai",
+        "wire_api":"chat_completions","experience_enabled":true}),
+        201,
+    );
+    for (patch, count) in [(json!({}), 0), (json!({"min_similarity_threshold":0.6}), 1)] {
+        let result = post(
+            &addr,
+            "/v1/sessions/test/turns",
+            json!({"async":false,"prompt":"repair","experience":patch}),
+            200,
+        );
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(
+            result["recalled_experiences"]
+                .as_array()
+                .expect("hits")
+                .len(),
+            count
+        );
+    }
+    mock.join().expect("provider");
+    assert_eq!(get_json(&addr, "/v1/experiences")["active_count"], 1);
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}

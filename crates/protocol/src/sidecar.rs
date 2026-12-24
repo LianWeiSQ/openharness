@@ -58,8 +58,16 @@ pub enum TurnStopReason {
     Interrupted,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RecalledExperience {
+    pub exp_id: String,
+    pub similarity: f64,
+    pub source_trace_ids: Vec<String>,
+    pub recalled_at_step: u64,
+}
+
 /// Cumulative counters for one turn, also published on the terminal SSE event.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct KernelProtection {
     pub lease_fencing_token: u64,
@@ -68,6 +76,8 @@ pub struct KernelProtection {
     pub compaction_runs: u64,
     pub compacted_tokens_saved: u64,
     pub failover_used: bool,
+    pub recalled_experiences: Vec<RecalledExperience>,
+    pub experience_recall_latency_us: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

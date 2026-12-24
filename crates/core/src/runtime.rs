@@ -157,6 +157,13 @@ pub struct TurnConfig {
     #[serde(default)]
     pub recalled_experience_ids: Vec<String>,
     #[serde(default)]
+    pub experience: crate::ExperienceConfig,
+    /// Only the embedding host selects a store. Sidecars share an immutable index.
+    #[serde(skip, default = "default_experience_store")]
+    pub experience_store: PathBuf,
+    #[serde(skip)]
+    pub experience_bank: Option<Arc<crate::ExperienceBank>>,
+    #[serde(default)]
     pub preset: Option<String>,
     /// Only the embedding host may configure executable MCP servers.
     #[serde(skip)]
@@ -179,6 +186,10 @@ pub struct TurnConfig {
     pub permission_ruleset: PermissionRuleset,
 }
 
+fn default_experience_store() -> PathBuf {
+    crate::DEFAULT_EXPERIENCE_STORE.into()
+}
+
 fn default_permission_ruleset() -> PermissionRuleset {
     PermissionRuleset::PlanOnly
 }
@@ -198,6 +209,9 @@ impl TurnConfig {
             prompt: prompt.into(),
             trace_id: None,
             recalled_experience_ids: Vec::new(),
+            experience: crate::ExperienceConfig::default(),
+            experience_store: default_experience_store(),
+            experience_bank: None,
             system_prompt: None,
             preset: None,
             mcp: McpConfig::default(),
@@ -343,7 +357,7 @@ pub fn run_leased_turn_with_exporter(
         lease_fencing_token: lease.fencing_token_value(),
         ..Default::default()
     };
-    let mut trace = exporter.start(config, protection);
+    let mut trace = exporter.start(config, protection.clone());
     let mut seq = 0_u64;
     let mut emit = |method: &str, params: Value| {
         if let Some(trace) = &trace {
@@ -437,6 +451,7 @@ pub fn run_leased_turn_with_exporter(
         }
         budget
     });
+    let mut recall = crate::experience::TurnRecall::new(config);
     let status = 'turn: loop {
         if steps_completed >= max_steps {
             // A tool step is never a final answer, even if it includes commentary.
@@ -457,6 +472,23 @@ pub fn run_leased_turn_with_exporter(
 
         // Build deterministic ContextPack projection decoupled from durable session ledger.
         let mut build_messages = session.messages.clone();
+        let mut system_prompt = config.system_prompt.clone();
+        if recall.project(
+            step,
+            &mut build_messages[user_index as usize].content,
+            &mut system_prompt,
+            &mut protection,
+        ) {
+            emit(
+                "experience/recalled",
+                json!({
+                    "step": step,
+                    "recalled_experiences": protection.recalled_experiences,
+                    "experience_recall_latency_us": protection.experience_recall_latency_us,
+                    "kernel_protection": protection,
+                }),
+            );
+        }
         if !steering_messages.is_empty() {
             build_messages.push(ChatMessage::new(Role::User, steering_messages.join("\n")));
             steering_messages.clear();
@@ -482,7 +514,7 @@ pub fn run_leased_turn_with_exporter(
                 .as_ref()
                 .map(|_| guard.inspect_closeout(&config.workspace));
             let compaction_ctx = CompactionContext {
-                system_prompt: config.system_prompt.clone(),
+                system_prompt: system_prompt.clone(),
                 tools: step_tools.clone(),
                 user_constraints: Vec::new(),
                 closeout_spec,
@@ -493,7 +525,7 @@ pub fn run_leased_turn_with_exporter(
                 workspace: Some(config.workspace.clone()),
             };
             let projection = MicroCompactor::new(active_compaction_budget.clone())
-                .compact(&pack.messages, &compaction_ctx);
+                .compact_with_reference(&pack.messages, &compaction_ctx, recall.user_reference());
             if projection.compacted {
                 protection.compaction_runs += 1;
                 protection.compacted_tokens_saved =
@@ -521,11 +553,7 @@ pub fn run_leased_turn_with_exporter(
         };
 
         let provider_start = trace.as_ref().map(|_| now_ms());
-        let response = driver.step(
-            config.system_prompt.as_deref(),
-            &projected_messages,
-            &step_tools,
-        );
+        let response = driver.step(system_prompt.as_deref(), &projected_messages, &step_tools);
         if let (Some(trace), Some(start)) = (&trace, provider_start) {
             trace.generation(
                 step,
@@ -622,7 +650,7 @@ pub fn run_leased_turn_with_exporter(
             let mut tool_start = None;
             let tool_result = match decision {
                 ToolCallGuardDecision::Allow => {
-                    tool_start = trace.as_ref().map(|_| now_ms());
+                    tool_start = Some(now_ms());
                     tools.execute(call, step, &mut protection, &mut emit)?
                 }
                 ToolCallGuardDecision::Deny { reason, .. } => {
@@ -696,7 +724,7 @@ pub fn run_leased_turn_with_exporter(
                             );
                             match guard.check_repeat_loop(&call.name, &call.input) {
                                 ToolCallGuardDecision::Allow => {
-                                    tool_start = trace.as_ref().map(|_| now_ms());
+                                    tool_start = Some(now_ms());
                                     tools.execute(call, step, &mut protection, &mut emit)?
                                 }
                                 ToolCallGuardDecision::BlockedRepeatLoop { message, .. } => {
@@ -750,6 +778,11 @@ pub fn run_leased_turn_with_exporter(
                 }
             };
 
+            if tool_start.is_some()
+                && let Some(error) = &tool_result.error
+            {
+                recall.tool_error(&call.name, error);
+            }
             let timing = tool_start.map(|start| (start, now_ms()));
             total_tool_calls += 1;
             let succeeded = tool_result.error.is_none();
@@ -904,7 +937,7 @@ pub fn run_leased_turn_with_exporter(
     );
 
     if let Some(trace) = &mut trace {
-        trace.finish(stop_reason, &final_answer, protection);
+        trace.finish(stop_reason, &final_answer, &protection);
     }
     Ok(TurnOutcome {
         session_id: config.session_id.clone(),
@@ -915,6 +948,7 @@ pub fn run_leased_turn_with_exporter(
         steps: steps_completed,
         tool_calls: total_tool_calls,
         usage: total_usage,
+        compactions: protection.compaction_runs,
         kernel_protection: protection,
         preset: config.preset.clone(),
         context_token_budget: config.context_token_budget,
@@ -923,7 +957,6 @@ pub fn run_leased_turn_with_exporter(
         warnings: guard.warnings().to_vec(),
         folded_artifacts,
         guard_metrics: guard.metrics(),
-        compactions: protection.compaction_runs,
         error: failure,
     })
 }

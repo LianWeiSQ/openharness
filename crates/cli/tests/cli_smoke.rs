@@ -153,6 +153,7 @@ fn init_does_not_overwrite_and_run_loads_defaults_and_respects_overrides() {
     assert_eq!(init.exit_code, 0, "{}", init.stderr);
     let template = fs::read_to_string(&config).expect("config");
     assert!(template.contains("repo-doctor") && template.contains("工作区"));
+    assert!(template.contains("[experience]") && template.contains("user_tail_guarded"));
     let again = run_cli(&strings(&["init", "--workspace", dir]));
     assert_ne!(again.exit_code, 0);
     assert_eq!(fs::read_to_string(&config).expect("config"), template);
@@ -445,4 +446,98 @@ fn invalid_flags_and_missing_credentials_do_not_create_a_ledger() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing_api_key"));
     assert!(!root.join(".openharness").exists());
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn experience_toml_and_cli_overrides_are_applied_to_live_runs() {
+    let root = temp_dir("experience");
+    let dir = root.to_str().expect("utf8");
+    fs::write(
+        root.join(".openharness.toml"),
+        r#"
+model="configured"
+[experience]
+enabled=true
+store_path="first.jsonl"
+min_similarity_threshold=0.60
+top_k=3
+placement="system_head"
+include_guardrail=true
+max_chars_per_item=5
+[telemetry]
+enabled=false
+"#,
+    )
+    .expect("settings");
+    for file in ["first", "second"] {
+        let contents = (0..3)
+            .map(|i| {
+                json!({
+            "exp_id":format!("{file}-{i}"),"trigger_keywords":["archive"],"strategy":"翻阅历史记录"
+        }).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join(format!("{file}.jsonl")), contents).expect("store");
+    }
+    for (flag, bad) in [
+        ("--exp-threshold", "1.01"),
+        ("--exp-placement", "middle"),
+        ("--exp-top-k", "-1"),
+    ] {
+        let out = run_cli(&strings(&["run", "archive", "--workspace", dir, flag, bad]));
+        assert_eq!(out.exit_code, 2, "{flag}");
+        assert!(!root.join(".openharness").exists());
+    }
+    let (url, server) = model_server(vec![(200, "configured"); 3]);
+    for (args, expected) in [
+        (vec![], vec!["first-0", "first-1", "first-2"]),
+        (
+            vec![
+                "--experience-store",
+                "second.jsonl",
+                "--exp-threshold",
+                "0.9",
+                "--exp-placement",
+                "user_tail_guarded",
+                "--no-exp-guardrail",
+                "--exp-max-chars-per-item",
+                "2",
+                "--exp-top-k",
+                "1",
+            ],
+            vec!["second-0"],
+        ),
+        (vec!["--no-experience"], vec![]),
+    ] {
+        let mut cmd = strings(&[
+            "run",
+            "--workspace",
+            dir,
+            "--provider",
+            "openai",
+            "--base-url",
+            &url,
+            "--wire-api",
+            "chat_completions",
+            "--format",
+            "json",
+        ]);
+        cmd.extend(strings(&args));
+        cmd.push("archive".into());
+        let out = run_cli(&cmd);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let result: Value = serde_json::from_str(&out.stdout).expect("outcome");
+        let hits = result["kernel_protection"]["recalled_experiences"]
+            .as_array()
+            .expect("hits");
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit["exp_id"].as_str().expect("id"))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    server.join().expect("provider");
+    fs::remove_dir_all(root).expect("cleanup");
 }

@@ -7,6 +7,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,8 +22,10 @@ const WAIT: Duration = Duration::from_secs(5);
 struct Workspace(PathBuf);
 impl Workspace {
     fn new(config: &str) -> TestResult<Self> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "oh-export-{}-{}",
+            "oh-export-{}-{}-{}",
+            COUNTER.fetch_add(1, Ordering::Relaxed),
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         ));
@@ -191,6 +194,9 @@ fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion(
     let work = Workspace::new(
         "preset='guarded-fix'\n[telemetry]\nflush_interval_ms=60_000\nmax_queue_size=32\n",
     )?;
+    fs::create_dir(work.0.join(".openharness"))?;
+    fs::write(work.0.join(".openharness/experiences.jsonl"),
+        json!({"exp_id":"real-hit","trigger_keywords":["inspect"],"strategy":format!("Read the log {API}")}).to_string())?;
     fs::write(
         work.0.join("large.log"),
         format!("{API} {GITHUB}\n").repeat(200),
@@ -286,11 +292,17 @@ fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion(
         assert_eq!(trace["metadata"][key], snapshot["kernel_protection"][key]);
     }
     assert_eq!(trace["metadata"]["recalled_experience_ids"][0], "m2");
+    assert_eq!(snapshot["recalled_experiences"][0]["exp_id"], "real-hit");
+    assert_eq!(trace["metadata"]["recalled_experience_ids"][2], "real-hit");
     let spans = by_type("span-create");
     let root = spans
         .iter()
         .find(|s| s["name"] == "openharness.turn")
         .ok_or("turn span")?;
+    assert_eq!(
+        root["metadata"]["recalled_experience_ids"],
+        trace["metadata"]["recalled_experience_ids"]
+    );
     let read = spans
         .iter()
         .find(|s| s["name"] == "read")

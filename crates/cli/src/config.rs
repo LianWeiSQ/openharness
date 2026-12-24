@@ -5,7 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use openharness_core::{FallbackModel, TelemetryConfig, scenario_preset};
+use openharness_core::{
+    DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, TelemetryConfig, scenario_preset,
+};
 use openharness_provider::ProviderRequestConfig;
 use openharness_tools::mcp::{McpConfig, load_mcp_config};
 use serde::Deserialize;
@@ -50,6 +52,16 @@ preset = "{name}"
 # langfuse_host = "http://127.0.0.1:3000"
 # flush_interval_ms = 500
 # max_queue_size = 1024
+
+# Local references only when the store exists. / 经验库文件存在时启用本地检索。
+# [experience]
+# enabled = true
+# store_path = "{DEFAULT_EXPERIENCE_STORE}"
+# min_similarity_threshold = 0.60
+# top_k = 1
+# max_chars_per_item = 200
+# placement = "user_tail_guarded" # or "system_head" / 可切换为系统消息头部
+# include_guardrail = true
 "#,
         preset.context_token_budget
     );
@@ -96,6 +108,8 @@ struct WorkspaceDefaults {
     fallback_models: Vec<String>,
     #[serde(alias = "context_token_budget")]
     context_budget: Option<u64>,
+    experience: ExperienceConfig,
+    experience_store: Option<PathBuf>,
     telemetry_enabled: Option<bool>,
     langfuse_host: Option<String>,
     flush_interval_ms: Option<u64>,
@@ -140,12 +154,14 @@ pub(super) fn telemetry(workspace: &Path, args: &[String]) -> Result<TelemetryCo
     WorkspaceDefaults::load(workspace)?.telemetry(args)
 }
 
-// Values are quoted strings, arrays of quoted strings, booleans or integer budgets.
+// Values are quoted strings, arrays of quoted strings, booleans or numbers.
 // Respect '#' inside quotes and reject unsupported TOML rather than guessing defaults.
 fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
     let mut settings = serde_json::Map::new();
     let mut pending = String::new();
-    let mut telemetry = false;
+    let mut section = "";
+    let mut experience = serde_json::Map::new();
+    let mut sections = std::collections::BTreeSet::new();
     for (idx, line) in text.lines().enumerate() {
         let invalid = || format!("invalid setting on line {}", idx + 1);
         let mut quote = None;
@@ -178,19 +194,30 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
             pending.clear();
             continue;
         }
-        if pending.trim() == "[telemetry]" && !telemetry {
-            telemetry = true;
+        if matches!(pending.trim(), "[telemetry]" | "[experience]") {
+            section = if pending.trim() == "[telemetry]" {
+                "telemetry"
+            } else {
+                "experience"
+            };
+            if !sections.insert(section) {
+                return Err(invalid());
+            }
             pending.clear();
             continue;
         }
         let (key, raw) = pending.split_once('=').ok_or_else(invalid)?;
-        let key = match (telemetry, key.trim()) {
-            (true, "enabled") => "telemetry_enabled",
+        let (target, key) = match (section, key.trim()) {
+            ("telemetry", "enabled") => (&mut settings, "telemetry_enabled"),
             (
-                true,
+                "telemetry",
                 "langfuse_host" | "flush_interval_ms" | "max_queue_size" | "telemetry_enabled",
             )
-            | (false, _) => key.trim(),
+            | ("", _) => (&mut settings, key.trim()),
+            ("experience", "store_path" | "experience_store" | "store") => {
+                (&mut settings, "experience_store")
+            }
+            ("experience", _) => (&mut experience, key.trim()),
             _ => return Err(invalid()),
         };
         let raw = raw.trim();
@@ -214,13 +241,16 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
         } else {
             key
         };
-        if settings.insert(key.into(), value).is_some() {
+        if target.insert(key.into(), value).is_some() {
             return Err(invalid());
         }
         pending.clear();
     }
     if !pending.trim().is_empty() {
         return Err("unterminated array".into());
+    }
+    if !experience.is_empty() {
+        settings.insert("experience".into(), experience.into());
     }
     serde_json::from_value(settings.into())
         .map_err(|_| "unknown setting or invalid value type".to_owned())
@@ -233,12 +263,44 @@ pub(super) struct Settings {
     pub context_budget: Option<u64>,
     pub mcp: McpConfig,
     pub telemetry: TelemetryConfig,
+    pub experience: ExperienceConfig,
+    pub experience_store: PathBuf,
 }
 
 impl Settings {
     pub fn load(workspace: &Path, args: &[String]) -> Result<Self, String> {
         let defaults = WorkspaceDefaults::load(workspace)?;
         let telemetry = defaults.telemetry(args)?;
+        let mut experience = defaults.experience;
+        let experience_store = flag_value(args, "--experience-store")
+            .map(PathBuf::from)
+            .or(defaults.experience_store)
+            .unwrap_or_else(|| DEFAULT_EXPERIENCE_STORE.into());
+        if args.iter().any(|v| v == "--no-experience") {
+            experience.enabled = false;
+        }
+        if args.iter().any(|v| v == "--no-exp-guardrail") {
+            experience.include_guardrail = false;
+        }
+        if let Some(raw) = flag_value(args, "--exp-threshold") {
+            experience.min_similarity_threshold =
+                raw.parse().map_err(|_| "invalid --exp-threshold")?;
+        }
+        if let Some(raw) = flag_value(args, "--exp-top-k") {
+            experience.top_k = raw.parse().map_err(|_| "invalid --exp-top-k")?;
+        }
+        if let Some(raw) = flag_value(args, "--exp-max-chars-per-item")
+            .or_else(|| flag_value(args, "--exp-max-chars"))
+        {
+            experience.max_chars_per_item = raw
+                .parse()
+                .map_err(|_| "invalid --exp-max-chars-per-item")?;
+        }
+        if let Some(raw) = flag_value(args, "--exp-placement") {
+            experience.placement =
+                serde_json::from_value(raw.into()).map_err(|_| "invalid --exp-placement")?;
+        }
+        experience.validate()?;
         let preset = flag_value(args, "--preset").or(defaults.preset);
         if let Some(name) = &preset {
             scenario_preset(name)?;
@@ -291,6 +353,8 @@ impl Settings {
             .unwrap_or_default();
         Ok(Self {
             telemetry,
+            experience,
+            experience_store,
             preset,
             provider,
             fallbacks,

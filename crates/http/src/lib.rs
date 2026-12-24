@@ -1,7 +1,7 @@
 //! Lean HTTP/SSE Agent Runtime Sidecar for OpenHarness.
 //!
 //! Exposes a zero-framework-bloat HTTP + SSE API over `std::net::TcpListener`:
-//! - `GET /`, `GET /studio`, `GET /v1/presets`
+//! - `GET /`, `GET /studio`, `GET /v1/presets`, `GET /v1/experiences`
 //! - `GET  /healthz` (alias `/api/health`)
 //! - `POST /v1/sessions`
 //! - `GET  /v1/sessions`
@@ -23,7 +23,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -31,13 +31,15 @@ use std::{
 };
 
 use openharness_core::{
-    ApprovalOutcome, CloseoutStatus, FallbackModel, FnApprovalGate, GuardMetricsSnapshot,
-    GuardWarning, HttpModelDriver, LangfuseExporter, PRESETS, TelemetryConfig, TelemetryCounters,
-    TurnConfig, TurnLease, run_leased_turn_with_exporter,
+    ApprovalOutcome, CloseoutStatus, DEFAULT_EXPERIENCE_STORE, ExperienceBank, ExperienceConfig,
+    FallbackModel, FnApprovalGate, GuardMetricsSnapshot, GuardWarning, HttpModelDriver,
+    LangfuseExporter, PRESETS, TelemetryConfig, TelemetryCounters, TurnConfig, TurnLease,
+    run_leased_turn_with_exporter,
 };
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
-    PermissionRuleset, SidecarEvent, TurnStopReason, replay_events_after, sse_ping_frame,
+    PermissionRuleset, RecalledExperience, SidecarEvent, TurnStopReason, replay_events_after,
+    sse_ping_frame,
 };
 use openharness_provider::{NormalizedUsage, ProviderRequestConfig};
 use openharness_session::{
@@ -60,6 +62,8 @@ pub struct SidecarConfig {
     pub auth_token: Option<String>,
     pub provider: ProviderRequestConfig,
     pub telemetry: TelemetryConfig,
+    pub experience: ExperienceConfig,
+    pub experience_store: PathBuf,
     pub preset: Option<String>,
     pub context_token_budget: Option<u64>,
     pub fallback_models: Vec<FallbackModel>,
@@ -81,6 +85,8 @@ impl SidecarConfig {
             auth_token: None,
             provider: ProviderRequestConfig::from_env(),
             telemetry: TelemetryConfig::default(),
+            experience: ExperienceConfig::default(),
+            experience_store: DEFAULT_EXPERIENCE_STORE.into(),
             preset: None,
             context_token_budget: None,
             fallback_models: Vec::new(),
@@ -105,6 +111,10 @@ pub struct TurnStateSnapshot {
     pub usage: NormalizedUsage,
     #[serde(default)]
     pub kernel_protection: KernelProtection,
+    #[serde(default)]
+    pub recalled_experiences: Vec<RecalledExperience>,
+    #[serde(default)]
+    pub experience_recall_latency_us: u64,
     #[serde(default, flatten)]
     pub telemetry: TelemetryCounters,
     #[serde(default)]
@@ -124,6 +134,15 @@ pub struct TurnStateSnapshot {
     pub updated_at_ms: u64,
 }
 
+impl TurnStateSnapshot {
+    fn apply_protection(&mut self, protection: KernelProtection) {
+        self.recalled_experiences
+            .clone_from(&protection.recalled_experiences);
+        self.experience_recall_latency_us = protection.experience_recall_latency_us;
+        self.kernel_protection = protection;
+    }
+}
+
 struct TurnRuntimeEntry {
     snapshot: TurnStateSnapshot,
     events: Vec<SidecarEvent>,
@@ -134,6 +153,7 @@ struct TurnRuntimeEntry {
 }
 
 struct SharedState {
+    experiences: OnceLock<Arc<ExperienceBank>>,
     exporter: LangfuseExporter,
     config: SidecarConfig,
     store: FileSessionStore,
@@ -146,7 +166,17 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn experience_bank(&self) -> &Arc<ExperienceBank> {
+        self.experiences.get_or_init(|| {
+            Arc::new(ExperienceBank::load(
+                &self.config.workspace,
+                &self.config.experience_store,
+            ))
+        })
+    }
+
     fn new(config: SidecarConfig) -> Result<Arc<Self>, String> {
+        config.experience.validate()?;
         fs::create_dir_all(&config.workspace)
             .map_err(|err| format!("failed to ensure workspace dir: {err}"))?;
         fs::create_dir_all(&config.session_root)
@@ -188,6 +218,7 @@ impl SharedState {
         }
 
         Ok(Arc::new(Self {
+            experiences: OnceLock::new(),
             exporter: LangfuseExporter::new(&config.telemetry),
             config,
             store,
@@ -614,6 +645,29 @@ fn dispatch_json_route(state: &Arc<SharedState>, req: &HttpRequest) -> (u16, Val
     };
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/experiences") => {
+            let config = &state.config.experience;
+            let bank = if config.enabled {
+                Some(state.experience_bank())
+            } else {
+                state.experiences.get()
+            };
+            let summaries: Vec<_> = bank.into_iter().flat_map(|b| b.records()).map(|record| json!({
+                "exp_id": record.exp_id, "version": record.version, "domain": record.domain,
+                "source_trace_ids": record.source_trace_ids, "langfuse_url_hint": record.langfuse_url_hint,
+                "trigger_keywords": record.trigger_keywords, "scenario_summary": record.scenario_summary,
+                "status": record.status,
+            })).collect();
+            (
+                200,
+                json!({
+                    "store_path": SecretRedactor::new().redact_str(&state.config.experience_store.to_string_lossy()),
+                    "active_count": summaries.len(), "enabled": config.enabled,
+                    "min_similarity_threshold": config.min_similarity_threshold,
+                    "top_k": config.top_k, "experiences": summaries,
+                }),
+            )
+        }
         ("GET", "/v1/presets") => (200, json!({"presets": PRESETS})),
         ("POST", "/v1/sessions") => handle_create_session(state, &body_json),
         ("GET", "/v1/sessions") => handle_list_sessions(state),
@@ -897,13 +951,16 @@ fn handle_submit_turn(
             json!({"error":"session not found","code":"session_not_found"}),
         );
     };
-    let (turn_cfg, permissions, driver) =
+    let (mut turn_cfg, permissions, driver) =
         match options::prepare_turn(&state.config, &session, &turn_id, prompt, body) {
             Ok(turn) => turn,
             Err(e) => return invalid_request(e),
         };
 
     let now = now_ms();
+    if turn_cfg.experience.enabled && turn_cfg.experience.top_k > 0 {
+        turn_cfg.experience_bank = Some(Arc::clone(state.experience_bank()));
+    }
     // The queued snapshot and lifecycle record precede the worker. Scrub both
     // at admission, while core independently accounts for the prompt once.
     let safe_prompt = SecretRedactor::new().redact(prompt);
@@ -914,6 +971,8 @@ fn handle_submit_turn(
         stop_reason: None,
         prompt: safe_prompt.redacted,
         telemetry: state.exporter.counters(),
+        recalled_experiences: Vec::new(),
+        experience_recall_latency_us: 0,
         answer: String::new(),
         steps: 0,
         tool_calls: 0,
@@ -1117,7 +1176,7 @@ fn execute_turn_worker(
             if let Some(value) = event.params.get("kernel_protection")
                 && let Ok(protection) = serde_json::from_value(value.clone())
             {
-                entry.snapshot.kernel_protection = protection;
+                entry.snapshot.apply_protection(protection);
             }
             if let Some(value) = event.params.get("usage")
                 && let Ok(usage) = serde_json::from_value(value.clone())
@@ -1194,7 +1253,7 @@ fn execute_turn_worker(
             entry.snapshot.steps = outcome.steps;
             entry.snapshot.tool_calls = outcome.tool_calls;
             entry.snapshot.usage = outcome.usage;
-            entry.snapshot.kernel_protection = outcome.kernel_protection;
+            entry.snapshot.apply_protection(outcome.kernel_protection);
             entry.snapshot.closeout_status = outcome.closeout_status;
             entry.snapshot.missing_artifacts = outcome.missing_artifacts;
             entry.snapshot.warnings = outcome.warnings;
