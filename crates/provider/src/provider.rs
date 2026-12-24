@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 pub mod client;
 mod gemini;
+pub mod ingestion;
 pub mod resilience;
 mod tool_calling;
 

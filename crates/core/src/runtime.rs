@@ -153,6 +153,10 @@ pub struct TurnConfig {
     pub turn_id: String,
     pub prompt: String,
     #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub recalled_experience_ids: Vec<String>,
+    #[serde(default)]
     pub preset: Option<String>,
     /// Only the embedding host may configure executable MCP servers.
     #[serde(skip)]
@@ -192,6 +196,8 @@ impl TurnConfig {
             session_id: session_id.into(),
             turn_id: turn_id.into(),
             prompt: prompt.into(),
+            trace_id: None,
+            recalled_experience_ids: Vec::new(),
             system_prompt: None,
             preset: None,
             mcp: McpConfig::default(),
@@ -297,6 +303,36 @@ pub fn run_leased_turn(
     event_sink: &mut dyn FnMut(SidecarEvent),
     lease: &SessionLease,
 ) -> Result<TurnOutcome, String> {
+    run_leased_turn_with_exporter(
+        config,
+        store,
+        session,
+        permissions,
+        toolkit,
+        driver,
+        approval_gate,
+        cancel_flag,
+        event_sink,
+        lease,
+        &crate::LangfuseExporter::default(),
+    )
+}
+
+/// Use a host-owned exporter shared across all turns in this process.
+#[allow(clippy::too_many_arguments)]
+pub fn run_leased_turn_with_exporter(
+    config: &TurnConfig,
+    store: &FileSessionStore,
+    session: &mut Session,
+    permissions: PermissionManager,
+    toolkit: &Toolkit,
+    driver: &mut dyn ModelDriver,
+    approval_gate: &mut dyn ApprovalGate,
+    cancel_flag: &Arc<AtomicBool>,
+    event_sink: &mut dyn FnMut(SidecarEvent),
+    lease: &SessionLease,
+    exporter: &crate::LangfuseExporter,
+) -> Result<TurnOutcome, String> {
     if session.id != config.session_id || lease.session_id != config.session_id {
         return Err("turn/session lease mismatch".into());
     }
@@ -307,8 +343,12 @@ pub fn run_leased_turn(
         lease_fencing_token: lease.fencing_token_value(),
         ..Default::default()
     };
+    let mut trace = exporter.start(config, protection);
     let mut seq = 0_u64;
     let mut emit = |method: &str, params: Value| {
+        if let Some(trace) = &trace {
+            trace.observe(method, &params);
+        }
         seq += 1;
         let event = SidecarEvent::new(
             &config.session_id,
@@ -480,11 +520,22 @@ pub fn run_leased_turn(
             projection.messages
         };
 
-        let step_response = match driver.step(
+        let provider_start = trace.as_ref().map(|_| now_ms());
+        let response = driver.step(
             config.system_prompt.as_deref(),
             &projected_messages,
             &step_tools,
-        ) {
+        );
+        if let (Some(trace), Some(start)) = (&trace, provider_start) {
+            trace.generation(
+                step,
+                start,
+                &projected_messages,
+                &response,
+                driver.execution_metadata(),
+            );
+        }
+        let step_response = match response {
             Ok(resp) => resp,
             Err(err) => {
                 failure = Some(redactor.redact_str(&err));
@@ -568,8 +619,10 @@ pub fn run_leased_turn(
             }
 
             let decision = guard.before_tool_call(&call.name, &call.input);
+            let mut tool_start = None;
             let tool_result = match decision {
                 ToolCallGuardDecision::Allow => {
+                    tool_start = trace.as_ref().map(|_| now_ms());
                     tools.execute(call, step, &mut protection, &mut emit)?
                 }
                 ToolCallGuardDecision::Deny { reason, .. } => {
@@ -643,9 +696,14 @@ pub fn run_leased_turn(
                             );
                             match guard.check_repeat_loop(&call.name, &call.input) {
                                 ToolCallGuardDecision::Allow => {
+                                    tool_start = trace.as_ref().map(|_| now_ms());
                                     tools.execute(call, step, &mut protection, &mut emit)?
                                 }
                                 ToolCallGuardDecision::BlockedRepeatLoop { message, .. } => {
+                                    emit(
+                                        "guard/warning",
+                                        json!({"code":"repeat_tool_call_blocked","tool":call.name,"message":message,"step":step}),
+                                    );
                                     steering_messages.push(format!("[EXECUTION GUARD] {message}"));
                                     ToolResult {
                                         call_id: call.call_id.clone(),
@@ -692,6 +750,7 @@ pub fn run_leased_turn(
                 }
             };
 
+            let timing = tool_start.map(|start| (start, now_ms()));
             total_tool_calls += 1;
             let succeeded = tool_result.error.is_none();
             step_executed.push((call.name.clone(), call.input.clone(), succeeded));
@@ -717,6 +776,9 @@ pub fn run_leased_turn(
             )?;
 
             drop(fence);
+            if let (Some(trace), Some((start, end))) = (&trace, timing) {
+                trace.tool(step, call, &tool_result, &folded, start, end);
+            }
             let mut tool_msg = ChatMessage::new(Role::Tool, folded.projected_content.clone());
             tool_msg.name = Some(call.name.clone());
             tool_msg.tool_call_id = Some(call.call_id.clone());
@@ -841,6 +903,9 @@ pub fn run_leased_turn(
         }),
     );
 
+    if let Some(trace) = &mut trace {
+        trace.finish(stop_reason, &final_answer, protection);
+    }
     Ok(TurnOutcome {
         session_id: config.session_id.clone(),
         turn_id: config.turn_id.clone(),
@@ -863,7 +928,7 @@ pub fn run_leased_turn(
     })
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

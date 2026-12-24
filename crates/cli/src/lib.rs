@@ -13,8 +13,8 @@ use openharness_core::{
     AllowAllApprovalGate, CloseoutSpec, DEFAULT_FOLD_HEAD_LINES, DEFAULT_FOLD_MAX_BYTES,
     DEFAULT_FOLD_MAX_LINES, DEFAULT_FOLD_TAIL_LINES, DEFAULT_INSPECTION_LOOP_THRESHOLD,
     DEFAULT_REMAINING_STEP_WARN_THRESHOLD, DEFAULT_REPEAT_CALL_THRESHOLD, DenyAllApprovalGate,
-    HttpModelDriver, TaskComplexity, TurnConfig, TurnLease, TurnStatus, parse_ruleset,
-    run_leased_turn,
+    HttpModelDriver, LangfuseExporter, TaskComplexity, TelemetryConfig, TelemetryCounters,
+    TurnConfig, TurnLease, TurnStatus, parse_ruleset, run_leased_turn_with_exporter,
 };
 use openharness_http::{SidecarConfig, SidecarServer};
 
@@ -110,6 +110,7 @@ Options:\n  \
   --preset <name>         repo-doctor | guarded-fix | log-triage\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
+  --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --auth-token <token>    Optional Bearer / X-OpenHarness-Token secret\n  \
   --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n"
@@ -125,6 +126,7 @@ Options:\n  \
   --preset <name>         repo-doctor | guarded-fix | log-triage\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
+  --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --session <id>          Resume or target a specific session ID\n  \
   --provider <name>       Provider id (openai, anthropic, gemini, ...)\n  \
@@ -147,6 +149,7 @@ fn doctor_help() -> String {
 Options:\n  \
   --format <text|json>    Output format (default: text)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --mcp-config <path>     Optional MCP JSON config file to validate\n"
     )
 }
@@ -178,6 +181,7 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.preset = settings.preset;
     cfg.context_token_budget = settings.context_budget;
     cfg.mcp = settings.mcp;
+    cfg.telemetry = settings.telemetry;
     if let Some(host) = flag_value(args, "--host") {
         cfg.host = host;
     }
@@ -323,7 +327,8 @@ fn cmd_run(args: &[String]) -> CliOutput {
         &mut deny_gate
     };
 
-    let outcome = match run_leased_turn(
+    let exporter = LangfuseExporter::new(&settings.telemetry);
+    let result = run_leased_turn_with_exporter(
         &turn_cfg,
         &store,
         &mut session,
@@ -334,7 +339,11 @@ fn cmd_run(args: &[String]) -> CliOutput {
         &cancel,
         &mut |_| {},
         lease.lease(),
-    ) {
+        &exporter,
+    );
+    drop(lease);
+    let counters = exporter.shutdown();
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => return CliOutput::err(1, format!("turn error: {err}\n")),
     };
@@ -347,7 +356,9 @@ fn cmd_run(args: &[String]) -> CliOutput {
     };
 
     if format == "json" {
-        let out = serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".to_string());
+        let mut report = json!(outcome);
+        counters.attach(&mut report);
+        let out = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
         CliOutput {
             exit_code,
             stdout: format!("{out}\n"),
@@ -379,6 +390,18 @@ fn cmd_run(args: &[String]) -> CliOutput {
 /// Zero-secret environment and configuration self-check (`openharness doctor`).
 #[must_use]
 pub fn build_doctor_payload(workspace: &Path, mcp_config_path: Option<&Path>) -> Value {
+    doctor_payload(
+        workspace,
+        mcp_config_path,
+        &config::telemetry(workspace, &[]).unwrap_or_default(),
+    )
+}
+
+fn doctor_payload(
+    workspace: &Path,
+    mcp_config_path: Option<&Path>,
+    telemetry: &TelemetryConfig,
+) -> Value {
     let provider_cfg = ProviderRequestConfig::from_env();
     let provider_id =
         normalize_provider(Some(&provider_cfg.provider)).unwrap_or_else(|_| "openai".to_string());
@@ -423,8 +446,9 @@ pub fn build_doctor_payload(workspace: &Path, mcp_config_path: Option<&Path>) ->
         }),
     };
 
-    json!({
+    let mut report = json!({
         "ok": true,
+        "telemetry":telemetry.diagnostic(),
         "binary": BIN_NAME,
         "version": VERSION,
         "workspace": workspace.to_string_lossy(),
@@ -462,7 +486,9 @@ pub fn build_doctor_payload(workspace: &Path, mcp_config_path: Option<&Path>) ->
             "fold_head_lines": DEFAULT_FOLD_HEAD_LINES,
             "fold_tail_lines": DEFAULT_FOLD_TAIL_LINES,
         },
-    })
+    });
+    TelemetryCounters::default().attach(&mut report);
+    report
 }
 
 fn cmd_doctor(args: &[String]) -> CliOutput {
@@ -474,7 +500,11 @@ fn cmd_doctor(args: &[String]) -> CliOutput {
         .unwrap_or_else(default_workspace);
     let mcp_path = flag_value(args, "--mcp-config").map(PathBuf::from);
     let format = flag_value(args, "--format").unwrap_or_else(|| "text".to_string());
-    let payload = build_doctor_payload(&workspace, mcp_path.as_deref());
+    let telemetry = match config::telemetry(&workspace, args) {
+        Ok(cfg) => cfg,
+        Err(e) => return CliOutput::err(2, format!("{e}\n")),
+    };
+    let payload = doctor_payload(&workspace, mcp_path.as_deref(), &telemetry);
 
     if format == "json" {
         let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
@@ -488,12 +518,17 @@ fn cmd_doctor(args: &[String]) -> CliOutput {
         let text = format!(
             "{BIN_NAME} {VERSION}\n\
 workspace: {}\n\
+telemetry: configured={} langfuse_host={}\n\
 provider: {} (model={}, wire_api={}, api_key_configured={})\n\
 tools: {} built-in ({})\n\
 mcp: configured={} valid={} servers={}\n\
 guard: default_complexity={} engineering_steps={} warn_threshold={} repeat_threshold={} inspection_threshold={}\n\
 context_pack: fold_max_bytes={} fold_max_lines={}\n",
             payload["workspace"].as_str().unwrap_or("."),
+            payload["telemetry"]["configured"]
+                .as_bool()
+                .unwrap_or(false),
+            payload["telemetry"]["langfuse_host"].as_str().unwrap_or(""),
             provider["active"].as_str().unwrap_or("openai"),
             provider["model"].as_str().unwrap_or(""),
             provider["wire_api"].as_str().unwrap_or(""),
@@ -656,7 +691,7 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
         | ("init" | "run" | "serve", "--preset")
         | ("session" | "run" | "serve", "--session-root")
         | ("session" | "doctor" | "run", "--format")
-        | ("doctor" | "run" | "serve", "--mcp-config")
+        | ("doctor" | "run" | "serve", "--mcp-config" | "--langfuse-host")
         | (
             "run" | "serve",
             "--provider" | "--model" | "--base-url" | "--wire-api" | "--context-budget"

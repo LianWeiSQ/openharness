@@ -112,6 +112,21 @@ Discoverable via `GET /v1/presets`, selectable via `--preset <name>`, `.openharn
 
 ---
 
+## Optional Langfuse telemetry
+
+For a **self-hosted Langfuse v2/v3** deployment that accepts `POST /api/public/ingestion`, set `OPENHARNESS_LANGFUSE_PUBLIC_KEY` and `OPENHARNESS_LANGFUSE_SECRET_KEY` in the process environment. The shorter `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` names also work. With both keys present, `run` and `serve` automatically export redacted prompts, answers and observations. Check the destination before using a new workspace. [Langfuse Cloud retired this ingestion route for traces](https://langfuse.com/faq/all/deprecated-api-migration#ingestion).
+
+Add this section after the flat settings in `.openharness.toml`. Set `enabled = false` to disable export even when keys are present.
+
+```toml
+[telemetry]
+langfuse_host = "http://127.0.0.1:3000"
+flush_interval_ms = 500
+max_queue_size = 1024
+```
+
+Host precedence is `--langfuse-host`, `OPENHARNESS_LANGFUSE_HOST`, `LANGFUSE_HOST`, then the file and the loopback default above. Use HTTPS for remote endpoints. Run `openharness doctor --format json` to check the selected host and configuration. See [Sidecar telemetry](doc/sidecar-api.md#langfuse-telemetry) for correlation IDs and delivery counters.
+
 ## Architecture
 
 ```text

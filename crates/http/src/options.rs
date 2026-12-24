@@ -23,6 +23,8 @@ struct Rule {
 #[derive(Deserialize, Serialize)]
 struct Options {
     preset: Option<String>,
+    trace_id: Option<String>,
+    recalled_experience_ids: Option<Vec<String>>,
     complexity: Option<String>,
     max_steps: Option<u64>,
     required_files: Option<Vec<String>>,
@@ -46,6 +48,12 @@ impl Options {
     fn parse(body: &Value, inherited: &BTreeMap<String, Value>) -> Result<Self, String> {
         let fields = body.as_object().ok_or("expected a JSON object")?;
         let mut settings = json!(inherited);
+        // Accept only trace correlation fields from arbitrary client metadata.
+        for key in ["trace_id", "recalled_experience_ids"] {
+            if let Some(value) = body.get("metadata").and_then(|m| m.get(key)) {
+                settings[key] = value.clone();
+            }
+        }
         for (k, value) in fields {
             let key = match k.as_str() {
                 "context_budget" => "context_token_budget",
@@ -102,6 +110,8 @@ pub(super) fn prepare_turn(
 ) -> Result<(TurnConfig, PermissionManager, HttpModelDriver), String> {
     let options = Options::parse(body, &session.metadata)?;
     let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
+    turn.trace_id = options.trace_id;
+    turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();
     turn.permission_ruleset = config.permission_ruleset.clone();
     if let Some(name) = options.preset.as_ref().or(config.preset.as_ref()) {
         turn.apply_preset(name)?;
