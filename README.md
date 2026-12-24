@@ -1,143 +1,213 @@
 # OpenHarness
 
-An embeddable, lightweight Rust Agent Runtime kernel and HTTP/SSE sidecar packaged as a single `openharness` binary.
+An embeddable Rust Agent Runtime and HTTP/SSE Sidecar packaged as a single ~7.6 MiB `openharness` binary with zero external runtime dependencies—built for **Guarded Repo Ops & Drop-in App Sidecar** workflows.
 
-> **中文导览**：OpenHarness 是一个可嵌入的轻量 Rust Agent Runtime 内核与独立 HTTP/SSE Sidecar（单二进制 `openharness`）。核心聚焦于：确定性上下文预算与超长工具输出折叠（`ContextPack`）、运行时预算/防死循环/审批/终态产物护栏（`ExecutionGuard`），以及支持断连游标续传（`Last-Event-ID`）的标准 HTTP/SSE 持久回合服务。
+> **中文导览**：OpenHarness 是一个单二进制（~7.6 MiB、零外部运行时依赖）的可嵌入 Rust Agent Runtime 与 HTTP/SSE Sidecar。开箱内置三大工程预设（`repo-doctor` 只读代码仓体检、`guarded-fix` 在线审批补丁修复、`log-triage` 大日志紧凑折叠排障）、44 KB 单文件可视化审批控台 **OpenHarness Studio**（`http://127.0.0.1:8787/`），以及零第三方依赖的 5 行 Python / TypeScript 宿主接入 SDK；内核层集成上下文折叠与微压缩（`ContextPack` + `MicroCompactor`）、执行护栏（`ExecutionGuard`）、目录与软链接牢笼 + 全链路凭据脱敏（`WorkspaceBoundary` + `SecretRedactor`）、跨进程租约围栏与崩溃自愈日志（`SessionLease` + `JsonlWal` + `EffectReceiptStore`），以及多模型重试与主备故障切换（`FailoverChain`）。
+
+---
+
+## 30-Second Quickstart
+
+Build the single `openharness` binary once (or place a prebuilt binary on `PATH`):
+
+```bash
+cargo build --release --bin openharness
+```
+
+### 1. Visual Studio Mode (Interactive Console & Inline Approval)
+
+Initialize workspace defaults and start the Sidecar server:
+
+```bash
+./target/release/openharness init --preset guarded-fix
+./target/release/openharness serve --host 127.0.0.1 --port 8787
+```
+
+Open **`http://127.0.0.1:8787/`** (or `/studio`) in your browser to load the bundled 44 KB single-file **OpenHarness Studio** ([crates/http/assets/studio.html](crates/http/assets/studio.html), resolved from `OPENHARNESS_STUDIO_HTML`, workspace, or executable directory, with a minimal built-in fallback status page):
+
+- Launch **Repo Doctor**, **Guarded Bugfix**, or **Incident Log Triage** in one click (synced with `GET /v1/presets`).
+- Inspect formatted tool arguments inline and click **Approve** or **Deny** whenever file edits or shell commands pause on an approval gate (`POST /v1/turns/{turn_id}/approvals/{request_id}`).
+- Browse paginated, line-numbered raw slices of folded multi-thousand-line tool outputs in the right-hand artifact drawer, alongside live `kernel_protection` counters (redacted secrets, micro-compaction saved tokens, and lease fencing token).
+
+### 2. 5-Line Host App Embedding (Zero-Dependency Python & TypeScript SDKs)
+
+Drop [sdk/python/openharness.py](sdk/python/openharness.py) (Python stdlib `urllib`/`json` only) or [sdk/ts/openharness.ts](sdk/ts/openharness.ts) (standard Web `fetch` only—Node 18+, Bun, Deno, Next.js, Tauri, or browser) into any application with zero package installation:
+
+**Python**:
+
+```python
+from openharness import OpenHarnessClient
+
+client = OpenHarnessClient("http://127.0.0.1:8787")
+turn = client.run_with_approval(
+    "Fix the boundary bug in pricing.py and run unit tests.",
+    preset="guarded-fix",
+    required_commands=["python3 -m unittest test_pricing.py"],
+    on_approval=lambda req: req["tool_name"] in {"write", "edit", "bash"},
+)
+print(turn["status"], turn["closeout_status"], turn["answer"])
+```
+
+**TypeScript**:
+
+```ts
+import { OpenHarnessClient } from "./sdk/ts/openharness";
+
+const client = new OpenHarnessClient("http://127.0.0.1:8787");
+const turn = await client.runWithApproval("Fix the boundary bug in pricing.py and run tests.", {
+  preset: "guarded-fix",
+  required_commands: ["npm test"],
+  onApproval: async (req) => ["write", "edit", "bash"].includes(req.tool_name),
+});
+console.log(turn.status, turn.kernel_protection, turn.answer);
+```
+
+### 3. Headless CLI & CI Presets
+
+```bash
+# Zero-secret environment, provider, built-in tool, MCP, and guardrail check
+./target/release/openharness doctor --format json
+
+# Read-only repository health and risk scan
+./target/release/openharness run "Scan repository structure and config risks" \
+  --preset repo-doctor
+
+# Guarded fix with ordered model failover, input token budget, and required verification command
+./target/release/openharness run "Fix the off-by-one bug and verify tests pass" \
+  --preset guarded-fix \
+  --fallback-model gpt-4.1-mini \
+  --context-budget 24000 \
+  --require-cmd "cargo test" \
+  --yes
+
+# Large incident log triage with 8 KiB output folding and JSON outcome report
+./target/release/openharness run "Isolate the first root-cause stack trace in server.log" \
+  --preset log-triage \
+  --format json
+```
+
+---
+
+## Flagship Scenario Presets
+
+Discoverable via `GET /v1/presets`, selectable via `--preset <name>`, `.openharness.toml`, or `"preset"` on `POST /v1/sessions` and `POST /v1/sessions/{id}/turns` (explicit request flags always override preset defaults). Full walkthroughs are in [doc/scenarios.md](doc/scenarios.md).
+
+| Preset | Permissions | Step Budget | Input Token Budget | Output Fold Threshold | Target Workflow |
+| --- | --- | --- | --- | --- | --- |
+| `repo-doctor` | `readonly` | `inspection` (`12` steps) | `16,384` tokens | `16 KiB` / `200` lines | Read-only repository layout, bug risk, and config inspection with secret redaction |
+| `guarded-fix` | `plan_only` | `engineering` (`24` steps) | `32,000` tokens | `16 KiB` / `200` lines | Auto-allow reads; pause file edits and commands for approval; verify `required_commands` / `required_files` |
+| `log-triage` | `readonly` | `inspection` (`12` steps) | `8,192` tokens | `8 KiB` / `120` lines | Multi-thousand-line error log triage with early folding and paginated `read_artifact` slices |
+
+---
+
+## Defense-in-Depth Kernel Capabilities
+
+| Subsystem | Landed Runtime Mechanisms |
+| --- | --- |
+| **`ContextPack` & `MicroCompactor`** | Decouples the on-disk session ledger from model-facing context projections. Oversized single-tool outputs are written to `artifacts/<artifact_id>.txt` and replaced with a head/tail digest plus paginated `read_artifact` instructions. Multi-turn `MicroCompactor` enforces input token budgets while preserving semantic anchors (closeout specs, succeeded verification commands, folded artifact IDs, and guard warnings) and strict `tool_call` / `tool_result` pair integrity. |
+| **`ExecutionGuard` & Approval / Closeout Gates** | Adaptive step budgets (`quick=4`, `inspection=8`, `engineering=24`, `multi_file=36`, `benchmark=80`) with explicit `max_steps` override; pre-exhaustion `remaining_tool_steps_low` warnings reserving the final step for text-only synthesis; canonical `repeat_tool_call_blocked` and `inspection_loop_detected` loop guards; `allow / ask / deny` rules suspending `ask` calls via `turn/approval_requested`; closeout checks verifying `required_files` and `required_commands` before completion. |
+| **`WorkspaceBoundary` & `SecretRedactor`** | Canonical path and symlink jail blocking parent traversal (`../`), out-of-root symlinks, symlink loops, and direct reads of sensitive credential files (`.env`, SSH private keys, `.git/credentials`, `auth.json`, `*.pem`). Deterministic `SecretRedactor` scrubs leaked API keys, GitHub/AWS/Bearer tokens, PEM keys, and URL credentials (`[REDACTED:...]`) before receipt storage, artifact folding, session persistence, and model projection. `SubprocessEnvPolicy` strips host secrets from child processes. |
+| **`SessionLease`, Crash-Safe WAL & `EffectReceiptStore`** | Cross-process exclusive `SessionLease` with monotonic `FencingToken`s fences all session and turn writes—concurrent turn submissions against an active session fail closed with `HTTP 409` (`code: "lease_conflict"`, `active_lease`). `JsonlWal` automatically truncates `SIGKILL`-torn trailing frames on startup recovery, and `EffectReceiptStore` records idempotent tool execution receipts to prevent duplicate side effects across crash recovery. |
+| **Provider Resilience & Normalized Usage** | Typed `ProviderErrorKind` classification (`rate_limited`, `transient_upstream`, `context_window_exceeded`, `authentication_failed`, `invalid_request`, `malformed_stream`), bounded exponential backoff honoring `Retry-After` headers, ordered multi-endpoint `FailoverChain` (`--fallback-model` / `fallback_models`), and cross-vendor `NormalizedUsage` accounting (`cached_input_tokens`, `cache_creation_input_tokens`, `uncached_input_tokens`, `reasoning_tokens`, `latency_ms`). |
+
+---
 
 ## Architecture
 
 ```text
-  Client / Host App / CLI / CI Script
-                 │
-                 ▼  HTTP JSON + SSE (Last-Event-ID resume)
-  ┌──────────────────────────────────────────────────────────┐
-  │  openharness (single binary: serve | run | doctor)       │
-  │  ┌────────────────────────────────────────────────────┐  │
-  │  │ openharness-http  (HTTP/SSE Sidecar & Turn Worker) │  │
-  │  └─────────────────────────┬──────────────────────────┘  │
-  │                            ▼                             │
-  │  ┌────────────────────────────────────────────────────┐  │
-  │  │ openharness-core  (AgentLoop, ContextPack,         │  │
-  │  │                    ExecutionGuard, Folding)        │  │
-  │  └───────┬──────────────────┬──────────────────┬──────┘  │
-  │          ▼                  ▼                  ▼         │
-  │  openharness-provider  openharness-session  openharness-tools
-  │  (OpenAI / Anthropic   (Durable JSONL       (Built-in tools
-  │   / Gemini adapters)    ledger & artifacts)  + MCP bridge)
-  │          └──────────────────┴──────────────────┘         │
-  │                            ▼                             │
-  │                  openharness-protocol                    │
-  │            (Contracts, Permissions, SSE Types)           │
-  └──────────────────────────────────────────────────────────┘
+  Web Studio (/ , /studio)  │  5-Line Python & TS SDKs  │  CLI & CI (init | run | doctor)
+                            └─────────────┬─────────────┘
+                                          ▼  HTTP JSON + SSE (Last-Event-ID / ?cursor= resume)
+  ┌───────────────────────────────────────────────────────────────────────────────────┐
+  │  openharness (single ~7.6 MiB binary: init | serve | run | doctor | session)      │
+  │  ┌─────────────────────────────────────────────────────────────────────────────┐  │
+  │  │ openharness-http  (TcpListener Sidecar, /v1/presets, Studio UI, Approvals)  │  │
+  │  └──────────────────────────────────────┬──────────────────────────────────────┘  │
+  │                                         ▼                                         │
+  │  ┌─────────────────────────────────────────────────────────────────────────────┐  │
+  │  │ openharness-core  (Leased AgentLoop, Scenario Presets, ContextPack,         │  │
+  │  │                    MicroCompactor, ToolOutputFolding, ExecutionGuard)       │  │
+  │  └──────────────┬───────────────────────┬───────────────────────┬──────────────┘  │
+  │                 ▼                       ▼                       ▼                 │
+  │     openharness-provider       openharness-session      openharness-tools         │
+  │     (OpenAI / Anthropic /      (SessionLease fencing,   (WorkspaceBoundary jail,  │
+  │      Gemini, Retry-After        crash-safe JsonlWal,     SecretRedactor, env      │
+  │      backoff, FailoverChain,    EffectReceiptStore,      scrubbing, built-in      │
+  │      NormalizedUsage)           folded ArtifactStore)    tools + MCP bridge)      │
+  │                 └───────────────────────┴───────────────────────┘                 │
+  │                                         ▼                                         │
+  │                               openharness-protocol                                │
+  │              (Contracts, PermissionManager, KernelProtection, SSE)                │
+  └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Core Capabilities
+---
 
-1. **Deterministic `ContextPack` & Oversized Tool-Output Folding**
-   - Separates the durable session ledger on disk from the model-facing context projection.
-   - When a tool or MCP call returns output above the configured threshold (default: `16 KiB` or `200` lines), raw output is persisted to a session artifact (`artifacts/<artifact_id>.txt`) and the model receives a head/tail summary, total byte/line counts, and paginated `read_artifact` instructions.
-   - Enforces strict `tool_call` / `tool_result` pair integrity so context trimming never leaves orphaned tool results or dangling calls.
-2. **`ExecutionGuard` Runtime Guardrails & Budgets**
-   - **Adaptive step budgets** by task complexity (`quick=4`, `inspection=8`, `engineering=24`, `multi_file=36`, `benchmark=80`) with explicit `--max-steps` / `max_steps` override support.
-   - **Remaining-step runtime warnings** (`remaining_tool_steps_low`) before tool budget exhaustion, reserving the final step for text-only convergence.
-   - **Loop detection**: intercepts consecutive repeated identical tool calls (`repeat_tool_call_blocked`) and warns on read-heavy inspection streaks without edits or verification (`inspection_loop_detected`), resetting on mutation or post-patch verification.
-   - **Permission rulesets, approval gate & closeout checks**: supports tool-level `allow / ask / deny` rules; suspends turns on `ask` with `turn/approval_requested` SSE events; verifies required closeout deliverables (`required_files`, `required_commands`) before marking a turn complete.
-3. **Standard HTTP + SSE Sidecar & Durable Turn Recovery**
-   - Pure-Rust HTTP/SSE server over `std::net::TcpListener` with zero external web framework overhead.
-   - Durable append-only JSONL session and execution ledgers; SSE event streams support cursor resume via `Last-Event-ID` or `?cursor=`.
+## Repository Layout
 
-## Workspace Crates
+See [MODULES.md](MODULES.md) and [doc/README.md](doc/README.md) for module boundaries and design docs.
 
-See [MODULES.md](MODULES.md) for ownership details.
-
-| Directory | Crate | Responsibility |
+| Path | Component | Responsibility |
 | --- | --- | --- |
-| `crates/protocol` | `openharness-protocol` | Shared message/tool contracts, `PermissionManager`, SSE event envelopes |
-| `crates/provider` | `openharness-provider` | OpenAI (Chat & Responses), Anthropic, Gemini adapters and HTTP client |
-| `crates/session` | `openharness-session` | Durable JSONL session/execution ledgers, artifact store, recovery |
-| `crates/tools` | `openharness-tools` | Workspace tools (`read`, `write`, `edit`, `glob`, `grep`, `ls`, `bash`, `web_fetch`, `read_artifact`) and MCP bridge |
-| `crates/core` | `openharness-core` | `ContextPack`, tool-output folding, `ExecutionGuard`, unified `AgentLoop` |
-| `crates/http` | `openharness-http` | HTTP/SSE sidecar server, approval pause/resume, idempotent cancel |
-| `crates/cli` | `openharness-cli` | Single `openharness` binary (`serve`, `run`, `doctor`, `session`) |
+| `crates/protocol` | `openharness-protocol` | Message/tool schemas, `PermissionManager`, `KernelProtection`, Sidecar SSE envelopes |
+| `crates/provider` | `openharness-provider` | OpenAI (Chat & Responses), Anthropic, Gemini adapters, `RetryPolicy`, `FailoverChain`, `NormalizedUsage` |
+| `crates/session` | `openharness-session` | `SessionLease` fencing, `JsonlWal` recovery, `EffectReceiptStore`, JSONL session ledger, `artifacts/` store |
+| `crates/tools` | `openharness-tools` | `WorkspaceBoundary` symlink jail, `SecretRedactor`, `SubprocessEnvPolicy`, built-in tools, MCP bridge |
+| `crates/core` | `openharness-core` | `ContextPack`, `MicroCompactor`, output folding, `ExecutionGuard`, `PRESETS`, unified leased `AgentLoop` |
+| `crates/http` | `openharness-http` | Zero-framework HTTP/SSE Sidecar, `/v1/presets`, inline approval pause/resume, Studio HTML serving |
+| `crates/cli` | `openharness-cli` | Single `openharness` CLI (`init`, `serve`, `run`, `doctor`, `session`) and `.openharness.toml` loader |
+| [crates/http/assets/studio.html](crates/http/assets/studio.html) | `OpenHarness Studio` | Single-file (<45 KB, zero-CDN) bilingual paper/dark Web Console with inline approvals & artifact slice viewer |
+| [sdk/python/openharness.py](sdk/python/openharness.py) | Python Embed SDK | Zero-dependency stdlib Python client (`OpenHarnessClient`, `run_with_approval`) + [test_openharness_sdk.py](sdk/python/test_openharness_sdk.py) |
+| [sdk/ts/openharness.ts](sdk/ts/openharness.ts) | TypeScript Embed SDK | Zero-dependency Web `fetch` TypeScript client (`OpenHarnessClient`, `runWithApproval`) |
+| [doc/scenarios.md](doc/scenarios.md) | Scenario Guide | End-to-end CLI, Web Studio, and 5-line Python/TS playbooks for `repo-doctor`, `guarded-fix`, and `log-triage` |
 
-## 30-Second Quickstart
+---
 
-### Build & Self-Check
+## Runnable Zero-Key Examples
 
-```bash
-cargo build --release --bin openharness
-
-# Zero-secret environment, tool, MCP, and guardrail default check
-./target/release/openharness doctor --format json
-```
-
-### Headless CLI Turn
+All Python examples and SDK integration tests use only the Python standard library and spin up a local mock LLM server against a real `openharness serve` process—no external API keys required:
 
 ```bash
-export OPENAI_API_KEY="your-key"
-./target/release/openharness run "List the crates in this workspace" --complexity inspection
-```
-
-### HTTP/SSE Sidecar
-
-```bash
-# Start sidecar
-./target/release/openharness serve --host 127.0.0.1 --port 8787
-
-# Health check
-curl -s http://127.0.0.1:8787/healthz
-
-# Create session
-curl -s -X POST http://127.0.0.1:8787/v1/sessions \
-  -H "Content-Type: application/json" \
-  -d '{"title":"demo","permission_ruleset":"plan_only"}'
-```
-
-### Runnable Zero-Key Examples
-
-Both Python examples use only the Python standard library and spin up a local mock provider endpoint so you can inspect the full sidecar lifecycle offline:
-
-```bash
-# Example 1: Session -> Async Turn -> SSE stream -> Approval Gate -> Last-Event-ID resume
+# Example 1: Durable session -> Async turn -> SSE stream -> Approval Gate -> Last-Event-ID resume
 python3 examples/01_sidecar_approval_sse.py
 
-# Example 2: Oversized tool output folding -> Paginated artifact read -> Repeat-loop block
+# Example 2: Oversized tool output folding -> Paginated artifact slice -> ExecutionGuard repeat-loop block
 python3 examples/02_context_fold_and_guard.py
 
-# Rust library embedding example
+# Example 3: Guarded Repo Bugfix (.env boundary block + secret redaction + patch/test approvals + closeout check)
+python3 examples/03_guarded_repo_bugfix.py
+
+# Python SDK unit + live `openharness serve` E2E test suite
+python3 -m unittest discover -s sdk/python -p 'test_*.py' -v
+
+# Rust library in-process embedding example
 cargo run -p openharness-core --example embed_guard_and_fold
 ```
 
-## HTTP / SSE API Quick Reference
+---
 
-Full schema details are in [doc/sidecar-api.md](doc/sidecar-api.md).
+## HTTP / SSE Sidecar Quick Reference
+
+Complete request/response schemas, status codes, and SSE event payloads are documented in [doc/sidecar-api.md](doc/sidecar-api.md).
 
 | Method & Path | Description |
 | --- | --- |
-| `GET /healthz` | Liveness check (`ok`, version, workspace, recovered turn count) |
-| `POST /v1/sessions` | Create a durable session |
-| `GET /v1/sessions` | List durable sessions |
-| `GET /v1/sessions/{session_id}` | Read session state, messages, artifacts, and executions |
-| `GET /v1/sessions/{session_id}/artifacts/{artifact_id}` | Read paginated slice (`?offset=&limit=`) of a folded tool output |
-| `POST /v1/sessions/{session_id}/turns` | Submit a turn (`async: true` returns `202`, `async: false` blocks to completion) |
-| `GET /v1/turns/{turn_id}` | Inspect turn status, pending approvals, warnings, closeout status, answer |
-| `GET /v1/turns/{turn_id}/events` | SSE event stream (`Last-Event-ID` header or `?cursor=` resume, `?follow=false` snapshot) |
-| `POST /v1/turns/{turn_id}/approvals/{request_id}` | Resolve a pending approval (`{"decision":"approve"\|"deny"}`) |
-| `POST /v1/turns/{turn_id}/cancel` | Idempotent turn cancellation |
+| `GET /` (alias `GET /studio`) | Serve embedded **OpenHarness Studio** Web Console (`OPENHARNESS_STUDIO_HTML` or `crates/http/assets/studio.html`) |
+| `GET /healthz` (alias `GET /api/health`) | Liveness probe (`ok`, `version`, `workspace`, `auth_required`, `recovered_turns`) |
+| `GET /v1/presets` | List built-in scenario presets (`repo-doctor`, `guarded-fix`, `log-triage`) and budget defaults |
+| `POST /v1/sessions` | Create a durable session with optional `preset`, `permission_ruleset`, `context_token_budget`, `fallback_models` |
+| `GET /v1/sessions` | List persisted sessions |
+| `GET /v1/sessions/{session_id}` | Inspect full session state, messages, folded `artifacts`, and `execution_id`-keyed `executions` map |
+| `GET /v1/sessions/{session_id}/artifacts/{artifact_id}` | Read paginated line-numbered slice (`?offset=0&limit=100`) of a folded tool output |
+| `POST /v1/sessions/{session_id}/turns` | Submit a turn (`202` async with `events_url`, `200` sync, or `409 lease_conflict` on concurrent active turn) |
+| `GET /v1/turns/{turn_id}` | Read `TurnStateSnapshot` (`status`, `stop_reason`, `usage`, `kernel_protection`, `pending_approvals`, `warnings`, `answer`) |
+| `GET /v1/turns/{turn_id}/events` | Stream `SidecarEvent` SSE frames with `Last-Event-ID` / `?cursor=` resume |
+| `POST /v1/turns/{turn_id}/approvals/{request_id}` | Approve or deny a paused tool call (`{"decision":"approve"\|"deny","reason":"..."}`) |
+| `POST /v1/turns/{turn_id}/cancel` | Idempotently cancel a running or approval-paused turn |
 
-## Measured Footprint (v0.2 Refactor)
+---
 
-All figures below were measured directly on macOS arm64 (`rustc 1.96.0`, `cargo build --release --bin openharness`):
-
-| Metric | Before (v0.1) | After (v0.2) | Delta |
-| --- | --- | --- | --- |
-| Workspace crates | 15 (+ standalone `desktop/src-tauri`) | 7 | -53.3% |
-| Rust source & test LOC | 120,517 | 35,029 | -70.9% |
-| Release binary size (`openharness`, stripped) | — (split `openagent` + `openagent-http-runtime` + `openagent-tui`) | 6,991,184 bytes (6.67 MiB) | Single binary |
-| `openharness doctor --format json` startup | — | 6.21 ms median (3.55 ms min, 5 warm runs) | Sub-10 ms |
-| Test suite (`cargo test --workspace`) | — | 103 unique tests (105 test runs), 0 failed | 100% pass |
-
-## Verification
+## Build & Verification
 
 ```bash
 cargo fmt --all -- --check
