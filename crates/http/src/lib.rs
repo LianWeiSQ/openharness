@@ -32,7 +32,8 @@ use std::{
 
 use openharness_core::{
     ApprovalOutcome, CloseoutStatus, FallbackModel, FnApprovalGate, GuardMetricsSnapshot,
-    GuardWarning, HttpModelDriver, PRESETS, TurnConfig, TurnLease, run_leased_turn,
+    GuardWarning, HttpModelDriver, LangfuseExporter, PRESETS, TelemetryConfig, TelemetryCounters,
+    TurnConfig, TurnLease, run_leased_turn_with_exporter,
 };
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
@@ -58,6 +59,7 @@ pub struct SidecarConfig {
     pub session_root: PathBuf,
     pub auth_token: Option<String>,
     pub provider: ProviderRequestConfig,
+    pub telemetry: TelemetryConfig,
     pub preset: Option<String>,
     pub context_token_budget: Option<u64>,
     pub fallback_models: Vec<FallbackModel>,
@@ -78,6 +80,7 @@ impl SidecarConfig {
             session_root,
             auth_token: None,
             provider: ProviderRequestConfig::from_env(),
+            telemetry: TelemetryConfig::default(),
             preset: None,
             context_token_budget: None,
             fallback_models: Vec::new(),
@@ -102,6 +105,8 @@ pub struct TurnStateSnapshot {
     pub usage: NormalizedUsage,
     #[serde(default)]
     pub kernel_protection: KernelProtection,
+    #[serde(default, flatten)]
+    pub telemetry: TelemetryCounters,
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
@@ -129,6 +134,7 @@ struct TurnRuntimeEntry {
 }
 
 struct SharedState {
+    exporter: LangfuseExporter,
     config: SidecarConfig,
     store: FileSessionStore,
     execution_store: DurableExecutionStore,
@@ -182,6 +188,7 @@ impl SharedState {
         }
 
         Ok(Arc::new(Self {
+            exporter: LangfuseExporter::new(&config.telemetry),
             config,
             store,
             execution_store,
@@ -191,6 +198,13 @@ impl SharedState {
             recovered_turns,
             owner_id,
         }))
+    }
+
+    // Worker acknowledgements can arrive after the terminal snapshot was saved.
+    fn snapshot(&self, entry: &TurnRuntimeEntry) -> Value {
+        let mut snapshot = json!(entry.snapshot);
+        self.exporter.counters().attach(&mut snapshot);
+        snapshot
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -533,7 +547,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
 
     // Health endpoints stay open for liveness probes.
     if req.method == "GET" && (req.path == "/healthz" || req.path == "/api/health") {
-        let payload = json!({
+        let mut payload = json!({
             "ok": true,
             "service": "openharness",
             "version": env!("CARGO_PKG_VERSION"),
@@ -541,6 +555,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
             "auth_required": state.config.auth_token.is_some(),
             "recovered_turns": state.recovered_turns,
         });
+        state.exporter.counters().attach(&mut payload);
         write_json_response(&mut stream, 200, &payload);
         return;
     }
@@ -898,6 +913,7 @@ fn handle_submit_turn(
         status: "queued".to_string(),
         stop_reason: None,
         prompt: safe_prompt.redacted,
+        telemetry: state.exporter.counters(),
         answer: String::new(),
         steps: 0,
         tool_calls: 0,
@@ -928,7 +944,7 @@ fn handle_submit_turn(
                 && existing.snapshot.session_id == session_id
                 && existing.snapshot.prompt == initial_snapshot.prompt
             {
-                return (200, json!(existing.snapshot));
+                return (200, state.snapshot(existing));
             }
             return (
                 409,
@@ -992,7 +1008,7 @@ fn handle_submit_turn(
         loop {
             let entry = &turns[&turn_id];
             if entry.terminal {
-                return (200, json!(entry.snapshot));
+                return (200, state.snapshot(entry));
             }
             if worker.is_finished() {
                 return (
@@ -1002,7 +1018,7 @@ fn handle_submit_turn(
             }
             let waiting = !entry.snapshot.pending_approvals.is_empty();
             if waiting && remaining.is_zero() {
-                return (200, json!(entry.snapshot));
+                return (200, state.snapshot(entry));
             }
             let started = Instant::now();
             let interval = Duration::from_secs(1);
@@ -1145,7 +1161,7 @@ fn execute_turn_worker(
         state_for_events.notify.notify_all();
     };
 
-    let result = run_leased_turn(
+    let result = run_leased_turn_with_exporter(
         turn_cfg,
         &state.store,
         session,
@@ -1156,6 +1172,7 @@ fn execute_turn_worker(
         &cancel_flag,
         &mut on_event,
         lease.lease(),
+        &state.exporter,
     );
 
     let mut turns = state.turns.lock().expect("turns mutex");
@@ -1209,6 +1226,7 @@ fn execute_turn_worker(
     }
     entry.snapshot.pending_approvals.clear();
     entry.snapshot.updated_at_ms = now_ms();
+    entry.snapshot.telemetry = state.exporter.counters();
     entry.terminal = true;
     state.persist_turn_snapshot(&entry.snapshot);
     if let Some(event) = terminal_event {
@@ -1223,7 +1241,7 @@ fn execute_turn_worker(
 fn handle_get_turn(state: &Arc<SharedState>, turn_id: &str) -> (u16, Value) {
     let turns = state.turns.lock().expect("turns mutex");
     match turns.get(turn_id) {
-        Some(entry) => (200, json!(entry.snapshot)),
+        Some(entry) => (200, state.snapshot(entry)),
         None => (
             404,
             json!({"error": format!("turn not found: {turn_id}"), "code": "turn_not_found"}),

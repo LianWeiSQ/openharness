@@ -1,11 +1,11 @@
-//! A deliberately small TOML subset for the flat workspace settings emitted by init.
+//! A deliberately small TOML subset for the workspace settings emitted by init.
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
-use openharness_core::{FallbackModel, scenario_preset};
+use openharness_core::{FallbackModel, TelemetryConfig, scenario_preset};
 use openharness_provider::ProviderRequestConfig;
 use openharness_tools::mcp::{McpConfig, load_mcp_config};
 use serde::Deserialize;
@@ -40,6 +40,16 @@ preset = "{name}"
 # fallback_models = ["backup-model"]
 # Input token budget, otherwise inherited from the preset. / 输入令牌预算，默认继承场景。
 # context_budget = {}
+
+# Optional Langfuse export / 可选的 Langfuse 轨迹导出
+# Uncomment the section and desired settings. / 取消段名和所需设置前的注释。
+# Keys only via OPENHARNESS_LANGFUSE_PUBLIC_KEY and OPENHARNESS_LANGFUSE_SECRET_KEY
+# or LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY. / 密钥仅通过环境变量设置。
+# [telemetry]
+# enabled = false # Omit for automatic activation with both keys. / 默认双密钥齐全时启用。
+# langfuse_host = "http://127.0.0.1:3000"
+# flush_interval_ms = 500
+# max_queue_size = 1024
 "#,
         preset.context_token_budget
     );
@@ -86,13 +96,56 @@ struct WorkspaceDefaults {
     fallback_models: Vec<String>,
     #[serde(alias = "context_token_budget")]
     context_budget: Option<u64>,
+    telemetry_enabled: Option<bool>,
+    langfuse_host: Option<String>,
+    flush_interval_ms: Option<u64>,
+    max_queue_size: Option<usize>,
 }
 
-// Values are quoted strings, arrays of quoted strings, or positive integer budgets.
+impl WorkspaceDefaults {
+    fn load(workspace: &Path) -> Result<Self, String> {
+        match fs::read_to_string(workspace.join(FILE)) {
+            Ok(text) => parse_defaults(&text).map_err(|e| format!("{FILE}: {e}")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("cannot read {FILE}: {e}")),
+        }
+    }
+
+    fn telemetry(&self, args: &[String]) -> Result<TelemetryConfig, String> {
+        let mut cfg = TelemetryConfig {
+            enabled: self.telemetry_enabled,
+            langfuse_host: TelemetryConfig::resolve_host(
+                flag_value(args, "--langfuse-host"),
+                self.langfuse_host.clone(),
+            )?,
+            ..Default::default()
+        };
+        if let Some(ms) = self.flush_interval_ms {
+            cfg.flush_interval_ms = ms;
+        }
+        if let Some(size) = self.max_queue_size {
+            cfg.max_queue_size = size;
+        }
+        if cfg.flush_interval_ms == 0 || !(1..=65536).contains(&cfg.max_queue_size) {
+            return Err(
+                "telemetry requires a positive flush_interval_ms and max_queue_size in 1..=65536"
+                    .into(),
+            );
+        }
+        Ok(cfg)
+    }
+}
+
+pub(super) fn telemetry(workspace: &Path, args: &[String]) -> Result<TelemetryConfig, String> {
+    WorkspaceDefaults::load(workspace)?.telemetry(args)
+}
+
+// Values are quoted strings, arrays of quoted strings, booleans or integer budgets.
 // Respect '#' inside quotes and reject unsupported TOML rather than guessing defaults.
 fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
     let mut settings = serde_json::Map::new();
     let mut pending = String::new();
+    let mut telemetry = false;
     for (idx, line) in text.lines().enumerate() {
         let invalid = || format!("invalid setting on line {}", idx + 1);
         let mut quote = None;
@@ -125,8 +178,21 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
             pending.clear();
             continue;
         }
+        if pending.trim() == "[telemetry]" && !telemetry {
+            telemetry = true;
+            pending.clear();
+            continue;
+        }
         let (key, raw) = pending.split_once('=').ok_or_else(invalid)?;
-        let key = key.trim();
+        let key = match (telemetry, key.trim()) {
+            (true, "enabled") => "telemetry_enabled",
+            (
+                true,
+                "langfuse_host" | "flush_interval_ms" | "max_queue_size" | "telemetry_enabled",
+            )
+            | (false, _) => key.trim(),
+            _ => return Err(invalid()),
+        };
         let raw = raw.trim();
         let mut value = if let Some(array) = raw.strip_prefix('[') {
             let Some(items) = array.strip_suffix(']') else {
@@ -136,7 +202,7 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
             serde_json::from_str(&format!("[{items}]"))
         } else if raw.starts_with(|ch: char| ch.is_ascii_digit()) {
             serde_json::from_str(&raw.replace('_', ""))
-        } else if raw.starts_with('"') {
+        } else if raw.starts_with('"') || matches!(raw, "true" | "false") {
             serde_json::from_str(raw)
         } else {
             return Err(invalid());
@@ -156,7 +222,8 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
     if !pending.trim().is_empty() {
         return Err("unterminated array".into());
     }
-    serde_json::from_value(settings.into()).map_err(|e| e.to_string())
+    serde_json::from_value(settings.into())
+        .map_err(|_| "unknown setting or invalid value type".to_owned())
 }
 
 pub(super) struct Settings {
@@ -165,15 +232,13 @@ pub(super) struct Settings {
     pub fallbacks: Vec<FallbackModel>,
     pub context_budget: Option<u64>,
     pub mcp: McpConfig,
+    pub telemetry: TelemetryConfig,
 }
 
 impl Settings {
     pub fn load(workspace: &Path, args: &[String]) -> Result<Self, String> {
-        let defaults = match fs::read_to_string(workspace.join(FILE)) {
-            Ok(text) => parse_defaults(&text).map_err(|e| format!("{FILE}: {e}"))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => WorkspaceDefaults::default(),
-            Err(e) => return Err(format!("cannot read {FILE}: {e}")),
-        };
+        let defaults = WorkspaceDefaults::load(workspace)?;
+        let telemetry = defaults.telemetry(args)?;
         let preset = flag_value(args, "--preset").or(defaults.preset);
         if let Some(name) = &preset {
             scenario_preset(name)?;
@@ -225,6 +290,7 @@ impl Settings {
             .transpose()?
             .unwrap_or_default();
         Ok(Self {
+            telemetry,
             preset,
             provider,
             fallbacks,

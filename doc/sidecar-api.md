@@ -40,9 +40,32 @@ Returns service liveness metadata and startup crash-recovery count:
   "version": "0.2.0",
   "workspace": "/path/to/workspace",
   "auth_required": false,
-  "recovered_turns": 0
+  "recovered_turns": 0,
+  "telemetry_exported_events": 0,
+  "telemetry_dropped_events": 0,
+  "telemetry_export_errors": 0
 }
 ```
+
+### Langfuse telemetry
+
+The optional exporter targets **self-hosted v2/v3** instances that support `POST /api/public/ingestion`. [Langfuse Cloud removed trace ingestion on this route](https://langfuse.com/faq/all/deprecated-api-migration#ingestion). Use a trusted destination and HTTPS for remote hosts.
+
+Set both `OPENHARNESS_LANGFUSE_PUBLIC_KEY` and `OPENHARNESS_LANGFUSE_SECRET_KEY` in the server environment to enable export automatically. The equivalent `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` variables are fallbacks. Keys are only read from the environment. Place the following section at the end of `.openharness.toml` and set `enabled = false` to opt out. Flat configurations can use `telemetry_enabled`, `langfuse_host`, `flush_interval_ms` and `max_queue_size`.
+
+```toml
+[telemetry]
+# enabled = false
+langfuse_host = "http://127.0.0.1:3000"
+flush_interval_ms = 500
+max_queue_size = 1024
+```
+
+`--langfuse-host` overrides `OPENHARNESS_LANGFUSE_HOST`, then `LANGFUSE_HOST`, then the workspace setting. The example shows the defaults. The queue accepts 1 to 65,536 events. A worker sends batches of up to 32 events at the configured interval or when a turn finishes. The exporter scrubs text before enqueueing and clips string fields after 16 KiB. Events above 64 KiB, queue overflow and rejected events count as drops. A failed or partially accepted batch increments the error counter. Turns never wait for the receiver. A single-use CLI process waits up to 1,500 ms at exit.
+
+Session and turn requests can set `metadata.trace_id` and `metadata.recalled_experience_ids` (an array of strings). A turn override wins over session defaults. The default trace ID is the session ID. Each turn contributes a root span with its preset, stop reason and protection counters. Child observations cover provider usage, tool and MCP execution, folded artifacts, guard warnings and approval decisions. Both prompt and final answer are exported after redaction.
+
+`GET /healthz` and `GET /v1/turns/{turn_id}` report live process-wide counters. Read them again after asynchronous delivery to see acknowledgements. `openharness doctor --format json` reports `telemetry.configured` and `telemetry.langfuse_host` without sending a request. Its counters start at zero in its own process.
 
 ---
 
