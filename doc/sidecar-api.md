@@ -2,16 +2,36 @@
 
 Default listen address: `http://127.0.0.1:8787` (`openharness serve --host 127.0.0.1 --port 8787`).
 
-If `--auth-token <secret>` (or `OPENHARNESS_SERVER_TOKEN`) is configured, every route except `GET /healthz` (and `/api/health`) requires either:
+## Authentication
 
-- `Authorization: Bearer <secret>`
-- `X-OpenHarness-Token: <secret>`
+If `--auth-token <secret>` (or `OPENHARNESS_SERVER_TOKEN`) is configured:
+
+- **Unauthenticated entry points**: `GET /`, `GET /studio`, `GET /healthz`, and `GET /api/health` remain open so browsers can load the Studio UI shell (and configure the token) and orchestrators can probe liveness.
+- **Protected `/v1/*` routes**: every `/v1/*` endpoint requires either:
+  - `Authorization: Bearer <secret>`
+  - `X-OpenHarness-Token: <secret>`
+  Missing or mismatched tokens return `401 Unauthorized` (`{"error":"unauthorized","code":"unauthorized"}`).
+
+---
 
 ## Endpoints
 
+### `GET /` (alias `GET /studio`)
+
+Serves the single-file interactive **OpenHarness Studio** Web Console (`Content-Type: text/html; charset=utf-8`).
+
+Asset resolution order:
+
+1. `OPENHARNESS_STUDIO_HTML` environment variable (explicit file path override)
+2. `<workspace>/crates/http/assets/studio.html` (resolved inside `WorkspaceBoundary`)
+3. `<executable_dir>/crates/http/assets/studio.html`
+4. Built-in minimal HTML status page linking to `/healthz` and `/v1/presets` when running standalone without the asset file
+
+---
+
 ### `GET /healthz` (alias `GET /api/health`)
 
-Returns service liveness metadata:
+Returns service liveness metadata and startup crash-recovery count:
 
 ```json
 {
@@ -24,73 +44,271 @@ Returns service liveness metadata:
 }
 ```
 
+---
+
+### `GET /v1/presets`
+
+Returns the built-in scenario presets and their default guard, folding, and context budget parameters:
+
+```json
+{
+  "presets": [
+    {
+      "name": "repo-doctor",
+      "description": "Inspect repository structure and risks with read-only tools.",
+      "permission_ruleset": "readonly",
+      "complexity": "inspection",
+      "max_steps": 12,
+      "context_token_budget": 16384,
+      "fold_max_bytes": 16384,
+      "fold_max_lines": 200,
+      "repeat_call_threshold": 3
+    },
+    {
+      "name": "guarded-fix",
+      "description": "Ask before edits or commands and check required deliverables.",
+      "permission_ruleset": "plan_only",
+      "complexity": "engineering",
+      "max_steps": 24,
+      "context_token_budget": 32000,
+      "fold_max_bytes": 16384,
+      "fold_max_lines": 200,
+      "repeat_call_threshold": 3
+    },
+    {
+      "name": "log-triage",
+      "description": "Investigate large logs with early folding and a short context window.",
+      "permission_ruleset": "readonly",
+      "complexity": "inspection",
+      "max_steps": 12,
+      "context_token_budget": 8192,
+      "fold_max_bytes": 8192,
+      "fold_max_lines": 120,
+      "repeat_call_threshold": 2
+    }
+  ]
+}
+```
+
+---
+
 ### `POST /v1/sessions`
 
-Creates a durable session (`201 Created`).
+Creates a durable session (`201 Created`) and persists optional session-level turn defaults.
+
+- If `workspace` is supplied, it is validated against the server's `WorkspaceBoundary` (paths escaping the root return `400 invalid_request`).
+- Re-creating an existing `session_id` returns `409 Conflict` (`{"code":"session_exists","error":"session already exists"}`).
 
 Request body (all fields optional):
 
 ```json
 {
-  "title": "Fix parser bug",
+  "session_id": "sess_custom_01",
+  "title": "Fix parser boundary bug",
+  "preset": "guarded-fix",
   "permission_ruleset": "plan_only",
   "complexity": "engineering",
   "max_steps": 24,
-  "required_files": ["ANALYSIS_REPORT.md"]
+  "context_token_budget": 24000,
+  "fold_max_bytes": 16384,
+  "fold_max_lines": 200,
+  "fallback_models": ["gpt-4.1-mini"],
+  "required_files": ["ANALYSIS_REPORT.md"],
+  "required_commands": ["cargo test"]
 }
 ```
 
+Accepted field aliases on both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns`:
+
+- `context_budget` → `context_token_budget`
+- `permission` → `permission_ruleset`
+- `fallback_model` or `fallback_endpoints` → `fallback_models`
+
+---
+
 ### `GET /v1/sessions` and `GET /v1/sessions/{session_id}`
 
-Lists sessions or returns full session state (`messages`, `artifacts`, `executions`, `metadata`).
+- `GET /v1/sessions`: lists persisted sessions (`session_id`, `workspace`, `status`, `message_count`, `metadata`).
+- `GET /v1/sessions/{session_id}`: returns full durable session state (`session_id`, `workspace`, `status`, `messages`, `artifacts`, `executions`, `metadata`).
+
+---
 
 ### `GET /v1/sessions/{session_id}/artifacts/{artifact_id}?offset=0&limit=100`
 
-Returns a paginated, line-numbered slice of a folded large tool output artifact.
+Returns a paginated, 1-indexed line-numbered `ArtifactSlice` of an oversized tool output folded out of model context (`limit` clamped to `1..=2000`):
+
+```json
+{
+  "artifact_id": "art_call_read_1c4aaae64192",
+  "total_bytes": 18420,
+  "total_lines": 244,
+  "offset_line": 0,
+  "limit_lines": 100,
+  "returned_lines": 100,
+  "has_more": true,
+  "content": "1: <file>\n2: 00001| 2026-12-24T12:00:01Z ERROR ..."
+}
+```
+
+---
 
 ### `POST /v1/sessions/{session_id}/turns`
 
-Submits a turn. Set `"async": true` (default) for `202 Accepted` with `events_url`, or `"async": false` to block until completion (`200 OK`).
+Admits and executes a turn under an exclusive cross-process `SessionLease`.
 
-Supported fields:
+#### Modes & Status Codes
 
-- `prompt` (required string)
+- **Asynchronous mode (`"async": true`, default)** — returns `202 Accepted` immediately with the initial `lease_fencing_token` and SSE stream path:
+  ```json
+  {
+    "turn_id": "turn_1766563200000_1",
+    "session_id": "sess_1766563190000_1",
+    "status": "queued",
+    "preset": "guarded-fix",
+    "kernel_protection": {
+      "lease_fencing_token": 1,
+      "effect_receipt_hits": 0,
+      "redacted_secrets_count": 0,
+      "compaction_runs": 0,
+      "compacted_tokens_saved": 0,
+      "failover_used": false
+    },
+    "events_url": "/v1/turns/turn_1766563200000_1/events"
+  }
+  ```
+- **Synchronous mode (`"async": false` or `?async=false`)** — waits for turn execution and returns `200 OK` with `TurnStateSnapshot`. When a synchronous turn suspends on an `ask` tool approval gate without an interactive waiter, it returns promptly with pending approval state (`status: "awaiting_approval"` / `"waiting_approval"` and `pending_approvals` populated) rather than hanging the HTTP connection indefinitely, allowing the caller to resolve the approval via `POST /v1/turns/{turn_id}/approvals/{request_id}`.
+- **Concurrent session lease conflict (`409 Conflict`)** — only one turn may hold a session lease at a time across CLI and Sidecar processes. Concurrent turn submissions against an active session receive:
+  ```json
+  {
+    "error": "session lease conflict for 'sess_...': currently held by 'turn_...' (fencing_token=1, expires_at_ms=1766563500000)",
+    "code": "lease_conflict",
+    "active_lease": {
+      "session_id": "sess_1766563190000_1",
+      "holder_id": "turn_1766563200000_1",
+      "fencing_token": 1,
+      "expires_at_ms": 1766563500000
+    }
+  }
+  ```
+- **`turn_id` idempotency**: re-submitting a completed `turn_id` with the same `session_id` and `prompt` returns `200 OK` with the stored snapshot; colliding with an in-flight or different turn returns `409 Conflict` (`code: "turn_conflict"`).
+
+#### Supported Request Fields
+
+- `prompt` (required non-empty string)
+- `turn_id` (optional caller-assigned turn identifier)
 - `async` (bool, default `true`)
-- `provider`, `model`, `base_url`, `api_key`, `wire_api`
-- `complexity` (`quick` | `inspection` | `engineering` | `multi_file` | `benchmark`)
-- `max_steps` (u64 explicit override)
-- `permission_ruleset` (`plan_only` | `readonly` | `full` | `none`)
+- `preset` (`"repo-doctor"` | `"guarded-fix"` | `"log-triage"` — explicit fields in the request override preset defaults)
+- `provider`, `model`, `base_url`, `api_key`, `wire_api` (`"chat_completions"` | `"responses"`). Custom per-request `base_url` overrides do not inherit ambient server API keys unless `api_key` is explicitly provided; per-request `api_key` values are never persisted to disk.
+- `fallback_models` (aliases `fallback_model`, `fallback_endpoints`): ordered failover chain accepting model name strings (inheriting the primary endpoint) or full endpoint objects:
+  ```json
+  "fallback_models": [
+    "gpt-4.1-mini",
+    {
+      "model": "claude-sonnet-4-5",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1"
+    }
+  ]
+  ```
+- `system_prompt` (optional system instruction override)
+- `context_token_budget` (alias `context_budget`, positive integer input token budget for `MicroCompactor`)
+- `complexity` (`"quick"` | `"inspection"` | `"engineering"` | `"multi_file"` | `"benchmark"`)
+- `max_steps` (positive integer explicit step budget override)
+- `permission_ruleset` (alias `permission`: `"plan_only"` | `"readonly"` | `"full"` | `"none"`)
 - `permission_rules` (`[{"tool":"write","action":"ask","pattern":"*.rs"}]`)
-- `required_files`, `required_commands`
-- `fold_max_bytes`, `fold_max_lines`
+- `required_files`, `required_commands` (closeout deliverables verified by `ExecutionGuard`)
+- `fold_max_bytes`, `fold_max_lines` (`ContextPack` single-output folding thresholds)
 - `remaining_step_warn_threshold`, `repeat_call_threshold`, `inspection_loop_threshold`
+
+---
 
 ### `GET /v1/turns/{turn_id}`
 
-Returns the current durable `TurnStateSnapshot`: `status`, `answer`, `steps`, `tool_calls`, `usage`, `closeout_status`, `missing_artifacts`, `pending_approvals`, `warnings`, `folded_artifacts`, `guard_metrics`, `error`.
+Returns the current durable `TurnStateSnapshot` (`200 OK`), including cross-vendor `NormalizedUsage` and `KernelProtection` counters:
+
+```json
+{
+  "turn_id": "turn_1766563200000_1",
+  "session_id": "sess_1766563190000_1",
+  "status": "completed",
+  "prompt": "Fix the boundary bug in pricing.py and run unit tests.",
+  "answer": "Updated pricing.py to use >= 10_000 and verified unit tests pass.",
+  "steps": 4,
+  "tool_calls": 3,
+  "usage": {
+    "input_tokens": 1840,
+    "cached_input_tokens": 640,
+    "cache_creation_input_tokens": 0,
+    "uncached_input_tokens": 1200,
+    "output_tokens": 295,
+    "reasoning_tokens": 64,
+    "total_tokens": 2135,
+    "cost": 0.0,
+    "latency_ms": 1420
+  },
+  "kernel_protection": {
+    "lease_fencing_token": 1,
+    "effect_receipt_hits": 0,
+    "redacted_secrets_count": 2,
+    "compaction_runs": 1,
+    "compacted_tokens_saved": 1120,
+    "failover_used": false
+  },
+  "preset": "guarded-fix",
+  "context_token_budget": 32000,
+  "closeout_status": "complete",
+  "missing_artifacts": [],
+  "pending_approvals": [],
+  "warnings": [],
+  "folded_artifacts": [],
+  "guard_metrics": {
+    "complexity": "engineering",
+    "max_steps": 24,
+    "explicit_max_steps": true,
+    "tool_call_count": 3,
+    "patch_seen": true,
+    "inspection_streak": 0,
+    "max_inspection_streak": 1,
+    "repeat_blocks": 0,
+    "warning_count": 0,
+    "closeout_status": "complete"
+  },
+  "created_at_ms": 1766563200000,
+  "updated_at_ms": 1766563202450
+}
+```
+
+---
 
 ### `GET /v1/turns/{turn_id}/events`
 
-Server-Sent Events (`text/event-stream`) stream of `SidecarEvent` envelopes:
+Server-Sent Events (`text/event-stream; charset=utf-8`) stream of `SidecarEvent` envelopes persisted in `turns/{turn_id}.events.jsonl`:
 
 ```text
 id: 1
 event: turn/started
-data: {"event_id":"evt:...","sequence":1,"method":"turn/started","params":{...}}
+data: {"event_id":"evt:sess_1:turn_1:1","schema_version":"openharness.sidecar_event.v1","protocol_version":2,"session_id":"sess_1","turn_id":"turn_1","sequence":1,"method":"turn/started","params":{...},"created_at_ms":1766563200010}
 ```
 
 Resume & control options:
 
-- `Last-Event-ID: <seq>` header or `?cursor=<seq>` query parameter: replays only events with `sequence > cursor`.
-- `?follow=false`: returns buffered events and closes immediately.
-- `?timeout_ms=<ms>`: maximum live wait window (default `30000`, max `300000`).
+- `Last-Event-ID: <seq>` request header or `?cursor=<seq>` (alias `?last_event_id=<seq>`): replays only events with `sequence > cursor` without duplication.
+- `?follow=false`: flushes currently buffered events after `cursor` and closes immediately.
+- `?timeout_ms=<ms>`: maximum live wait window per connection (default `30000`, max `300000`), emitting `: ping` comments every 5 seconds while idle.
 
-Event methods:
-`turn/started`, `item/agentMessage/delta`, `item/toolCall/started`, `item/toolCall/completed`, `item/toolCall/failed`, `tool/output_folded`, `guard/warning`, `turn/approval_requested`, `turn/approval_resolved`, `turn/completed`, `turn/failed`, `turn/cancelled`.
+Event `method` catalog:
+
+- Turn lifecycle: `turn/started`, `turn/completed`, `turn/failed`, `turn/cancelled`, `turn/interrupted` (terminal events include cumulative `usage` and `kernel_protection` in `params`)
+- Agent output: `item/agentMessage/delta`
+- Tool execution: `item/toolCall/started`, `item/toolCall/completed`, `item/toolCall/failed`
+- Context folding & compaction: `tool/output_folded`, `context/compacted`
+- Guardrails & approvals: `guard/warning`, `turn/approval_requested`, `turn/approval_resolved`
+
+---
 
 ### `POST /v1/turns/{turn_id}/approvals/{request_id}`
 
-Resolves a pending approval request and resumes the paused turn:
+Resolves a pending tool approval request and resumes the paused turn (`200 OK`):
 
 ```json
 { "decision": "approve" }
@@ -99,9 +317,22 @@ Resolves a pending approval request and resumes the paused turn:
 or
 
 ```json
-{ "decision": "deny", "reason": "read-only review" }
+{ "decision": "deny", "reason": "mutations locked during release freeze" }
 ```
+
+Returns `409 Conflict` with `code: "approval_already_resolved"` if the request was already decided, or `code: "turn_finished"` if the turn has already terminated.
+
+---
 
 ### `POST /v1/turns/{turn_id}/cancel`
 
-Idempotently cancels a running or approval-paused turn. Returns `200 OK` with `already_terminal: true` if the turn has already finished or been cancelled.
+Idempotently cancels a running or approval-paused turn (`200 OK`):
+
+```json
+{
+  "ok": true,
+  "turn_id": "turn_1766563200000_1",
+  "status": "cancelling",
+  "already_terminal": false
+}
+```
