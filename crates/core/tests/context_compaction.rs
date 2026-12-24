@@ -649,6 +649,69 @@ fn invariant_validator_catches_all_malformed_tool_sequences_and_partition_repair
 }
 
 #[test]
+fn reused_ids_keep_parallel_results_local_and_the_latest_exchange_under_pressure() {
+    let messages = vec![
+        ChatMessage::new(Role::User, "first"),
+        assistant_with_calls(
+            "",
+            vec![
+                ("read_1", "read", json!({"file_path":"old.rs"})),
+                ("call_oh_replay_1", "read", json!({"file_path":"other.rs"})),
+            ],
+        ),
+        tool_result_msg("call_oh_replay_1", "read", "other"),
+        tool_result_msg("read_1", "read", "old output ".repeat(3000)),
+        ChatMessage::new(Role::Assistant, "first complete"),
+        ChatMessage::new(Role::User, "second"),
+        assistant_with_calls(
+            "",
+            vec![("read_1", "read", json!({"file_path":"current.rs"}))],
+        ),
+        tool_result_msg("read_1", "read", "current result"),
+        ChatMessage::new(Role::User, "budget warning"),
+    ];
+    let (units, repairs) = partition_atomic_units(&messages);
+    assert_eq!(repairs, 0);
+    let projection: Vec<_> = units.into_iter().flat_map(|u| u.messages).collect();
+    assert_eq!(
+        validate_projection_invariants(&projection)
+            .expect("unique pairs")
+            .paired_tool_calls,
+        3
+    );
+    assert_eq!(
+        projection[2].tool_call_id.as_deref(),
+        Some("call_oh_replay_1")
+    );
+    assert_eq!(
+        projection[1].metadata["tool_calls"][0]["call_id"],
+        projection[3].tool_call_id.as_deref().expect("old alias")
+    );
+    assert_eq!(messages[3].tool_call_id.as_deref(), Some("read_1"));
+    let compacted = MicroCompactor::new(ContextBudgetConfig::new(2000, 0, 3))
+        .compact(&messages, &CompactionContext::default());
+    assert!(compacted.compacted);
+    assert_eq!(compacted.repaired_orphan_count, 0);
+    assert!(compacted.messages.ends_with(&messages[5..]));
+    assert_eq!(compacted.invariants.paired_tool_calls, 1);
+}
+
+#[test]
+fn interrupted_call_cannot_claim_a_result_from_another_exchange() {
+    let messages = vec![
+        assistant_with_calls("", vec![("old", "read", json!({}))]),
+        ChatMessage::new(Role::User, "new task"),
+        tool_result_msg("old", "read", "late orphan"),
+        assistant_with_calls("", vec![("current", "read", json!({}))]),
+        tool_result_msg("current", "read", "current result"),
+    ];
+    let (units, repairs) = partition_atomic_units(&messages);
+    assert_eq!(repairs, 2);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[1].messages, &messages[3..]);
+}
+
+#[test]
 fn runtime_32_step_turn_triggers_compaction_keeps_store_lossless_and_preserves_anchors() {
     let root = temp_dir("runtime-32steps");
     let workspace = root.join("workspace");

@@ -1,6 +1,7 @@
 //! Workspace runtime, tool registry, built-in tools, and MCP bridge for OpenHarness.
 
 pub mod boundary;
+mod command_boundary;
 pub mod mcp;
 pub mod redaction;
 pub mod subprocess;
@@ -170,6 +171,7 @@ pub fn builtin_agent_profile_specs() -> Vec<BuiltinAgentProfileSpec> {
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
 const MAX_READ_BYTES: usize = 50 * 1024;
+const MAX_ARTIFACT_READ_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_TOOL_MAX_LINES: usize = 2000;
 const DEFAULT_TOOL_MAX_BYTES: usize = 50 * 1024;
 const GLOB_LIMIT: usize = 100;
@@ -1415,6 +1417,8 @@ pub struct ToolContext {
     pub workspace_root: Option<String>,
     pub execution_metadata: BTreeMap<String, Value>,
     pub agent_options: BTreeMap<String, Value>,
+    /// Hand bounded file text to a host that folds output into paged artifacts.
+    pub defer_read_folding: bool,
     pub require_read_before_write: bool,
     pub permission_manager: Option<PermissionManager>,
     pub dangerously_skip_permissions: bool,
@@ -1438,6 +1442,7 @@ impl ToolContext {
             workspace_root: Some(root.to_string_lossy().to_string()),
             execution_metadata: BTreeMap::new(),
             agent_options: BTreeMap::new(),
+            defer_read_folding: false,
             require_read_before_write: true,
             permission_manager: None,
             dangerously_skip_permissions: false,
@@ -2326,6 +2331,7 @@ impl LocalWorkspaceRuntime {
                 path_to_string(&resolved_cwd)
             )));
         }
+        command_boundary::check(command, &resolved_cwd, &self.boundary)?;
         let mut child_command = shell_command(command);
         child_command.current_dir(&resolved_cwd);
         self.env_policy.apply_to_command(&mut child_command);
@@ -2511,7 +2517,11 @@ pub fn format_read_output_from_text(text: &str, offset: usize, limit: usize) -> 
     for line in lines.iter().skip(start).take(max_lines) {
         let mut rendered = (*line).to_string();
         if rendered.len() > MAX_LINE_LENGTH {
-            rendered.truncate(MAX_LINE_LENGTH);
+            let mut end = MAX_LINE_LENGTH;
+            while !rendered.is_char_boundary(end) {
+                end -= 1;
+            }
+            rendered.truncate(end);
             rendered.push_str("...");
         }
         let encoded_size = rendered.len() + usize::from(!raw.is_empty());
@@ -2732,11 +2742,13 @@ impl Toolkit {
             report.redacted
         };
 
-        let truncated_output = truncate_output(
-            &redacted_full_output,
-            Some(self.max_output_lines),
-            Some(self.max_output_bytes),
-        );
+        let (max_lines, max_bytes) = if tool.id == "read" && ctx.defer_read_folding {
+            (usize::MAX, usize::MAX)
+        } else {
+            (self.max_output_lines, self.max_output_bytes)
+        };
+        let truncated_output =
+            truncate_output(&redacted_full_output, Some(max_lines), Some(max_bytes));
         let output_truncated = truncated_output.truncated;
         let mut metadata = BTreeMap::new();
         for (key, value) in output.metadata {
@@ -3460,10 +3472,55 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
             target.display()
         )));
     }
-    let text = read_text_checked(&target)?;
-    let formatted = format_read_output_from_text(&text, offset, limit);
-    ctx.remember_read(&target);
     let displayed_path = display_path(&root, &target);
+    let (text, total_bytes) = if ctx.defer_read_folding {
+        read_for_artifact(&target)?
+    } else {
+        (read_text_checked(&target)?, None)
+    };
+    ctx.remember_read(&target);
+    if ctx.defer_read_folding
+        && (text.len() > MAX_READ_BYTES
+            || text.lines().count() > DEFAULT_READ_LIMIT
+            || text.lines().any(|line| line.len() > MAX_LINE_LENGTH))
+    {
+        // Keep line offsets identical to the source, including the trailing
+        // newline. A caller's explicit range still bounds the selected text.
+        let max_lines = usize_arg(&input, "limit", usize::MAX)?;
+        let mut content: String = text
+            .split_inclusive('\n')
+            .skip(offset)
+            .take(max_lines)
+            .collect();
+        let lines_read = content.lines().count();
+        if let Some(total) = total_bytes {
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!(
+                "[read truncated at {} bytes, total_bytes={total}]",
+                text.len()
+            ));
+        }
+        let mut output = ToolOutput::new(displayed_path.clone(), content);
+        output.truncated =
+            total_bytes.is_some() || offset.saturating_add(lines_read) < text.lines().count();
+        output
+            .metadata
+            .insert("file_path".into(), json!(displayed_path));
+        output
+            .metadata
+            .insert("read_lines".into(), json!(lines_read));
+        output
+            .metadata
+            .insert("read_start_line".into(), json!(offset.saturating_add(1)));
+        output.metadata.insert(
+            "total_bytes".into(),
+            json!(total_bytes.unwrap_or(text.len() as u64)),
+        );
+        return Ok(output);
+    }
+    let formatted = format_read_output_from_text(&text, offset, limit);
     // Preserve the semantic amount read separately from the rendered tool
     // output.  The Desktop can now present an accurate per-file and per-run
     // reading total without counting XML framing or truncation notices.
@@ -3956,6 +4013,31 @@ fn io_error(error: io::Error) -> String {
     error.to_string()
 }
 
+// Read at most one byte beyond the cap, including when the input grows.
+fn read_for_artifact(path: &Path) -> ToolResultValue<(String, Option<u64>)> {
+    if is_binary_file(path)? {
+        return Err(format!("Cannot read binary file: {}", path.display()));
+    }
+    let file = fs::File::open(path).map_err(io_error)?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_ARTIFACT_READ_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    let total = if bytes.len() > MAX_ARTIFACT_READ_BYTES {
+        bytes.truncate(MAX_ARTIFACT_READ_BYTES);
+        if let Err(e) = std::str::from_utf8(&bytes)
+            && e.error_len().is_none()
+        {
+            bytes.truncate(e.valid_up_to());
+        }
+        Some(file.metadata().map_err(io_error)?.len())
+    } else {
+        None
+    };
+    Ok((String::from_utf8(bytes).map_err(|e| e.to_string())?, total))
+}
+
 fn read_text_checked(path: &Path) -> ToolResultValue<String> {
     if is_binary_file(path)? {
         return Err(format!("Cannot read binary file: {}", path.display()));
@@ -3972,11 +4054,15 @@ fn is_binary_file(path: &Path) -> ToolResultValue<bool> {
     if BINARY_EXTENSIONS.contains(&suffix.as_str()) {
         return Ok(true);
     }
-    let data = fs::read(path).map_err(io_error)?;
-    if data.is_empty() {
+    let mut sample = Vec::new();
+    fs::File::open(path)
+        .map_err(io_error)?
+        .take(4096)
+        .read_to_end(&mut sample)
+        .map_err(io_error)?;
+    if sample.is_empty() {
         return Ok(false);
     }
-    let sample = data.iter().take(4096).copied().collect::<Vec<_>>();
     if sample.contains(&0) {
         return Ok(true);
     }

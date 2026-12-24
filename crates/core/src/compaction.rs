@@ -12,6 +12,7 @@
 //!    preserved verbatim within the remaining input token budget.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
@@ -472,6 +473,83 @@ pub fn validate_projection_invariants(
     }
 }
 
+/// A model may restart its call counter on each request. Keep the newest
+/// exchange verbatim and give older collisions distinct wire IDs. This must
+/// run before ContextPack deduplicates items by `tool_result:<id>`, and also
+/// covers callers that compact raw messages directly. Never edit the ledger.
+pub(super) fn disambiguate_replay_ids(
+    mut messages: Cow<'_, [ChatMessage]>,
+) -> Cow<'_, [ChatMessage]> {
+    let mut latest = BTreeMap::new();
+    let mut collisions = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        for id in assistant_tool_calls(message)
+            .iter()
+            .filter_map(extract_call_id)
+        {
+            if let Some(previous) = latest.insert(id, index)
+                && previous != index
+            {
+                collisions.push((previous, id.to_owned()));
+            }
+        }
+    }
+    if collisions.is_empty() {
+        return messages;
+    }
+    let mut reserved: BTreeSet<String> = latest
+        .into_keys()
+        .map(str::to_owned)
+        .chain(messages.iter().filter_map(|m| m.tool_call_id.clone()))
+        .collect();
+    let mut next = 0_usize;
+    for (index, old) in collisions {
+        let alias = loop {
+            next += 1;
+            let id = format!("call_oh_replay_{next}");
+            if reserved.insert(id.clone()) {
+                break id;
+            }
+        };
+        let (assistant, tail) = messages.to_mut()[index..]
+            .split_first_mut()
+            .expect("assistant index");
+        if let Some(calls) = assistant
+            .metadata
+            .get_mut("tool_calls")
+            .and_then(Value::as_array_mut)
+        {
+            for call in calls
+                .iter_mut()
+                .filter(|c| extract_call_id(c) == Some(&old))
+            {
+                // Rehydrated messages carry both id and call_id.
+                for key in ["call_id", "id"] {
+                    if let Some(field) = call.get_mut(key) {
+                        *field = json!(alias);
+                    }
+                }
+            }
+        }
+        for result in tail.iter_mut().take_while(|m| m.role == Role::Tool) {
+            if result.tool_call_id.as_deref() == Some(&old) {
+                result.tool_call_id = Some(alias.clone());
+                if let Some(id) = result
+                    .metadata
+                    .get_mut("tool_result")
+                    .and_then(|v| v.get_mut("call_id"))
+                {
+                    *id = json!(alias);
+                }
+            }
+        }
+    }
+    messages
+}
+
 /// Partitions raw messages into canonical, indivisible [`AtomicInteractionUnit`]s without
 /// mutating the input slice. Returns `(units, repaired_orphan_count)`.
 ///
@@ -481,9 +559,9 @@ pub fn validate_projection_invariants(
 /// in corrupt input are cleanly repaired and counted in `repaired_orphan_count`.
 #[must_use]
 pub fn partition_atomic_units(messages: &[ChatMessage]) -> (Vec<AtomicInteractionUnit>, usize) {
+    let messages = disambiguate_replay_ids(Cow::Borrowed(messages));
     let mut units = Vec::new();
     let mut consumed = vec![false; messages.len()];
-    let mut used_call_ids = BTreeSet::new();
     let mut repaired_orphans = 0_usize;
 
     for idx in 0..messages.len() {
@@ -514,25 +592,12 @@ pub fn partition_atomic_units(messages: &[ChatMessage]) -> (Vec<AtomicInteractio
                 }
 
                 consumed[idx] = true;
-                let mut candidate_ids = Vec::new();
-                let mut seen_local = BTreeSet::new();
-                for call in raw_calls {
-                    if let Some(call_id) = extract_call_id(call) {
-                        if !used_call_ids.contains(call_id)
-                            && seen_local.insert(call_id.to_string())
-                        {
-                            candidate_ids.push(call_id.to_string());
-                        } else {
-                            repaired_orphans += 1;
-                        }
-                    } else {
-                        repaired_orphans += 1;
-                    }
-                }
-
-                // Locate matching Role::Tool results strictly after this Assistant message.
                 let candidate_set: BTreeSet<&str> =
-                    candidate_ids.iter().map(String::as_str).collect();
+                    raw_calls.iter().filter_map(extract_call_id).collect();
+                repaired_orphans += raw_calls.len() - candidate_set.len();
+
+                // Only an immediately following group of tool results can
+                // complete this assistant message.
                 let mut matched_tool_msgs: BTreeMap<String, ChatMessage> = BTreeMap::new();
                 let mut matched_order: Vec<String> = Vec::new();
 
@@ -541,9 +606,12 @@ pub fn partition_atomic_units(messages: &[ChatMessage]) -> (Vec<AtomicInteractio
                         continue;
                     }
                     let scan_msg = &messages[scan_idx];
-                    if scan_msg.role == Role::Tool
-                        && let Some(call_id) =
-                            scan_msg.tool_call_id.as_deref().filter(|id| !id.is_empty())
+                    // Never borrow a later exchange's result to repair an interrupted call.
+                    if scan_msg.role != Role::Tool {
+                        break;
+                    }
+                    if let Some(call_id) =
+                        scan_msg.tool_call_id.as_deref().filter(|id| !id.is_empty())
                         && candidate_set.contains(call_id)
                         && !matched_tool_msgs.contains_key(call_id)
                     {
@@ -557,7 +625,7 @@ pub fn partition_atomic_units(messages: &[ChatMessage]) -> (Vec<AtomicInteractio
                 }
 
                 let valid_ids: BTreeSet<String> = matched_tool_msgs.keys().cloned().collect();
-                repaired_orphans += candidate_ids.len().saturating_sub(valid_ids.len());
+                repaired_orphans += candidate_set.len() - valid_ids.len();
 
                 let mut assistant_clone = msg.clone();
                 if valid_ids.is_empty() {
@@ -595,7 +663,6 @@ pub fn partition_atomic_units(messages: &[ChatMessage]) -> (Vec<AtomicInteractio
                 let mut call_ids = Vec::with_capacity(matched_order.len());
                 for call_id in matched_order {
                     if let Some(tool_msg) = matched_tool_msgs.remove(&call_id) {
-                        used_call_ids.insert(call_id.clone());
                         call_ids.push(call_id);
                         group_messages.push(tool_msg);
                     }
@@ -1097,7 +1164,7 @@ fn analyze_timeline(
             } else {
                 succeeded_bash_commands
                     .iter()
-                    .any(|ran| ran.trim() == cmd.trim())
+                    .any(|ran| crate::guard::satisfies_required_command(ran, cmd))
             };
             let status = if passed { "passed" } else { "pending" };
             anchors.push(SemanticAnchor {

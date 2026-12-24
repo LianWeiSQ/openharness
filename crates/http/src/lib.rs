@@ -32,11 +32,11 @@ use std::{
 
 use openharness_core::{
     ApprovalOutcome, CloseoutStatus, FallbackModel, FnApprovalGate, GuardMetricsSnapshot,
-    GuardWarning, HttpModelDriver, PRESETS, TurnConfig, TurnLease, TurnStatus, run_leased_turn,
+    GuardWarning, HttpModelDriver, PRESETS, TurnConfig, TurnLease, run_leased_turn,
 };
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
-    PermissionRuleset, SidecarEvent, replay_events_after, sse_ping_frame,
+    PermissionRuleset, SidecarEvent, TurnStopReason, replay_events_after, sse_ping_frame,
 };
 use openharness_provider::{NormalizedUsage, ProviderRequestConfig};
 use openharness_session::{
@@ -44,7 +44,7 @@ use openharness_session::{
     JsonlWal, LeaseError, NewExecution, RecoveryDisposition, RecoveryPolicy, Session,
     SessionArtifactRecord, SessionLease, SessionStatus,
 };
-use openharness_tools::{Toolkit, WorkspaceBoundary, mcp::McpConfig};
+use openharness_tools::{SecretRedactor, Toolkit, WorkspaceBoundary, mcp::McpConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -93,6 +93,8 @@ pub struct TurnStateSnapshot {
     pub turn_id: String,
     pub session_id: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<TurnStopReason>,
     pub prompt: String,
     pub answer: String,
     pub steps: u64,
@@ -123,6 +125,7 @@ struct TurnRuntimeEntry {
     cancel_flag: Arc<AtomicBool>,
     approvals: BTreeMap<String, ApprovalRequestRecord>,
     terminal: bool,
+    synchronous: bool,
 }
 
 struct SharedState {
@@ -265,9 +268,10 @@ fn load_persisted_turns(
         };
         if matches!(
             snapshot.status.as_str(),
-            "queued" | "running" | "waiting_approval" | "cancelling"
+            "queued" | "running" | "waiting_approval" | "awaiting_approval" | "cancelling"
         ) {
             snapshot.status = "interrupted".to_string();
+            snapshot.stop_reason = Some(TurnStopReason::Interrupted);
             snapshot.pending_approvals.clear();
             snapshot.updated_at_ms = now_ms();
             if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
@@ -285,6 +289,7 @@ fn load_persisted_turns(
                 cancel_flag: Arc::new(AtomicBool::new(false)),
                 approvals: BTreeMap::new(),
                 terminal: true,
+                synchronous: false,
             },
         );
     }
@@ -832,6 +837,15 @@ fn handle_submit_turn(
         .or_else(|| query.get("async").map(|v| v == "true" || v == "1"))
         .unwrap_or(true);
 
+    let approval_wait = match body.get("approval_wait_timeout_ms") {
+        None | Some(Value::Null) => Duration::ZERO,
+        Some(value) => match value.as_u64() {
+            Some(ms) => Duration::from_millis(ms),
+            None => {
+                return invalid_request("approval_wait_timeout_ms must be a non-negative integer");
+            }
+        },
+    };
     if !valid_id(&turn_id) {
         return invalid_request("invalid turn_id");
     }
@@ -875,17 +889,22 @@ fn handle_submit_turn(
         };
 
     let now = now_ms();
+    // The queued snapshot and lifecycle record precede the worker. Scrub both
+    // at admission, while core independently accounts for the prompt once.
+    let safe_prompt = SecretRedactor::new().redact(prompt);
     let initial_snapshot = TurnStateSnapshot {
         turn_id: turn_id.clone(),
         session_id: session_id.to_string(),
         status: "queued".to_string(),
-        prompt: prompt.to_string(),
+        stop_reason: None,
+        prompt: safe_prompt.redacted,
         answer: String::new(),
         steps: 0,
         tool_calls: 0,
         usage: NormalizedUsage::default(),
         kernel_protection: KernelProtection {
             lease_fencing_token: lease.lease().fencing_token_value(),
+            redacted_secrets_count: safe_prompt.count as u64,
             ..Default::default()
         },
         preset: turn_cfg.preset.clone(),
@@ -907,7 +926,7 @@ fn handle_submit_turn(
         if let Some(existing) = turns.get(&turn_id) {
             if existing.terminal
                 && existing.snapshot.session_id == session_id
-                && existing.snapshot.prompt == prompt
+                && existing.snapshot.prompt == initial_snapshot.prompt
             {
                 return (200, json!(existing.snapshot));
             }
@@ -928,7 +947,7 @@ fn handle_submit_turn(
                 attempt: 1,
                 idempotency_key: format!("turn:{turn_id}"),
                 lease: Some(ExecutionLease::new(&state.owner_id, now, 300_000)),
-                metadata: BTreeMap::from([("prompt".to_string(), json!(prompt))]),
+                metadata: BTreeMap::from([("prompt".to_string(), json!(initial_snapshot.prompt))]),
             },
             lease.lease(),
         ) {
@@ -946,13 +965,13 @@ fn handle_submit_turn(
                 cancel_flag: Arc::clone(&cancel_flag),
                 approvals: BTreeMap::new(),
                 terminal: false,
+                synchronous: !async_mode,
             },
         );
     }
     state.persist_turn_snapshot(&initial_snapshot);
 
     let state_worker = Arc::clone(state);
-    let turn_id_worker = turn_id.clone();
     let worker = thread::spawn(move || {
         execute_turn_worker(
             &state_worker,
@@ -966,10 +985,40 @@ fn handle_submit_turn(
     });
 
     if !async_mode {
-        let _ = worker.join();
-        let turns = state.turns.lock().expect("turns mutex");
-        if let Some(entry) = turns.get(&turn_id_worker) {
-            return (200, json!(entry.snapshot));
+        // Only approval suspension consumes the caller's wait budget. Returning
+        // the snapshot detaches the worker without cancelling its lease or gate.
+        let mut turns = state.turns.lock().expect("turns mutex");
+        let mut remaining = approval_wait;
+        loop {
+            let entry = &turns[&turn_id];
+            if entry.terminal {
+                return (200, json!(entry.snapshot));
+            }
+            if worker.is_finished() {
+                return (
+                    500,
+                    json!({"code":"internal_error","error":"turn worker stopped"}),
+                );
+            }
+            let waiting = !entry.snapshot.pending_approvals.is_empty();
+            if waiting && remaining.is_zero() {
+                return (200, json!(entry.snapshot));
+            }
+            let started = Instant::now();
+            let interval = Duration::from_secs(1);
+            let wait = if waiting {
+                remaining.min(interval)
+            } else {
+                interval
+            };
+            turns = state
+                .notify
+                .wait_timeout(turns, wait)
+                .expect("condvar wait")
+                .0;
+            if waiting {
+                remaining = remaining.saturating_sub(started.elapsed());
+            }
         }
     }
 
@@ -1067,9 +1116,28 @@ fn execute_turn_worker(
                 entry
                     .approvals
                     .insert(request.request_id.clone(), request.clone());
-                entry.snapshot.status = "waiting_approval".into();
+                // Preserve the historical async status used by SDKs and Studio.
+                entry.snapshot.status = if entry.synchronous {
+                    "awaiting_approval"
+                } else {
+                    "waiting_approval"
+                }
+                .into();
+                entry.snapshot.stop_reason = Some(TurnStopReason::AwaitingApproval);
+                let _ = state_for_events.execution_store.transition_turn_fenced(
+                    lease.lease(),
+                    &turn_id_events,
+                    entry.snapshot.stop_reason,
+                );
                 entry.snapshot.pending_approvals = vec![request];
                 state_for_events.persist_turn_snapshot(&entry.snapshot);
+            }
+            if event.method == "turn/approval_resolved" {
+                let _ = state_for_events.execution_store.transition_turn_fenced(
+                    lease.lease(),
+                    &turn_id_events,
+                    None,
+                );
             }
             entry.events.push(event);
             entry.snapshot.updated_at_ms = now_ms();
@@ -1091,10 +1159,20 @@ fn execute_turn_worker(
     );
 
     let mut turns = state.turns.lock().expect("turns mutex");
-    let entry = turns.get_mut(&turn_cfg.turn_id);
-    let (exec_status, final_snapshot) = match (result, entry) {
-        (Ok(outcome), Some(entry)) => {
+    let Some(entry) = turns.get_mut(&turn_cfg.turn_id) else {
+        return;
+    };
+    let result = result.and_then(|outcome| {
+        state
+            .execution_store
+            .transition_turn_fenced(lease.lease(), &turn_cfg.turn_id, Some(outcome.stop_reason))
+            .map_err(|e| format!("failed to persist terminal state: {e}"))?;
+        Ok(outcome)
+    });
+    match result {
+        Ok(outcome) => {
             entry.snapshot.status = outcome.status.as_str().to_string();
+            entry.snapshot.stop_reason = Some(outcome.stop_reason);
             entry.snapshot.answer = outcome.answer;
             entry.snapshot.steps = outcome.steps;
             entry.snapshot.tool_calls = outcome.tool_calls;
@@ -1106,54 +1184,37 @@ fn execute_turn_worker(
             entry.snapshot.folded_artifacts = outcome.folded_artifacts;
             entry.snapshot.guard_metrics = Some(outcome.guard_metrics);
             entry.snapshot.error = outcome.error;
-            entry.snapshot.pending_approvals.clear();
-            entry.snapshot.updated_at_ms = now_ms();
-            entry.terminal = true;
-            let es = match outcome.status {
-                TurnStatus::Completed | TurnStatus::Incomplete => ExecutionStatus::Completed,
-                TurnStatus::Cancelled => ExecutionStatus::Cancelled,
-                TurnStatus::Failed => ExecutionStatus::Failed,
-            };
-            (es, Some(entry.snapshot.clone()))
         }
-        (Err(err), Some(entry)) => {
+        Err(err) => {
+            let err = SecretRedactor::new().redact_str(&err);
             entry.snapshot.status = "failed".to_string();
             entry.snapshot.error = Some(err.clone());
-            entry.snapshot.pending_approvals.clear();
-            entry.snapshot.updated_at_ms = now_ms();
-            entry.terminal = true;
+            entry.snapshot.stop_reason = Some(TurnStopReason::Failed);
+            let _ = state.execution_store.transition_turn_fenced(
+                lease.lease(),
+                &turn_cfg.turn_id,
+                entry.snapshot.stop_reason,
+            );
             let seq = entry.events.last().map(|e| e.sequence + 1).unwrap_or(1);
-            let fail_evt = SidecarEvent::new(
+            terminal_event = Some(SidecarEvent::new(
                 &turn_cfg.session_id,
                 &turn_cfg.turn_id,
                 seq,
                 "turn/failed",
-                json!({"error": err,"kernel_protection":entry.snapshot.kernel_protection,"usage":entry.snapshot.usage}),
+                json!({"error":err,"status":"failed","stop_reason":entry.snapshot.stop_reason,
+                    "kernel_protection":entry.snapshot.kernel_protection,"usage":entry.snapshot.usage}),
                 now_ms(),
-            );
-            terminal_event = Some(fail_evt);
-            (ExecutionStatus::Failed, Some(entry.snapshot.clone()))
+            ));
         }
-        _ => (ExecutionStatus::Failed, None),
-    };
-
-    if let Some(snapshot) = final_snapshot {
-        state.persist_turn_snapshot(&snapshot);
     }
-    if let Some(event) = terminal_event
-        && let Some(entry) = turns.get_mut(&turn_cfg.turn_id)
-    {
+    entry.snapshot.pending_approvals.clear();
+    entry.snapshot.updated_at_ms = now_ms();
+    entry.terminal = true;
+    state.persist_turn_snapshot(&entry.snapshot);
+    if let Some(event) = terminal_event {
         state.persist_turn_event(&event, lease.lease());
         entry.events.push(event);
     }
-    let _ = state.execution_store.transition_fenced(
-        &turn_cfg.session_id,
-        &turn_cfg.turn_id,
-        exec_status,
-        ExecutionPhase::Finalize,
-        None,
-        lease.lease(),
-    );
     drop(lease);
     drop(turns);
     state.notify.notify_all();
@@ -1195,7 +1256,7 @@ fn handle_resolve_approval(
     let reason = body
         .get("reason")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .map(|text| SecretRedactor::new().redact_str(text));
 
     let mut turns = state.turns.lock().expect("turns mutex");
     let Some(entry) = turns.get_mut(turn_id) else {
@@ -1233,8 +1294,12 @@ fn handle_resolve_approval(
         .filter(|r| r.decision.is_none())
         .cloned()
         .collect();
-    if entry.snapshot.status == "waiting_approval" {
+    if matches!(
+        entry.snapshot.status.as_str(),
+        "waiting_approval" | "awaiting_approval"
+    ) {
         entry.snapshot.status = "running".to_string();
+        entry.snapshot.stop_reason = None;
     }
     entry.snapshot.updated_at_ms = now_ms();
     state.persist_turn_snapshot(&entry.snapshot);

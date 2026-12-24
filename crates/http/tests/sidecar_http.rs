@@ -39,10 +39,17 @@ fn spawn_mock_openai(responses: Vec<Value>) -> (String, thread::JoinHandle<()>) 
 }
 
 fn spawn_mock(responses: Vec<(u16, Value)>) -> (String, thread::JoinHandle<()>) {
+    spawn_validating_mock(responses, |_, _| true)
+}
+
+fn spawn_validating_mock(
+    responses: Vec<(u16, Value)>,
+    validate: impl Fn(usize, &Value) -> bool + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock openai");
     let addr = listener.local_addr().expect("mock addr");
     let handle = thread::spawn(move || {
-        for (status, response_body) in responses {
+        for (step, (status, response_body)) in responses.into_iter().enumerate() {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -66,6 +73,15 @@ fn spawn_mock(responses: Vec<(u16, Value)>) -> (String, thread::JoinHandle<()>) 
             }
             let mut buf = vec![0; len];
             reader.read_exact(&mut buf).expect("request");
+            let valid = validate(step, &serde_json::from_slice(&buf).expect("JSON request"));
+            let (status, response_body) = if valid {
+                (status, response_body)
+            } else {
+                (
+                    400,
+                    json!({"error":{"message":"Invalid message.tool_calls"}}),
+                )
+            };
             let body = serde_json::to_vec(&response_body).expect("json");
             let resp = format!(
                 "HTTP/1.1 {status} Mock\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -74,6 +90,9 @@ fn spawn_mock(responses: Vec<(u16, Value)>) -> (String, thread::JoinHandle<()>) 
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.write_all(&body);
             let _ = stream.flush();
+            if !valid {
+                break;
+            }
         }
     });
     (format!("http://{addr}"), handle)
@@ -543,7 +562,7 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
         let (status, head, html) = request_raw(&addr, "GET", path, &[], None);
         assert_eq!(status, 200);
         assert!(head.contains("Content-Type: text/html; charset=utf-8"));
-        assert!(html.contains("OpenHarness"));
+        assert_eq!(html, include_str!("../assets/studio.html"));
     }
     let assets = root.join("crates/http/assets");
     fs::create_dir_all(&assets).expect("test fixture");
@@ -826,4 +845,502 @@ fn multi_turn_compaction_reports_savings_and_preserves_full_history() {
     mock.join().expect("provider");
     drop(handle);
     let _ = fs::remove_dir_all(root);
+}
+
+fn test_session(addr: &str, url: &str, preset: &str) {
+    post(
+        addr,
+        "/v1/sessions",
+        json!({"session_id":"test","provider":"openai","base_url":url,
+        "wire_api":"chat_completions","preset":preset}),
+        201,
+    );
+}
+
+fn assert_terminal_views(addr: &str, turn_id: &str, status: &str, reason: &str) -> String {
+    let (code, events) = http_request(
+        addr,
+        "GET",
+        &format!("/v1/turns/{turn_id}/events"),
+        &[],
+        None,
+    );
+    assert_eq!(code, 200);
+    let data = events
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .next_back()
+        .expect("terminal");
+    let event: Value = serde_json::from_str(data).expect("terminal event");
+    let snapshot = get_json(addr, &format!("/v1/turns/{turn_id}"));
+    let session = get_json(addr, "/v1/sessions/test");
+    for view in [&snapshot, &session["executions"][turn_id], &event["params"]] {
+        assert_eq!(view["status"], status, "{view}");
+        assert_eq!(view["stop_reason"], reason, "{view}");
+    }
+    events
+}
+
+#[test]
+fn strict_chat_server_accepts_three_step_tool_history() {
+    let root = temp_dir("strict-chat");
+    let mut responses = Vec::new();
+    for file in ["first", "second"] {
+        fs::write(root.join(file), file).expect("fixture file");
+        responses.push((
+            200,
+            calls(vec![tool(file, "read", json!({"file_path":file}))]),
+        ));
+    }
+    responses.push((200, answer("read both")));
+    let (url, mock) = spawn_validating_mock(responses, |step, body| {
+        let Some(messages) = body["messages"].as_array() else {
+            return false;
+        };
+        let mut history = 0;
+        for (i, msg) in messages.iter().enumerate() {
+            if msg["role"] != "assistant" {
+                continue;
+            }
+            let Some(calls) = msg["tool_calls"].as_array() else {
+                return false;
+            };
+            let Some(result) = messages.get(i + 1) else {
+                return false;
+            };
+            let Some(file) = ["first", "second"].get(history) else {
+                return false;
+            };
+            // Strict equality rejects internal call_id/input fields, unencoded
+            // arguments and cross-protocol fields, even alongside valid fields.
+            if calls != &[tool(file, "read", json!({"file_path":file}))]
+                || result["role"] != "tool"
+                || result["tool_call_id"] != *file
+                || !result["content"].is_string()
+            {
+                return false;
+            }
+            history += 1;
+        }
+        history == step && messages.iter().filter(|m| m["role"] == "tool").count() == step
+    });
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "repo-doctor");
+    let result = post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":"inspect","async":false}),
+        200,
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["steps"], 3);
+    assert_eq!(result["answer"], "read both");
+    assert_terminal_views(
+        &addr,
+        result["turn_id"].as_str().expect("turn id"),
+        "completed",
+        "completed",
+    );
+    mock.join().expect("strict mock");
+    drop(handle);
+    fs::remove_dir_all(root).expect("clean up");
+}
+
+#[test]
+fn strict_chat_replays_live_tools_after_resuming_the_same_session() {
+    fn read_pair(pair: &[Value], id: &str, file: &str) -> bool {
+        let [call, result, ..] = pair else {
+            return false;
+        };
+        !id.is_empty()
+            && call["role"] == "assistant"
+            && call["tool_calls"] == json!([tool(id, "read", json!({"file_path":file}))])
+            && result["role"] == "tool"
+            && result["tool_call_id"] == id
+            && result["content"]
+                .as_str()
+                .is_some_and(|s| s.contains(&format!("contents of {file}")))
+    }
+
+    // Some providers restart their ID sequence with each turn.
+    for (second_id, async_mode) in [("new_read", false), ("read_1", false), ("read_1", true)] {
+        let root = temp_dir("multi-turn");
+        for file in ["same_target.txt", "buggy.rs"] {
+            fs::write(root.join(file), format!("contents of {file}")).expect("read fixture");
+        }
+        let read = |id: &str, file: &str| {
+            (
+                200,
+                calls(vec![tool(id, "read", json!({"file_path":file}))]),
+            )
+        };
+        let (url, mock) = spawn_validating_mock(
+            vec![
+                read("read_1", "same_target.txt"),
+                (200, answer("T1-DONE")),
+                read(second_id, "buggy.rs"),
+                (200, answer("T2-DONE")),
+            ],
+            move |step, body| {
+                let Some(messages) = body["messages"].as_array() else {
+                    return false;
+                };
+                let expected = step.div_ceil(2);
+                if messages.iter().filter(|m| m["role"] == "tool").count() != expected
+                    || messages
+                        .iter()
+                        .filter(|m| m.get("tool_calls").is_some())
+                        .count()
+                        != expected
+                {
+                    return false;
+                }
+                // A budget warning may follow the live tool result. Check the
+                // exchange directly after each prompt and preserve the prior answer.
+                let Some(first) = messages
+                    .iter()
+                    .position(|m| m["role"] == "user" && m["content"] == "first task")
+                else {
+                    return false;
+                };
+                let history = &messages[first + 1..];
+                if step == 0 {
+                    return history.is_empty();
+                }
+                let Some(old_id) = history
+                    .first()
+                    .and_then(|m| m["tool_calls"][0]["id"].as_str())
+                else {
+                    return false;
+                };
+                if !read_pair(history, old_id, "same_target.txt") {
+                    return false;
+                }
+                match step {
+                    1 => old_id == "read_1",
+                    2 | 3
+                        if history.len() >= 4
+                            && history[2]["role"] == "assistant"
+                            && history[2]["content"] == "T1-DONE"
+                            && history[3]["role"] == "user"
+                            && history[3]["content"] == "second task" =>
+                    {
+                        if step == 2 {
+                            old_id == "read_1" && history.len() == 4
+                        } else {
+                            old_id != second_id && read_pair(&history[4..], second_id, "buggy.rs")
+                        }
+                    }
+                    _ => false,
+                }
+            },
+        );
+        let handle = server(&root);
+        let addr = handle.addr().to_string();
+        test_session(&addr, &url, "repo-doctor");
+        for (prompt, expected) in [("first task", "T1-DONE"), ("second task", "T2-DONE")] {
+            let turn = post(
+                &addr,
+                "/v1/sessions/test/turns",
+                json!({"prompt":prompt,"async":async_mode,"max_steps":4}),
+                if async_mode { 202 } else { 200 },
+            );
+            let id = turn["turn_id"].as_str().expect("turn id");
+            assert_terminal_views(&addr, id, "completed", "completed");
+            let snapshot = get_json(&addr, &format!("/v1/turns/{id}"));
+            assert_eq!(snapshot["steps"], 2);
+            assert_eq!(snapshot["answer"], expected);
+            assert_eq!(snapshot["guard_metrics"]["repeat_blocks"], 0);
+        }
+        let session = get_json(&addr, "/v1/sessions/test");
+        let results: Vec<_> = session["messages"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().expect("call id"))
+            .collect();
+        assert_eq!(
+            results,
+            ["read_1", second_id],
+            "wire aliases must not change durable IDs"
+        );
+        mock.join().expect("multi-turn mock");
+        drop(handle);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
+fn synchronous_approvals_return_pending_and_resume_or_cancel() {
+    let root = temp_dir("sync-gate");
+    let write = |file: &str| {
+        calls(vec![tool(
+            file,
+            "write",
+            json!({"file_path":file,"content":"ok"}),
+        )])
+    };
+    let (url, mock) = spawn_mock_openai(vec![
+        write("first"),
+        answer("written"),
+        write("second"),
+        answer("done"),
+        write("third"),
+    ]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "guarded-fix");
+    for (file, timeout) in [("first", None), ("second", Some(80)), ("third", Some(0))] {
+        let mut body = json!({"prompt":"update","async":false});
+        if let Some(ms) = timeout {
+            body["approval_wait_timeout_ms"] = json!(ms);
+        }
+        let start = std::time::Instant::now();
+        let pending = post(&addr, "/v1/sessions/test/turns", body, 200);
+        assert!(start.elapsed() >= Duration::from_millis(timeout.unwrap_or(0)));
+        assert_eq!(pending["status"], "awaiting_approval", "{pending}");
+        assert_eq!(pending["stop_reason"], "awaiting_approval");
+        let turn = pending["turn_id"].as_str().expect("turn id");
+        let request = pending["pending_approvals"][0]["request_id"]
+            .as_str()
+            .expect("request id");
+        assert_eq!(
+            get_json(&addr, "/v1/sessions/test")["executions"][turn]["stop_reason"],
+            "awaiting_approval"
+        );
+        assert!(!root.join(file).exists());
+        if file == "third" {
+            post(&addr, &format!("/v1/turns/{turn}/cancel"), json!({}), 200);
+            assert_terminal_views(&addr, turn, "cancelled", "cancelled");
+            assert!(!root.join(file).exists());
+        } else {
+            post(
+                &addr,
+                &format!("/v1/turns/{turn}/approvals/{request}"),
+                json!({"decision":"approve"}),
+                200,
+            );
+            assert_terminal_views(&addr, turn, "completed", "completed");
+            assert_eq!(
+                fs::read_to_string(root.join(file)).expect("approved file"),
+                "ok"
+            );
+        }
+    }
+    mock.join().expect("approval mock");
+    drop(handle);
+    fs::remove_dir_all(root).expect("clean up");
+}
+
+#[test]
+fn incomplete_and_failed_turns_match_execution_and_sse() {
+    let root = temp_dir("terminal");
+    fs::write(root.join("data"), "ok").expect("data fixture");
+    let mut step = calls(vec![tool("inspect", "read", json!({"file_path":"data"}))]);
+    step["choices"][0]["message"]["content"] = json!("still working");
+    let (url, mock) = spawn_mock(vec![
+        (200, step),
+        (200, answer("missing")),
+        (400, json!({"error":"invalid request"})),
+    ]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "repo-doctor");
+    for (status, reason) in [
+        ("incomplete", "step_budget_exhausted"),
+        ("incomplete", "closeout_artifacts_missing"),
+        ("failed", "failed"),
+    ] {
+        let mut body = json!({"prompt":"inspect","async":false,"max_steps":1});
+        if reason == "closeout_artifacts_missing" {
+            body["required_files"] = json!(["missing.txt"]);
+        }
+        let result = post(&addr, "/v1/sessions/test/turns", body, 200);
+        assert_eq!(result["status"], status, "{result}");
+        assert_eq!(result["stop_reason"], reason);
+        assert_terminal_views(
+            &addr,
+            result["turn_id"].as_str().expect("turn id"),
+            status,
+            reason,
+        );
+    }
+    mock.join().expect("terminal mock");
+    drop(handle);
+    fs::remove_dir_all(root).expect("clean up");
+}
+
+#[test]
+fn prompt_and_answer_are_redacted_before_every_durable_and_streamed_copy() {
+    fn check_dir(path: &std::path::Path, secrets: &[&str]) {
+        for item in fs::read_dir(path).expect("ledger directory") {
+            let path = item.expect("ledger entry").path();
+            if path.is_dir() {
+                check_dir(&path, secrets);
+            } else {
+                let bytes = fs::read(&path).expect("ledger content");
+                for secret in secrets {
+                    assert!(
+                        !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                        "secret in {path:?}"
+                    );
+                }
+            }
+        }
+    }
+    let root = temp_dir("redaction");
+    let prompt = "sk-proj-TestDummySecret0123456789";
+    let reply = "sk-proj-OtherDummySecret0123456789";
+    let (url, mock) = spawn_validating_mock(
+        vec![(200, answer(&format!("Echo {reply}")))],
+        move |_, body| {
+            !body.to_string().contains(prompt) && body.to_string().contains("[REDACTED:API_KEY]")
+        },
+    );
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "repo-doctor");
+    let result = post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":format!("Inspect {prompt}"),"async":false}),
+        200,
+    );
+    assert_eq!(result["prompt"], "Inspect [REDACTED:API_KEY]");
+    assert_eq!(result["answer"], "Echo [REDACTED:API_KEY]");
+    assert_eq!(result["kernel_protection"]["redacted_secrets_count"], 2);
+    let id = result["turn_id"].as_str().expect("turn id");
+    let events = assert_terminal_views(&addr, id, "completed", "completed");
+    assert!(events.contains("item/agentMessage/delta"));
+    for view in [
+        events,
+        result.to_string(),
+        get_json(&addr, "/v1/sessions/test").to_string(),
+        get_json(&addr, &format!("/v1/turns/{id}")).to_string(),
+    ] {
+        assert!(!view.contains(prompt) && !view.contains(reply));
+    }
+    mock.join().expect("redaction mock");
+    drop(handle);
+    let sessions = root.join(".openharness/sessions");
+    for file in ["lifecycle.jsonl", "transcript.jsonl", "state.latest.json"] {
+        assert!(
+            fs::read_to_string(sessions.join("test").join(file))
+                .expect("ledger content")
+                .contains("[REDACTED:API_KEY]")
+        );
+    }
+    check_dir(&sessions, &[prompt, reply]);
+    fs::remove_dir_all(root).expect("clean up");
+}
+
+#[test]
+fn log_triage_folds_the_complete_log_and_reports_the_hard_cap() {
+    let root = temp_dir("full-log");
+    let payload = "x".repeat(124);
+    let log = (1..=3000)
+        .map(|n| format!("entry-{n:04} {payload}\n"))
+        .collect::<String>();
+    fs::write(root.join("diagnostic.log"), &log).expect("log fixture");
+    let oversized = "z".repeat(2 * 1024 * 1024 - 1) + "测试";
+    fs::write(root.join("oversized.log"), &oversized).expect("cap fixture");
+    let (url, mock) = spawn_mock_openai(vec![
+        calls(vec![
+            tool("first", "read", json!({"file_path":"diagnostic.log"})),
+            tool("second", "read", json!({"file_path":"oversized.log"})),
+        ]),
+        answer("done"),
+    ]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "log-triage");
+    let result = post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":"inspect","async":false}),
+        200,
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    let artifacts = root.join(".openharness/sessions/test/artifacts");
+    let id = result["folded_artifacts"][0]["artifact_id"]
+        .as_str()
+        .expect("log artifact");
+    assert_eq!(
+        fs::read(artifacts.join(format!("{id}.txt"))).expect("log content"),
+        log.as_bytes()
+    );
+    let page = get_json(
+        &addr,
+        &format!("/v1/sessions/test/artifacts/{id}?offset=2999&limit=1"),
+    );
+    assert_eq!(page["total_lines"], 3000);
+    assert!(
+        page["content"]
+            .as_str()
+            .expect("last page")
+            .contains("entry-3000")
+    );
+    let mut ctx = openharness_tools::ToolContext::new(&root);
+    ctx.agent_options
+        .insert("artifacts_dir".into(), json!(artifacts));
+    let last = openharness_tools::Toolkit::with_builtins().execute(
+        "read_artifact",
+        json!({"artifact_id":id,"offset":2999,"limit":1}),
+        "page",
+        &mut ctx,
+    );
+    assert!(last.output.contains("entry-3000"), "{last:?}");
+    let id = result["folded_artifacts"][1]["artifact_id"]
+        .as_str()
+        .expect("capped artifact");
+    let capped = fs::read_to_string(artifacts.join(format!("{id}.txt"))).expect("capped content");
+    assert!(capped.ends_with(&format!(
+        "[read truncated at 2097151 bytes, total_bytes={}]",
+        oversized.len()
+    )));
+    mock.join().expect("log mock");
+    drop(handle);
+    fs::remove_dir_all(root).expect("clean up");
+}
+
+#[cfg(unix)]
+#[test]
+fn full_permissions_do_not_disable_bash_boundary_checks() {
+    let root = temp_dir("bash-full");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    fs::write(root.join("outside"), "outside canary").expect("outside");
+    fs::write(workspace.join(".env"), "protected canary").expect("sensitive fixture");
+    std::os::unix::fs::symlink(root.join("outside"), workspace.join("escape_link")).expect("link");
+    let (url, mock) = spawn_mock_openai(vec![
+        calls(vec![
+            tool("link", "bash", json!({"command":"cat escape_link"})),
+            tool("credential", "bash", json!({"command":"cat .env"})),
+            tool("safe", "bash", json!({"command":"/bin/echo inside"})),
+        ]),
+        answer("done"),
+    ]);
+    let handle = server(&workspace);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "guarded-fix");
+    let turn = post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":"check","async":false,"permission_ruleset":"full"}),
+        200,
+    );
+    assert_eq!(turn["status"], "completed", "{turn}");
+    let messages = get_json(&addr, "/v1/sessions/test")["messages"].to_string();
+    assert!(
+        messages.contains("workspace_boundary_denied")
+            && messages.contains("sensitive_file_denied"),
+        "{messages}"
+    );
+    assert!(!messages.contains("canary"));
+    assert!(messages.contains("inside"));
+    mock.join().expect("provider");
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
 }

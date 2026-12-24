@@ -82,11 +82,13 @@ impl Options {
 
 pub(super) fn session_defaults(body: &Value) -> Result<BTreeMap<String, Value>, String> {
     let options = Options::parse(body, &BTreeMap::new())?;
+    let redactor = openharness_tools::SecretRedactor::new();
     let mut metadata: BTreeMap<String, Value> =
-        serde_json::from_value(json!(options)).map_err(|e| e.to_string())?;
+        serde_json::from_value(redactor.redact_value(&json!(options)).0)
+            .map_err(|e| e.to_string())?;
     metadata.retain(|_, v| !v.is_null());
     if let Some(title) = body.get("title").and_then(Value::as_str) {
-        metadata.insert("title".into(), json!(title));
+        metadata.insert("title".into(), json!(redactor.redact_str(title)));
     }
     Ok(metadata)
 }

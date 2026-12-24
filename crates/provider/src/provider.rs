@@ -482,11 +482,18 @@ pub fn build_openai_chat_payload_with_policy(
     let payload =
         materialize_openai_compatible_payload(system, messages, tools, Some(&model), options);
     let MaterializedPayload {
-        messages,
+        mut messages,
         mut tools,
         model,
         provider_options,
     } = payload;
+    // The durable ledger can contain either internal calls or rehydrated
+    // message parts with extra metadata. Only Chat Completions uses this envelope.
+    for message in &mut messages {
+        if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            *calls = calls.iter().filter_map(chat_function_call).collect();
+        }
+    }
     let capabilities = provider_capabilities(&config.provider_id, ToolCallDialect::OpenAiChat);
     if !capabilities.supports(ProviderCapability::StrictToolSchemas) {
         for tool in &mut tools {
@@ -1893,6 +1900,25 @@ fn materialize_responses_input(_system: Option<&str>, messages: &[ChatMessage]) 
         }
     }
     Value::Array(normalized)
+}
+
+fn chat_function_call(call: &Value) -> Option<Value> {
+    let id = call
+        .get("id")
+        .or_else(|| call.get("call_id"))
+        .or_else(|| call.get("tool_call_id"))?
+        .as_str()?;
+    let function = call.get("function").unwrap_or(call);
+    let name = function.get("name")?.as_str()?;
+    let args = function
+        .get("arguments")
+        .or_else(|| call.get("input"))
+        .unwrap_or(&Value::Null);
+    Some(json!({
+        "id": id,
+        "type": "function",
+        "function": { "name": name, "arguments": parse_tool_arguments(args).to_string() }
+    }))
 }
 
 fn responses_function_call_item(call: &Value) -> Option<Value> {

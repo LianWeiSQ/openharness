@@ -13,7 +13,8 @@ use std::{
 
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, ChatMessage, KernelProtection, PermissionManager,
-    PermissionRuleset, Role, SidecarEvent, ToolResult, ToolSchema, Usage, pattern_for,
+    PermissionRuleset, Role, SidecarEvent, ToolResult, ToolSchema, TurnStopReason, Usage,
+    pattern_for,
 };
 use openharness_provider::{NormalizedUsage, ProviderExecutionMetadata, ProviderStepResponse};
 use openharness_session::{
@@ -231,6 +232,7 @@ pub struct TurnOutcome {
     pub session_id: String,
     pub turn_id: String,
     pub status: TurnStatus,
+    pub stop_reason: TurnStopReason,
     pub answer: String,
     pub steps: u64,
     pub tool_calls: u64,
@@ -298,11 +300,13 @@ pub fn run_leased_turn(
     if session.id != config.session_id || lease.session_id != config.session_id {
         return Err("turn/session lease mismatch".into());
     }
+    let redactor = SecretRedactor::new();
+    let prompt = redactor.redact(&config.prompt);
     let mut protection = KernelProtection {
+        redacted_secrets_count: prompt.count as u64,
         lease_fencing_token: lease.fencing_token_value(),
         ..Default::default()
     };
-    let redactor = SecretRedactor::new();
     let mut seq = 0_u64;
     let mut emit = |method: &str, params: Value| {
         seq += 1;
@@ -341,7 +345,7 @@ pub fn run_leased_turn(
         .map_err(|err| format!("failed to start durable run: {err}"))?;
 
     // Append user prompt to durable session ledger.
-    let user_msg = ChatMessage::new(Role::User, config.prompt.clone());
+    let user_msg = ChatMessage::new(Role::User, prompt.redacted);
     let user_index = session.messages.len() as u64;
     session.add(user_msg.clone());
     store
@@ -395,13 +399,8 @@ pub fn run_leased_turn(
     });
     let status = 'turn: loop {
         if steps_completed >= max_steps {
-            break if guard.check_closeout(&config.workspace).is_complete()
-                && !final_answer.is_empty()
-            {
-                TurnStatus::Completed
-            } else {
-                TurnStatus::Incomplete
-            };
+            // A tool step is never a final answer, even if it includes commentary.
+            break TurnStatus::Incomplete;
         }
         let step = steps_completed + 1;
         if cancel_flag.load(Ordering::SeqCst) {
@@ -492,6 +491,10 @@ pub fn run_leased_turn(
                 break 'turn TurnStatus::Failed;
             }
         };
+        let reply = redactor.redact(&step_response.text);
+        protection.redacted_secrets_count = protection
+            .redacted_secrets_count
+            .saturating_add(reply.count as u64);
         let metadata = driver.execution_metadata();
         protection.failover_used |= metadata.is_some_and(|m| m.failover_occurred);
         accumulate_usage(&mut total_usage, metadata, &step_response.usage);
@@ -499,7 +502,7 @@ pub fn run_leased_turn(
             "provider/usage",
             json!({"step": step, "usage": total_usage, "kernel_protection": protection}),
         );
-        let text = redactor.redact_str(&step_response.text);
+        let text = reply.redacted;
         if !text.is_empty() {
             final_answer.clone_from(&text);
             emit(
@@ -807,6 +810,13 @@ pub fn run_leased_turn(
         emit("guard/warning", json!(warn));
     }
     save_status(session, SessionStatus::Stop)?;
+    let stop_reason = match status {
+        TurnStatus::Completed => TurnStopReason::Completed,
+        TurnStatus::Incomplete if !missing.is_empty() => TurnStopReason::CloseoutArtifactsMissing,
+        TurnStatus::Incomplete => TurnStopReason::StepBudgetExhausted,
+        TurnStatus::Failed => TurnStopReason::Failed,
+        TurnStatus::Cancelled => TurnStopReason::Cancelled,
+    };
     let method = match status {
         TurnStatus::Completed | TurnStatus::Incomplete => "turn/completed",
         TurnStatus::Cancelled => "turn/cancelled",
@@ -818,6 +828,7 @@ pub fn run_leased_turn(
             "session_id": config.session_id,
             "turn_id": config.turn_id,
             "status": status.as_str(),
+            "stop_reason": stop_reason,
             "closeout_status": closeout.status.as_str(),
             "missing_artifacts": missing,
             "answer": final_answer,
@@ -834,6 +845,7 @@ pub fn run_leased_turn(
         session_id: config.session_id.clone(),
         turn_id: config.turn_id.clone(),
         status,
+        stop_reason,
         answer: final_answer,
         steps: steps_completed,
         tool_calls: total_tool_calls,

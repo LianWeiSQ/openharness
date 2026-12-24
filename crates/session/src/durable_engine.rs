@@ -13,6 +13,7 @@ use std::{
 };
 
 use fs2::FileExt;
+use openharness_protocol::TurnStopReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,7 @@ pub enum ExecutionStatus {
     #[serde(alias = "interrupting", alias = "blocked")]
     Waiting,
     Completed,
+    Incomplete,
     Failed,
     #[serde(alias = "canceled", alias = "expired")]
     Cancelled,
@@ -56,6 +58,7 @@ impl ExecutionStatus {
             Self::Running => "running",
             Self::Waiting => "waiting",
             Self::Completed => "completed",
+            Self::Incomplete => "incomplete",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Interrupted => "interrupted",
@@ -66,7 +69,7 @@ impl ExecutionStatus {
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+            Self::Completed | Self::Incomplete | Self::Failed | Self::Cancelled | Self::Interrupted
         )
     }
 
@@ -75,11 +78,11 @@ impl ExecutionStatus {
         match value.trim().to_ascii_lowercase().as_str() {
             "queued" | "pending" => Self::Queued,
             "running" | "in_progress" | "streaming" | "retrying" => Self::Running,
-            "waiting" | "interrupting" | "waiting_approval" | "waiting_question"
-            | "pending_approval" | "pending_question" | "blocked" | "cancel_requested" => {
-                Self::Waiting
-            }
+            "waiting" | "interrupting" | "waiting_approval" | "awaiting_approval"
+            | "waiting_question" | "pending_approval" | "pending_question" | "blocked"
+            | "cancel_requested" => Self::Waiting,
             "completed" | "complete" | "done" | "success" => Self::Completed,
+            "incomplete" => Self::Incomplete,
             "failed" | "error" => Self::Failed,
             "cancelled" | "canceled" | "expired" => Self::Cancelled,
             _ => Self::Interrupted,
@@ -100,6 +103,7 @@ impl ExecutionStatus {
                 next,
                 Self::Waiting
                     | Self::Completed
+                    | Self::Incomplete
                     | Self::Failed
                     | Self::Cancelled
                     | Self::Interrupted
@@ -109,12 +113,13 @@ impl ExecutionStatus {
                 Self::Queued
                     | Self::Running
                     | Self::Completed
+                    | Self::Incomplete
                     | Self::Failed
                     | Self::Cancelled
                     | Self::Interrupted
             ),
             Self::Failed | Self::Cancelled | Self::Interrupted => next == Self::Queued,
-            Self::Completed => false,
+            Self::Completed | Self::Incomplete => false,
         }
     }
 }
@@ -293,6 +298,8 @@ pub struct DurableExecutionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<TurnStopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<EffectReceipt>,
     #[serde(default)]
     pub metadata: BTreeMap<String, Value>,
@@ -411,6 +418,7 @@ impl RecoveryPolicy {
             },
             ExecutionStatus::Running => self.classify_running(record),
             ExecutionStatus::Completed
+            | ExecutionStatus::Incomplete
             | ExecutionStatus::Failed
             | ExecutionStatus::Cancelled
             | ExecutionStatus::Interrupted => RecoveryDecision {
@@ -575,6 +583,7 @@ impl DurableExecutionStore {
             lease: spec.lease,
             recovery: None,
             reason: None,
+            stop_reason: None,
             effect: None,
             metadata: spec.metadata,
         };
@@ -611,6 +620,31 @@ impl DurableExecutionStore {
             .fenced_write(lease, |_guard| self.upsert_snapshot(record, event_type))
     }
 
+    /// Store the status and stop reason in one fenced lifecycle record.
+    /// None resumes an approved or denied tool call.
+    pub fn transition_turn_fenced(
+        &self,
+        lease: &SessionLease,
+        turn_id: &str,
+        stop: Option<TurnStopReason>,
+    ) -> SessionResult<DurableExecutionRecord> {
+        use TurnStopReason as Stop;
+        let (status, phase) = match stop {
+            None => (ExecutionStatus::Running, ExecutionPhase::Tool),
+            Some(Stop::AwaitingApproval) => (ExecutionStatus::Waiting, ExecutionPhase::Approval),
+            Some(Stop::Completed) => (ExecutionStatus::Completed, ExecutionPhase::Finalize),
+            Some(Stop::StepBudgetExhausted | Stop::CloseoutArtifactsMissing) => {
+                (ExecutionStatus::Incomplete, ExecutionPhase::Finalize)
+            }
+            Some(Stop::Cancelled) => (ExecutionStatus::Cancelled, ExecutionPhase::Finalize),
+            Some(Stop::Failed) => (ExecutionStatus::Failed, ExecutionPhase::Finalize),
+            Some(Stop::Interrupted) => (ExecutionStatus::Interrupted, ExecutionPhase::Finalize),
+        };
+        self.lease_manager().fenced_write(lease, |_| {
+            self.transition_with_stop(&lease.session_id, turn_id, status, phase, None, stop)
+        })
+    }
+
     pub fn transition(
         &self,
         session_id: &str,
@@ -618,6 +652,18 @@ impl DurableExecutionStore {
         next: ExecutionStatus,
         phase: ExecutionPhase,
         reason: Option<&str>,
+    ) -> SessionResult<DurableExecutionRecord> {
+        self.transition_with_stop(session_id, execution_id, next, phase, reason, None)
+    }
+
+    fn transition_with_stop(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        next: ExecutionStatus,
+        phase: ExecutionPhase,
+        reason: Option<&str>,
+        stop_reason: Option<TurnStopReason>,
     ) -> SessionResult<DurableExecutionRecord> {
         let mut record = self
             .get(session_id, execution_id)?
@@ -630,6 +676,7 @@ impl DurableExecutionStore {
             .into());
         }
         record.status = next;
+        record.stop_reason = stop_reason;
         record.phase = phase;
         record.reason = reason.map(ToString::to_string);
         if next.is_terminal() {
@@ -667,6 +714,7 @@ impl DurableExecutionStore {
             return Err(format!("execution cannot be retried from {}", record.status).into());
         }
         record.status = ExecutionStatus::Queued;
+        record.stop_reason = None;
         record.phase = ExecutionPhase::Scheduling;
         record.attempt = record.attempt.saturating_add(1);
         record.reason = Some(reason.to_string());
@@ -783,12 +831,14 @@ impl DurableExecutionStore {
             match decision.disposition {
                 RecoveryDisposition::Retry => {
                     record.status = ExecutionStatus::Queued;
+                    record.stop_reason = None;
                     record.phase = ExecutionPhase::Scheduling;
                     record.attempt = record.attempt.saturating_add(1);
                     record.lease = None;
                 }
                 RecoveryDisposition::Interrupt => {
                     record.status = ExecutionStatus::Interrupted;
+                    record.stop_reason = Some(TurnStopReason::Interrupted);
                     record.lease = None;
                 }
                 RecoveryDisposition::Resume | RecoveryDisposition::Ignore => {}

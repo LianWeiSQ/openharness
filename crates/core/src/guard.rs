@@ -519,7 +519,10 @@ impl ExecutionGuard {
                 if *succeeded {
                     self.succeeded_commands.insert(cmd.trim().to_string());
                 } else {
-                    self.succeeded_commands.remove(cmd.trim());
+                    self.succeeded_commands.retain(|prior| {
+                        !satisfies_required_command(prior, cmd)
+                            && !satisfies_required_command(cmd, prior)
+                    });
                 }
             }
             match kind {
@@ -670,7 +673,11 @@ impl ExecutionGuard {
 
         let mut missing_commands = Vec::new();
         for required_cmd in &self.config.closeout.required_commands {
-            if !self.succeeded_commands.contains(required_cmd.trim()) {
+            if !self
+                .succeeded_commands
+                .iter()
+                .any(|ran| satisfies_required_command(ran, required_cmd))
+            {
                 missing_commands.push(required_cmd.clone());
             }
         }
@@ -721,4 +728,31 @@ impl ExecutionGuard {
         self.warnings.push(warning.clone());
         warning
     }
+}
+
+// unittest permits trailing verbosity without changing which tests run.
+// Do not generalize -v to other commands, where it may mean "version".
+pub(crate) fn satisfies_required_command(ran: &str, required: &str) -> bool {
+    let (ran, required) = (ran.trim(), required.trim());
+    ran == required
+        || (required.starts_with("python3 -m unittest ")
+            && ran.strip_prefix(required).is_some_and(|suffix| {
+                suffix.starts_with(char::is_whitespace)
+                    && matches!(suffix.trim(), "-v" | "--verbose")
+            }))
+}
+
+#[cfg(test)]
+#[test]
+fn unittest_closeout_only_accepts_additional_verbosity() {
+    let required = "python3 -m unittest test_pricing.py";
+    assert!(satisfies_required_command(
+        &format!("{required} -v"),
+        required
+    ));
+    assert!(!satisfies_required_command(
+        &format!("{required} -v || true"),
+        required
+    ));
+    assert!(!satisfies_required_command("check -v", "check"));
 }
