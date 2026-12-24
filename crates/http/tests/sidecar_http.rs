@@ -1358,6 +1358,92 @@ fn experience_fixture(label: &str, records: Vec<Value>) -> PathBuf {
 }
 
 #[test]
+fn unicode_secrets_are_scrubbed_before_experience_clipping_and_counted_once() {
+    let root = experience_fixture(
+        "redacted-experience",
+        vec![
+            json!({"exp_id":"hit","trigger_keywords":["inspect"],
+                "scenario_summary":"账号AKIAIOSFODNN7EXAMPLE异常",
+                "pitfall":"令牌ghp_1234567890abcdefghijklmnopqrstuvwxyz完成",
+                "strategy":format!("{}汉sk-live-secret1234567890abcdef汉","🚨".repeat(179))
+            }),
+            json!({"exp_id":"ignored","trigger_keywords":["unrelated"],
+            "strategy":"未选中sk-test-1234567890abcdef结束"}),
+        ],
+    );
+    fs::write(root.join("ok.txt"), "ok").expect("tool fixture");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, mock) = spawn_validating_mock(
+        vec![
+            (
+                200,
+                calls(vec![tool("check", "read", json!({"file_path":"ok.txt"}))]),
+            ),
+            (
+                200,
+                answer("EDGE-A汉sk-live-secret1234567890abcdef汉EDGE-B"),
+            ),
+        ],
+        move |_, body| tx.send(body.to_string()).is_ok(),
+    );
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    test_session(&addr, &url, "repo-doctor");
+    let catalog = get_json(&addr, "/v1/experiences");
+    assert_eq!(
+        catalog["experiences"][0]["scenario_summary"],
+        "账号[REDACTED:AWS_KEY]异常"
+    );
+    let prompt = concat!(
+        "inspect 汉sk-live-secret1234567890abcdef汉 ",
+        "密钥sk-ant-api03-1234567890abcdef_xyz-123456请检查 ",
+        "令牌ghp_1234567890abcdefghijklmnopqrstuvwxyz完成 ",
+        "账号AKIAIOSFODNN7EXAMPLE异常 ésk-proj-1234567890abcdef1234567890abcdefü"
+    );
+    let result = post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":prompt,"async":false}),
+        200,
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["answer"], "EDGE-A汉[REDACTED:API_KEY]汉EDGE-B");
+    assert_eq!(result["recalled_experiences"][0]["exp_id"], "hit");
+    // Five in the prompt, three in the active record, one in the answer.
+    assert_eq!(result["kernel_protection"]["redacted_secrets_count"], 9);
+    let id = result["turn_id"].as_str().expect("turn id");
+    let events = assert_terminal_views(&addr, id, "completed", "completed");
+    mock.join().expect("provider");
+    let transcript = fs::read_to_string(root.join(".openharness/sessions/test/transcript.jsonl"))
+        .expect("ledger");
+    assert!(transcript.contains("EDGE-A汉[REDACTED:API_KEY]汉EDGE-B"));
+    assert!(!transcript.contains("HISTORICAL_EXPERIENCE_REFERENCE"));
+    let wire: Vec<_> = rx.try_iter().collect();
+    assert_eq!(wire.len(), 2);
+    for request in &wire {
+        assert!(request.contains("🚨汉[REDACTED:API_KEY]汉"));
+    }
+    for view in [
+        wire.concat(),
+        catalog.to_string(),
+        result.to_string(),
+        events,
+        transcript,
+    ] {
+        for prefix in [
+            "sk-live-", "sk-ant-", "sk-proj-", "ghp_", "AKIAIOS", "sk-test-",
+        ] {
+            assert!(
+                !view.contains(prefix),
+                "plaintext token prefix {prefix} leaked"
+            );
+        }
+    }
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn readonly_experience_ablations_affect_only_the_wire_projection() {
     const PROMPT: &str = "排查 CargoBuild E0425";
     const SYSTEM: &str = "Static prefix\n原样保留";

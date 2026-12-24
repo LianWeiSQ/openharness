@@ -79,6 +79,33 @@ pub struct ExperienceRecord {
     pub embedding: Option<Vec<f32>>,
 }
 
+impl ExperienceRecord {
+    // Both the catalog and the model projection read these decoded fields.
+    // Scrub before indexing or character clipping can split a token.
+    fn scrub(&mut self, redactor: &SecretRedactor) -> u64 {
+        let mut count = 0;
+        for field in [
+            &mut self.exp_id,
+            &mut self.scenario_summary,
+            &mut self.pitfall,
+            &mut self.strategy,
+        ]
+        .into_iter()
+        .chain(self.source_trace_ids.iter_mut())
+        .chain(self.trigger_keywords.iter_mut())
+        .chain(self.langfuse_url_hint.iter_mut())
+        .chain(self.domain.iter_mut())
+        .chain(self.tool_error_fingerprint.iter_mut())
+        .chain(self.status.iter_mut())
+        {
+            let report = redactor.redact(field);
+            *field = report.redacted;
+            count += report.count as u64;
+        }
+        count
+    }
+}
+
 // Split code identifiers (including HTTPServer), filenames and codes like E0425.
 // Consecutive Han characters give overlapping bigrams, without a dictionary.
 fn tokenize(text: &str) -> Vec<String> {
@@ -142,6 +169,7 @@ struct Score {
 #[derive(Clone, Debug, PartialEq)]
 struct Document {
     record: ExperienceRecord,
+    redacted_secrets_count: u64,
     fingerprint_len: usize,
     trigger_weight: f64,
     fingerprint_weight: f64,
@@ -158,6 +186,8 @@ pub struct ExperienceBank {
 pub struct ExperienceMatch<'a> {
     pub record: &'a ExperienceRecord,
     pub similarity: f64,
+    /// Number of secret occurrences scrubbed from the selected record.
+    pub redacted_secrets_count: u64,
 }
 
 impl ExperienceBank {
@@ -199,23 +229,7 @@ impl ExperienceBank {
             if record.status.as_deref() == Some("deprecated") {
                 continue;
             }
-            // Scrub decoded strings once, before projection, diagnostics or telemetry.
-            for field in [
-                &mut record.exp_id,
-                &mut record.scenario_summary,
-                &mut record.pitfall,
-                &mut record.strategy,
-            ]
-            .into_iter()
-            .chain(record.source_trace_ids.iter_mut())
-            .chain(record.trigger_keywords.iter_mut())
-            .chain(record.langfuse_url_hint.iter_mut())
-            .chain(record.domain.iter_mut())
-            .chain(record.tool_error_fingerprint.iter_mut())
-            .chain(record.status.iter_mut())
-            {
-                *field = redactor.redact_str(field);
-            }
+            let redacted_secrets_count = record.scrub(&redactor);
             let keywords = unique(&record.trigger_keywords.join(" "));
             let fingerprint = unique(record.tool_error_fingerprint.as_deref().unwrap_or_default());
             let mut frequencies = HashMap::<String, usize>::new();
@@ -239,6 +253,7 @@ impl ExperienceBank {
             }
             bank.docs.push(Document {
                 record,
+                redacted_secrets_count,
                 fingerprint_len: fingerprint.len(),
                 trigger_weight: 0.,
                 fingerprint_weight: 0.,
@@ -336,6 +351,7 @@ impl ExperienceBank {
                 matches.push(ExperienceMatch {
                     record: &doc.record,
                     similarity,
+                    redacted_secrets_count: doc.redacted_secrets_count,
                 });
             }
         }
@@ -430,6 +446,10 @@ impl<'a> TurnRecall<'a> {
             protection.experience_recall_latency_us +=
                 start.elapsed().as_nanos().div_ceil(1000) as u64;
             for hit in hits {
+                // Count a selected record once per turn, even across repeated projections.
+                protection.redacted_secrets_count = protection
+                    .redacted_secrets_count
+                    .saturating_add(hit.redacted_secrets_count);
                 let record = hit.record;
                 protection.recalled_experiences.push(RecalledExperience {
                     exp_id: record.exp_id.clone(),
