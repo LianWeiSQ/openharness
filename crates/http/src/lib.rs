@@ -1,6 +1,7 @@
 //! Lean HTTP/SSE Agent Runtime Sidecar for OpenHarness.
 //!
 //! Exposes a zero-framework-bloat HTTP + SSE API over `std::net::TcpListener`:
+//! - `GET /`, `GET /studio`, `GET /v1/presets`
 //! - `GET  /healthz` (alias `/api/health`)
 //! - `POST /v1/sessions`
 //! - `GET  /v1/sessions`
@@ -12,9 +13,12 @@
 //! - `POST /v1/turns/{turn_id}/approvals/{request_id}` (`approve` / `deny`)
 //! - `POST /v1/turns/{turn_id}/cancel` (idempotent cancellation)
 
+mod options;
+mod studio;
+
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -27,21 +31,20 @@ use std::{
 };
 
 use openharness_core::{
-    ApprovalOutcome, CloseoutSpec, CloseoutStatus, ExecutionGuardConfig, FnApprovalGate,
-    GuardMetricsSnapshot, GuardWarning, HttpModelDriver, TaskComplexity, ToolOutputFoldConfig,
-    TurnConfig, TurnStatus, run_agent_turn,
+    ApprovalOutcome, CloseoutStatus, FallbackModel, FnApprovalGate, GuardMetricsSnapshot,
+    GuardWarning, HttpModelDriver, PRESETS, TurnConfig, TurnLease, TurnStatus, run_leased_turn,
 };
 use openharness_protocol::{
-    ApprovalDecision, ApprovalRequestRecord, PermissionAction, PermissionManager,
-    PermissionRuleset, SidecarEvent, Usage, permission_rule, replay_events_after, sse_ping_frame,
+    ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
+    PermissionRuleset, SidecarEvent, replay_events_after, sse_ping_frame,
 };
-use openharness_provider::ProviderRequestConfig;
+use openharness_provider::{NormalizedUsage, ProviderRequestConfig};
 use openharness_session::{
     DurableExecutionStore, ExecutionLease, ExecutionPhase, ExecutionStatus, FileSessionStore,
-    NewExecution, RecoveryDisposition, RecoveryPolicy, Session, SessionArtifactRecord,
-    SessionStatus,
+    JsonlWal, LeaseError, NewExecution, RecoveryDisposition, RecoveryPolicy, Session,
+    SessionArtifactRecord, SessionLease, SessionStatus,
 };
-use openharness_tools::Toolkit;
+use openharness_tools::{Toolkit, WorkspaceBoundary, mcp::McpConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,7 +58,12 @@ pub struct SidecarConfig {
     pub session_root: PathBuf,
     pub auth_token: Option<String>,
     pub provider: ProviderRequestConfig,
+    pub preset: Option<String>,
+    pub context_token_budget: Option<u64>,
+    pub fallback_models: Vec<FallbackModel>,
+    pub mcp: McpConfig,
     pub permission_ruleset: PermissionRuleset,
+    pub permission_override: Option<PermissionRuleset>,
 }
 
 impl SidecarConfig {
@@ -70,7 +78,12 @@ impl SidecarConfig {
             session_root,
             auth_token: None,
             provider: ProviderRequestConfig::from_env(),
+            preset: None,
+            context_token_budget: None,
+            fallback_models: Vec::new(),
+            mcp: McpConfig::default(),
             permission_ruleset: PermissionRuleset::PlanOnly,
+            permission_override: None,
         }
     }
 }
@@ -84,7 +97,13 @@ pub struct TurnStateSnapshot {
     pub answer: String,
     pub steps: u64,
     pub tool_calls: u64,
-    pub usage: Usage,
+    pub usage: NormalizedUsage,
+    #[serde(default)]
+    pub kernel_protection: KernelProtection,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub context_token_budget: Option<u64>,
     pub closeout_status: CloseoutStatus,
     pub missing_artifacts: Vec<String>,
     pub pending_approvals: Vec<ApprovalRequestRecord>,
@@ -131,23 +150,31 @@ impl SharedState {
         let mut initial_turns = BTreeMap::new();
         if let Ok(entries) = fs::read_dir(&config.session_root) {
             for entry in entries.flatten() {
-                if !entry.path().is_dir() {
+                if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
                     continue;
                 }
                 let session_id = entry.file_name().to_string_lossy().to_string();
                 if session_id.starts_with('.') {
                     continue;
                 }
-                let policy = RecoveryPolicy::default();
-                if let Ok(decisions) =
-                    execution_store.recover_session(&session_id, &policy, now_ms())
-                {
-                    recovered_turns += decisions
-                        .iter()
-                        .filter(|(_, d)| d.disposition != RecoveryDisposition::Ignore)
-                        .count();
-                }
-                load_persisted_turns(&entry.path(), &mut initial_turns);
+                // Do not recover (or mark interrupted) a live CLI/sidecar session.
+                store
+                    .lease_manager()
+                    .with_idle_session(&session_id, || {
+                        store.recover_session_wals(&session_id)?;
+                        let decisions = execution_store.recover_session(
+                            &session_id,
+                            &RecoveryPolicy::default(),
+                            now_ms(),
+                        )?;
+                        recovered_turns += decisions
+                            .iter()
+                            .filter(|(_, d)| d.disposition != RecoveryDisposition::Ignore)
+                            .count();
+                        load_persisted_turns(&entry.path(), &mut initial_turns)?;
+                        Ok(())
+                    })
+                    .map_err(|e| format!("failed to recover session {session_id}: {e}"))?;
             }
         }
 
@@ -184,32 +211,42 @@ impl SharedState {
             .join(format!("{turn_id}.snapshot.json"))
     }
 
-    fn persist_turn_event(&self, event: &SidecarEvent) {
+    fn persist_turn_event(&self, event: &SidecarEvent, lease: &SessionLease) {
         let path = self.turn_events_path(&event.session_id, &event.turn_id);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = serde_json::to_writer(&mut file, event);
-            let _ = file.write_all(b"\n");
-        }
+        let _ = JsonlWal::new(path).append_fenced(&self.store.lease_manager(), lease, event);
     }
 
     fn persist_turn_snapshot(&self, snapshot: &TurnStateSnapshot) {
+        let manager = self.store.lease_manager();
+        let Ok(Some(lease)) = manager.inspect(&snapshot.session_id) else {
+            return;
+        };
+        if lease.fencing_token_value() != snapshot.kernel_protection.lease_fencing_token {
+            return;
+        }
+        let Ok(_guard) = manager.guard_write(&lease) else {
+            return;
+        };
         let path = self.turn_snapshot_path(&snapshot.session_id, &snapshot.turn_id);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(snapshot) {
-            let _ = fs::write(&path, bytes);
+            let staged = path.with_extension("tmp");
+            if fs::write(&staged, bytes).is_ok() {
+                let _ = fs::rename(staged, path);
+            }
         }
     }
 }
 
-fn load_persisted_turns(session_dir: &Path, out: &mut BTreeMap<String, TurnRuntimeEntry>) {
+fn load_persisted_turns(
+    session_dir: &Path,
+    out: &mut BTreeMap<String, TurnRuntimeEntry>,
+) -> openharness_session::SessionResult<()> {
     let turns_dir = session_dir.join("turns");
     let Ok(entries) = fs::read_dir(&turns_dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -228,23 +265,17 @@ fn load_persisted_turns(session_dir: &Path, out: &mut BTreeMap<String, TurnRunti
         };
         if matches!(
             snapshot.status.as_str(),
-            "queued" | "running" | "waiting_approval"
+            "queued" | "running" | "waiting_approval" | "cancelling"
         ) {
             snapshot.status = "interrupted".to_string();
+            snapshot.pending_approvals.clear();
             snapshot.updated_at_ms = now_ms();
             if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
                 let _ = fs::write(&path, bytes);
             }
         }
-        let events_path = turns_dir.join(format!("{}.events.jsonl", snapshot.turn_id));
-        let mut events = Vec::new();
-        if let Ok(ev_raw) = fs::read_to_string(&events_path) {
-            for line in ev_raw.lines() {
-                if let Ok(evt) = serde_json::from_str::<SidecarEvent>(line) {
-                    events.push(evt);
-                }
-            }
-        }
+        let events_path = path.with_file_name(name.replace(".snapshot.json", ".events.jsonl"));
+        let (events, _) = JsonlWal::new(events_path).recover_typed::<SidecarEvent>()?;
         let turn_id = snapshot.turn_id.clone();
         out.insert(
             turn_id,
@@ -257,6 +288,7 @@ fn load_persisted_turns(session_dir: &Path, out: &mut BTreeMap<String, TurnRunti
             },
         );
     }
+    Ok(())
 }
 
 /// Running handle for an embedded or CLI-launched HTTP/SSE Sidecar server.
@@ -338,6 +370,13 @@ impl SidecarServer {
                     Err(_) => break,
                 }
             }
+            // A paused approval has no client to wake it once this listener stops.
+            for entry in state.turns.lock().expect("turns mutex").values() {
+                if !entry.terminal {
+                    entry.cancel_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            state.notify.notify_all();
         });
 
         Ok(SidecarHandle {
@@ -482,6 +521,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
         return;
     }
 
+    if req.method == "GET" && matches!(req.path.as_str(), "/" | "/studio") {
+        studio::serve(&mut stream, &state.config.workspace);
+        return;
+    }
+
     // Health endpoints stay open for liveness probes.
     if req.method == "GET" && (req.path == "/healthz" || req.path == "/api/health") {
         let payload = json!({
@@ -550,12 +594,16 @@ fn dispatch_json_route(state: &Arc<SharedState>, req: &HttpRequest) -> (u16, Val
     };
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/presets") => (200, json!({"presets": PRESETS})),
         ("POST", "/v1/sessions") => handle_create_session(state, &body_json),
         ("GET", "/v1/sessions") => handle_list_sessions(state),
         _ => {
             // /v1/sessions/{session_id}
             if let Some(rest) = req.path.strip_prefix("/v1/sessions/") {
                 let segments: Vec<&str> = rest.split('/').collect();
+                if !valid_id(segments[0]) {
+                    return invalid_request("invalid session_id");
+                }
                 match (req.method.as_str(), segments.as_slice()) {
                     ("GET", [session_id]) if !session_id.is_empty() => {
                         return handle_get_session(state, session_id);
@@ -608,6 +656,17 @@ fn parse_turn_events_path(path: &str) -> Option<String> {
     (!turn_id.is_empty() && !turn_id.contains('/')).then(|| turn_id.to_string())
 }
 
+fn invalid_request(error: impl ToString) -> (u16, Value) {
+    (
+        400,
+        json!({"error":error.to_string(),"code":"invalid_request"}),
+    )
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.starts_with('.') && !id.contains(['/', '\\', '\0'])
+}
+
 fn handle_create_session(state: &Arc<SharedState>, body: &Value) -> (u16, Value) {
     let session_id = body
         .get("session_id")
@@ -615,43 +674,38 @@ fn handle_create_session(state: &Arc<SharedState>, body: &Value) -> (u16, Value)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| state.next_id("sess"));
-    let workspace = body
-        .get("workspace")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.config.workspace.clone());
-
+    if !valid_id(&session_id) {
+        return invalid_request("invalid session_id");
+    }
+    let workspace = match WorkspaceBoundary::new(&state.config.workspace)
+        .resolve_optional(body.get("workspace").and_then(Value::as_str))
+    {
+        Ok(path) => path,
+        Err(err) => return invalid_request(err),
+    };
     let mut session = Session::new(&session_id, &workspace);
-    if let Some(title) = body.get("title").and_then(Value::as_str) {
-        session.metadata.insert("title".to_string(), json!(title));
-    }
-    if let Some(ruleset) = body.get("permission_ruleset").and_then(Value::as_str) {
-        session
-            .metadata
-            .insert("permission_ruleset".to_string(), json!(ruleset));
-    }
-    if let Some(complexity) = body.get("complexity").and_then(Value::as_str) {
-        session
-            .metadata
-            .insert("complexity".to_string(), json!(complexity));
-    }
-    if let Some(max_steps) = body.get("max_steps").and_then(Value::as_u64) {
-        session
-            .metadata
-            .insert("max_steps".to_string(), json!(max_steps));
-    }
-    if let Some(required_files) = body.get("required_files") {
-        session
-            .metadata
-            .insert("required_files".to_string(), required_files.clone());
-    }
-
-    if let Err(err) = state.store.save_state(&session, None) {
-        return (
-            500,
-            json!({"error": format!("failed to persist session: {err}"), "code": "internal_error"}),
-        );
+    session.metadata = match options::session_defaults(body) {
+        Ok(metadata) => metadata,
+        Err(e) => return invalid_request(e),
+    };
+    match state
+        .store
+        .lease_manager()
+        .with_idle_session(&session_id, || {
+            if state.store.load_session(&session_id).is_ok() {
+                return Ok(false);
+            }
+            state.store.save_state(&session, None)?;
+            Ok(true)
+        }) {
+        Ok(Some(true)) => {}
+        Ok(_) => {
+            return (
+                409,
+                json!({"code":"session_exists","error":"session already exists"}),
+            );
+        }
+        Err(e) => return (500, json!({"code":"internal_error","error":e.to_string()})),
     }
 
     (
@@ -765,13 +819,6 @@ fn handle_submit_turn(
         );
     };
 
-    let Ok(mut session) = state.store.load_session(session_id) else {
-        return (
-            404,
-            json!({"error": format!("session not found: {session_id}"), "code": "session_not_found"}),
-        );
-    };
-
     let turn_id = body
         .get("turn_id")
         .and_then(Value::as_str)
@@ -785,114 +832,47 @@ fn handle_submit_turn(
         .or_else(|| query.get("async").map(|v| v == "true" || v == "1"))
         .unwrap_or(true);
 
-    // Build provider config from defaults + per-turn overrides.
-    let mut provider_cfg = state.config.provider.clone();
-    if let Some(p) = body.get("provider").and_then(Value::as_str) {
-        provider_cfg.provider = p.to_string();
+    if !valid_id(&turn_id) {
+        return invalid_request("invalid turn_id");
     }
-    if let Some(m) = body.get("model").and_then(Value::as_str) {
-        provider_cfg.model = m.to_string();
+    if !state.config.session_root.join(session_id).is_dir() {
+        return (
+            404,
+            json!({"error":"session not found","code":"session_not_found"}),
+        );
     }
-    if let Some(u) = body.get("base_url").and_then(Value::as_str) {
-        provider_cfg.base_url = Some(u.to_string());
-    }
-    if let Some(k) = body.get("api_key").and_then(Value::as_str) {
-        provider_cfg.api_key = Some(k.to_string());
-    }
-    if let Some(w) = body.get("wire_api").and_then(Value::as_str) {
-        provider_cfg.wire_api = w.to_string();
-    }
-
-    // Build permission manager from session/turn ruleset + custom rules.
-    let ruleset_name = body
-        .get("permission_ruleset")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            session
-                .metadata
-                .get("permission_ruleset")
-                .and_then(Value::as_str)
-        });
-    let ruleset =
-        parse_permission_ruleset(ruleset_name).unwrap_or(state.config.permission_ruleset.clone());
-    let mut permissions = PermissionManager::from_ruleset(ruleset.clone());
-    if let Some(rules) = body.get("permission_rules").and_then(Value::as_array) {
-        for raw_rule in rules {
-            if let (Some(tool), Some(action_str)) = (
-                raw_rule.get("tool").and_then(Value::as_str),
-                raw_rule.get("action").and_then(Value::as_str),
-            ) {
-                let action = match action_str.to_ascii_lowercase().as_str() {
-                    "allow" => PermissionAction::Allow,
-                    "deny" => PermissionAction::Deny,
-                    _ => PermissionAction::Ask,
-                };
-                let pattern = raw_rule.get("pattern").and_then(Value::as_str);
-                permissions.add_rule(permission_rule(tool, action, pattern));
-            }
+    let lease = match TurnLease::acquire(&state.store, session_id, &turn_id) {
+        Ok(lease) => lease,
+        Err(
+            ref err @ LeaseError::LeaseConflict {
+                ref holder_id,
+                fencing_token,
+                expires_at_ms,
+                ..
+            },
+        ) => {
+            return (
+                409,
+                json!({
+                    "error": err.to_string(), "code": "lease_conflict",
+                    "active_lease": { "session_id":session_id, "holder_id":holder_id, "fencing_token":fencing_token, "expires_at_ms":expires_at_ms }
+                }),
+            );
         }
-    }
-
-    // Build ExecutionGuard & ToolOutputFold configs.
-    let complexity = body
-        .get("complexity")
-        .and_then(Value::as_str)
-        .or_else(|| session.metadata.get("complexity").and_then(Value::as_str))
-        .and_then(TaskComplexity::parse)
-        .unwrap_or(TaskComplexity::Engineering);
-    let explicit_max_steps = body
-        .get("max_steps")
-        .and_then(Value::as_u64)
-        .or_else(|| session.metadata.get("max_steps").and_then(Value::as_u64));
-    let required_files = string_array(body.get("required_files"))
-        .or_else(|| string_array(session.metadata.get("required_files")))
-        .unwrap_or_default();
-    let required_commands = string_array(body.get("required_commands")).unwrap_or_default();
-
-    let mut guard_cfg = ExecutionGuardConfig {
-        complexity,
-        explicit_max_steps,
-        closeout: CloseoutSpec {
-            required_files,
-            required_commands,
-        },
-        ..ExecutionGuardConfig::default()
+        Err(e @ LeaseError::InvalidInput(_)) => return invalid_request(e),
+        Err(e) => return (500, json!({"code":"internal_error","error":e.to_string()})),
     };
-    if let Some(v) = body
-        .get("remaining_step_warn_threshold")
-        .and_then(Value::as_u64)
-    {
-        guard_cfg.remaining_step_warn_threshold = v;
-    }
-    if let Some(v) = body.get("repeat_call_threshold").and_then(Value::as_u64) {
-        guard_cfg.repeat_call_threshold = v as usize;
-    }
-    if let Some(v) = body
-        .get("inspection_loop_threshold")
-        .and_then(Value::as_u64)
-    {
-        guard_cfg.inspection_loop_threshold = v as usize;
-    }
-
-    let mut fold_cfg = ToolOutputFoldConfig::default();
-    if let Some(v) = body.get("fold_max_bytes").and_then(Value::as_u64) {
-        fold_cfg.max_bytes = v as usize;
-    }
-    if let Some(v) = body.get("fold_max_lines").and_then(Value::as_u64) {
-        fold_cfg.max_lines = v as usize;
-    }
-
-    let mut turn_cfg = TurnConfig::new(&session.directory, session_id, &turn_id, prompt);
-    turn_cfg.system_prompt = body
-        .get("system_prompt")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    turn_cfg.provider_name = provider_cfg.provider.clone();
-    turn_cfg.model_id = provider_cfg.model.clone();
-    turn_cfg.guard = guard_cfg;
-    turn_cfg.fold = fold_cfg;
-    turn_cfg.context_token_budget = body.get("context_token_budget").and_then(Value::as_u64);
-    turn_cfg.permission_ruleset = ruleset;
+    let Ok(mut session) = state.store.load_session(session_id) else {
+        return (
+            404,
+            json!({"error":"session not found","code":"session_not_found"}),
+        );
+    };
+    let (turn_cfg, permissions, driver) =
+        match options::prepare_turn(&state.config, &session, &turn_id, prompt, body) {
+            Ok(turn) => turn,
+            Err(e) => return invalid_request(e),
+        };
 
     let now = now_ms();
     let initial_snapshot = TurnStateSnapshot {
@@ -903,7 +883,13 @@ fn handle_submit_turn(
         answer: String::new(),
         steps: 0,
         tool_calls: 0,
-        usage: Usage::default(),
+        usage: NormalizedUsage::default(),
+        kernel_protection: KernelProtection {
+            lease_fencing_token: lease.lease().fencing_token_value(),
+            ..Default::default()
+        },
+        preset: turn_cfg.preset.clone(),
+        context_token_budget: turn_cfg.context_token_budget,
         closeout_status: CloseoutStatus::NotRequired,
         missing_artifacts: Vec::new(),
         pending_approvals: Vec::new(),
@@ -918,6 +904,40 @@ fn handle_submit_turn(
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
         let mut turns = state.turns.lock().expect("turns mutex");
+        if let Some(existing) = turns.get(&turn_id) {
+            if existing.terminal
+                && existing.snapshot.session_id == session_id
+                && existing.snapshot.prompt == prompt
+            {
+                return (200, json!(existing.snapshot));
+            }
+            return (
+                409,
+                json!({"error":"turn_id in use","code":"turn_conflict"}),
+            );
+        }
+        // Record durable turn execution in DurableExecutionStore.
+        if let Err(err) = state.execution_store.create_fenced(
+            NewExecution {
+                execution_id: turn_id.clone(),
+                session_id: session_id.to_string(),
+                kind: openharness_session::ExecutionKind::Turn,
+                parent_execution_id: None,
+                status: ExecutionStatus::Running,
+                phase: ExecutionPhase::Provider,
+                attempt: 1,
+                idempotency_key: format!("turn:{turn_id}"),
+                lease: Some(ExecutionLease::new(&state.owner_id, now, 300_000)),
+                metadata: BTreeMap::from([("prompt".to_string(), json!(prompt))]),
+            },
+            lease.lease(),
+        ) {
+            return (
+                500,
+                json!({"code":"internal_error", "error":err.to_string()}),
+            );
+        }
+
         turns.insert(
             turn_id.clone(),
             TurnRuntimeEntry {
@@ -931,20 +951,6 @@ fn handle_submit_turn(
     }
     state.persist_turn_snapshot(&initial_snapshot);
 
-    // Record durable turn execution in DurableExecutionStore.
-    let _ = state.execution_store.create(NewExecution {
-        execution_id: turn_id.clone(),
-        session_id: session_id.to_string(),
-        kind: openharness_session::ExecutionKind::Turn,
-        parent_execution_id: None,
-        status: ExecutionStatus::Running,
-        phase: ExecutionPhase::Provider,
-        attempt: 1,
-        idempotency_key: format!("turn:{turn_id}"),
-        lease: Some(ExecutionLease::new(&state.owner_id, now, 300_000)),
-        metadata: BTreeMap::from([("prompt".to_string(), json!(prompt))]),
-    });
-
     let state_worker = Arc::clone(state);
     let turn_id_worker = turn_id.clone();
     let worker = thread::spawn(move || {
@@ -953,8 +959,9 @@ fn handle_submit_turn(
             &turn_cfg,
             &mut session,
             permissions,
-            provider_cfg,
+            driver,
             cancel_flag,
+            lease,
         );
     });
 
@@ -972,6 +979,8 @@ fn handle_submit_turn(
             "turn_id": turn_id,
             "session_id": session_id,
             "status": "queued",
+            "preset": initial_snapshot.preset,
+            "kernel_protection": initial_snapshot.kernel_protection,
             "events_url": format!("/v1/turns/{turn_id}/events"),
         }),
     )
@@ -982,8 +991,9 @@ fn execute_turn_worker(
     turn_cfg: &TurnConfig,
     session: &mut Session,
     permissions: PermissionManager,
-    provider_cfg: ProviderRequestConfig,
+    mut driver: HttpModelDriver,
     cancel_flag: Arc<AtomicBool>,
+    lease: TurnLease,
 ) {
     {
         let mut turns = state.turns.lock().expect("turns mutex");
@@ -995,30 +1005,12 @@ fn execute_turn_worker(
     }
 
     let toolkit = Toolkit::with_builtins();
-    let mut driver = HttpModelDriver::new(provider_cfg);
 
     let state_for_gate = Arc::clone(state);
     let turn_id_gate = turn_cfg.turn_id.clone();
     let cancel_gate = Arc::clone(&cancel_flag);
     let mut approval_gate = FnApprovalGate(move |req: ApprovalRequestRecord| {
-        let request_id = req.request_id.clone();
-        {
-            let mut turns = state_for_gate.turns.lock().expect("turns mutex");
-            if let Some(entry) = turns.get_mut(&turn_id_gate) {
-                entry.approvals.insert(request_id.clone(), req.clone());
-                entry.snapshot.status = "waiting_approval".to_string();
-                entry.snapshot.pending_approvals = entry
-                    .approvals
-                    .values()
-                    .filter(|r| r.decision.is_none())
-                    .cloned()
-                    .collect();
-                entry.snapshot.updated_at_ms = now_ms();
-                state_for_gate.persist_turn_snapshot(&entry.snapshot);
-            }
-            state_for_gate.notify.notify_all();
-        }
-
+        let request_id = req.request_id;
         let mut turns = state_for_gate.turns.lock().expect("turns mutex");
         loop {
             if cancel_gate.load(Ordering::SeqCst) {
@@ -1047,17 +1039,45 @@ fn execute_turn_worker(
 
     let state_for_events = Arc::clone(state);
     let turn_id_events = turn_cfg.turn_id.clone();
+    let mut terminal_event = None;
     let mut on_event = |event: SidecarEvent| {
-        state_for_events.persist_turn_event(&event);
+        // Publish the terminal event only after final state is visible and the lease released.
+        if event.is_terminal() {
+            terminal_event = Some(event);
+            return;
+        }
+        state_for_events.persist_turn_event(&event, lease.lease());
         let mut turns = state_for_events.turns.lock().expect("turns mutex");
         if let Some(entry) = turns.get_mut(&turn_id_events) {
+            if let Some(value) = event.params.get("kernel_protection")
+                && let Ok(protection) = serde_json::from_value(value.clone())
+            {
+                entry.snapshot.kernel_protection = protection;
+            }
+            if let Some(value) = event.params.get("usage")
+                && let Ok(usage) = serde_json::from_value(value.clone())
+            {
+                entry.snapshot.usage = usage;
+            }
+            // Install the request before exposing the SSE event to fast approvers.
+            if event.method == "turn/approval_requested"
+                && let Ok(request) =
+                    serde_json::from_value::<ApprovalRequestRecord>(event.params.clone())
+            {
+                entry
+                    .approvals
+                    .insert(request.request_id.clone(), request.clone());
+                entry.snapshot.status = "waiting_approval".into();
+                entry.snapshot.pending_approvals = vec![request];
+                state_for_events.persist_turn_snapshot(&entry.snapshot);
+            }
             entry.events.push(event);
             entry.snapshot.updated_at_ms = now_ms();
         }
         state_for_events.notify.notify_all();
     };
 
-    let result = run_agent_turn(
+    let result = run_leased_turn(
         turn_cfg,
         &state.store,
         session,
@@ -1067,67 +1087,75 @@ fn execute_turn_worker(
         &mut approval_gate,
         &cancel_flag,
         &mut on_event,
+        lease.lease(),
     );
 
-    let (exec_status, final_snapshot) = {
-        let mut turns = state.turns.lock().expect("turns mutex");
-        let entry = turns.get_mut(&turn_cfg.turn_id);
-        match (result, entry) {
-            (Ok(outcome), Some(entry)) => {
-                entry.snapshot.status = outcome.status.as_str().to_string();
-                entry.snapshot.answer = outcome.answer;
-                entry.snapshot.steps = outcome.steps;
-                entry.snapshot.tool_calls = outcome.tool_calls;
-                entry.snapshot.usage = outcome.usage;
-                entry.snapshot.closeout_status = outcome.closeout_status;
-                entry.snapshot.missing_artifacts = outcome.missing_artifacts;
-                entry.snapshot.warnings = outcome.warnings;
-                entry.snapshot.folded_artifacts = outcome.folded_artifacts;
-                entry.snapshot.guard_metrics = Some(outcome.guard_metrics);
-                entry.snapshot.error = outcome.error;
-                entry.snapshot.pending_approvals.clear();
-                entry.snapshot.updated_at_ms = now_ms();
-                entry.terminal = true;
-                let es = match outcome.status {
-                    TurnStatus::Completed | TurnStatus::Incomplete => ExecutionStatus::Completed,
-                    TurnStatus::Cancelled => ExecutionStatus::Cancelled,
-                    TurnStatus::Failed => ExecutionStatus::Failed,
-                };
-                (es, Some(entry.snapshot.clone()))
-            }
-            (Err(err), Some(entry)) => {
-                entry.snapshot.status = "failed".to_string();
-                entry.snapshot.error = Some(err.clone());
-                entry.snapshot.pending_approvals.clear();
-                entry.snapshot.updated_at_ms = now_ms();
-                entry.terminal = true;
-                let seq = entry.events.last().map(|e| e.sequence + 1).unwrap_or(1);
-                let fail_evt = SidecarEvent::new(
-                    &turn_cfg.session_id,
-                    &turn_cfg.turn_id,
-                    seq,
-                    "turn/failed",
-                    json!({"error": err}),
-                    now_ms(),
-                );
-                state.persist_turn_event(&fail_evt);
-                entry.events.push(fail_evt);
-                (ExecutionStatus::Failed, Some(entry.snapshot.clone()))
-            }
-            _ => (ExecutionStatus::Failed, None),
+    let mut turns = state.turns.lock().expect("turns mutex");
+    let entry = turns.get_mut(&turn_cfg.turn_id);
+    let (exec_status, final_snapshot) = match (result, entry) {
+        (Ok(outcome), Some(entry)) => {
+            entry.snapshot.status = outcome.status.as_str().to_string();
+            entry.snapshot.answer = outcome.answer;
+            entry.snapshot.steps = outcome.steps;
+            entry.snapshot.tool_calls = outcome.tool_calls;
+            entry.snapshot.usage = outcome.usage;
+            entry.snapshot.kernel_protection = outcome.kernel_protection;
+            entry.snapshot.closeout_status = outcome.closeout_status;
+            entry.snapshot.missing_artifacts = outcome.missing_artifacts;
+            entry.snapshot.warnings = outcome.warnings;
+            entry.snapshot.folded_artifacts = outcome.folded_artifacts;
+            entry.snapshot.guard_metrics = Some(outcome.guard_metrics);
+            entry.snapshot.error = outcome.error;
+            entry.snapshot.pending_approvals.clear();
+            entry.snapshot.updated_at_ms = now_ms();
+            entry.terminal = true;
+            let es = match outcome.status {
+                TurnStatus::Completed | TurnStatus::Incomplete => ExecutionStatus::Completed,
+                TurnStatus::Cancelled => ExecutionStatus::Cancelled,
+                TurnStatus::Failed => ExecutionStatus::Failed,
+            };
+            (es, Some(entry.snapshot.clone()))
         }
+        (Err(err), Some(entry)) => {
+            entry.snapshot.status = "failed".to_string();
+            entry.snapshot.error = Some(err.clone());
+            entry.snapshot.pending_approvals.clear();
+            entry.snapshot.updated_at_ms = now_ms();
+            entry.terminal = true;
+            let seq = entry.events.last().map(|e| e.sequence + 1).unwrap_or(1);
+            let fail_evt = SidecarEvent::new(
+                &turn_cfg.session_id,
+                &turn_cfg.turn_id,
+                seq,
+                "turn/failed",
+                json!({"error": err,"kernel_protection":entry.snapshot.kernel_protection,"usage":entry.snapshot.usage}),
+                now_ms(),
+            );
+            terminal_event = Some(fail_evt);
+            (ExecutionStatus::Failed, Some(entry.snapshot.clone()))
+        }
+        _ => (ExecutionStatus::Failed, None),
     };
 
     if let Some(snapshot) = final_snapshot {
         state.persist_turn_snapshot(&snapshot);
     }
-    let _ = state.execution_store.transition(
+    if let Some(event) = terminal_event
+        && let Some(entry) = turns.get_mut(&turn_cfg.turn_id)
+    {
+        state.persist_turn_event(&event, lease.lease());
+        entry.events.push(event);
+    }
+    let _ = state.execution_store.transition_fenced(
         &turn_cfg.session_id,
         &turn_cfg.turn_id,
         exec_status,
         ExecutionPhase::Finalize,
         None,
+        lease.lease(),
     );
+    drop(lease);
+    drop(turns);
     state.notify.notify_all();
 }
 
@@ -1176,6 +1204,12 @@ fn handle_resolve_approval(
             json!({"error": format!("turn not found: {turn_id}"), "code": "turn_not_found"}),
         );
     };
+    if entry.terminal {
+        return (
+            409,
+            json!({"error":"turn already finished","code":"turn_finished"}),
+        );
+    }
     let Some(record) = entry.approvals.get_mut(request_id) else {
         return (
             404,
@@ -1364,27 +1398,6 @@ Connection: close\r\n\r\n"
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.flush();
-}
-
-fn parse_permission_ruleset(raw: Option<&str>) -> Option<PermissionRuleset> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "full" => Some(PermissionRuleset::Full),
-        "none" => Some(PermissionRuleset::None),
-        "plan_only" | "plan-only" | "ask" => Some(PermissionRuleset::PlanOnly),
-        "readonly" | "read_only" => Some(PermissionRuleset::Readonly),
-        _ => None,
-    }
-}
-
-fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
-    let items = value?.as_array()?;
-    Some(
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-    )
 }
 
 fn session_status_str(status: &SessionStatus) -> &'static str {

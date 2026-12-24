@@ -367,6 +367,7 @@ pub struct RetryExecutionStats {
 /// - `output_tokens` represents total output tokens including `reasoning_tokens`.
 /// - `total_tokens` equals `input_tokens + output_tokens`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
 pub struct NormalizedUsage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,

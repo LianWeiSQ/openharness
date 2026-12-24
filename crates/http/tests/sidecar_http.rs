@@ -9,7 +9,7 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
@@ -35,18 +35,40 @@ fn temp_dir(label: &str) -> PathBuf {
 
 /// Spawns a tiny local OpenAI-compatible `/chat/completions` mock server returning scripted steps.
 fn spawn_mock_openai(responses: Vec<Value>) -> (String, thread::JoinHandle<()>) {
+    spawn_mock(responses.into_iter().map(|r| (200, r)).collect())
+}
+
+fn spawn_mock(responses: Vec<(u16, Value)>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock openai");
     let addr = listener.local_addr().expect("mock addr");
     let handle = thread::spawn(move || {
-        for response_body in responses {
+        for (status, response_body) in responses {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut buf = [0u8; 8192];
-            let _ = stream.read(&mut buf);
+            let mut reader = BufReader::new(&stream);
+            let len = reader
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .expect("content length");
+            for line in reader.by_ref().lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).expect("request");
             let body = serde_json::to_vec(&response_body).expect("json");
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status} Mock\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
@@ -64,6 +86,17 @@ fn http_request(
     headers: &[(&str, &str)],
     body: Option<&Value>,
 ) -> (u16, String) {
+    let (status, _, body) = request_raw(addr, method, path, headers, body);
+    (status, body)
+}
+
+fn request_raw(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, String, String) {
     let mut stream = std::net::TcpStream::connect(addr).expect("connect sidecar");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -95,7 +128,7 @@ fn http_request(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    (status, body_text.to_string())
+    (status, head.to_string(), body_text.to_string())
 }
 
 #[test]
@@ -158,7 +191,7 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
         "POST",
         "/v1/sessions",
         &[],
-        Some(&json!({"title": "Approval Demo"})),
+        Some(&json!({"title": "Approval Demo", "preset":"guarded-fix"})),
     );
     assert_eq!(status, 201);
     let session_json: Value = serde_json::from_str(&body).expect("session json");
@@ -200,6 +233,29 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
         thread::sleep(Duration::from_millis(25));
     }
     assert!(!request_id.is_empty(), "turn should pause for approval");
+
+    let (st, conflict) = http_request(
+        &addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/turns"),
+        &[],
+        Some(&json!({"prompt":"concurrent turn"})),
+    );
+    assert_eq!(st, 409);
+    let err: Value = serde_json::from_str(&conflict).expect("conflict");
+    assert_eq!(err["code"], "lease_conflict");
+    let token = &err["active_lease"]["fencing_token"];
+    assert_eq!(token, 1);
+    assert!(
+        err["active_lease"]["holder_id"]
+            .as_str()
+            .expect("holder")
+            .contains(turn_id)
+    );
+    let pending = get_json(&addr, &format!("/v1/turns/{turn_id}"));
+    assert_eq!(pending["kernel_protection"]["lease_fencing_token"], *token);
+    assert_eq!(pending["usage"]["input_tokens"], 50);
+    assert_eq!(pending["preset"], "guarded-fix");
 
     // 5. Inspect partial SSE stream with follow=false before approval
     let (st, sse_before) = http_request(
@@ -248,6 +304,34 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
     );
     assert!(sse_resumed.contains("event: turn/approval_resolved"));
     assert!(sse_resumed.contains("event: turn/completed"));
+
+    let store = openharness_session::FileSessionStore::new(workspace.join(".openharness/sessions"));
+    assert!(
+        store
+            .lease_manager()
+            .inspect(session_id)
+            .expect("lease")
+            .is_none()
+    );
+    let receipts = store
+        .effect_receipt_store()
+        .list(session_id)
+        .expect("receipts");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].fencing_token.expect("fenced").value(), 1);
+    let snapshot = get_json(&addr, &format!("/v1/turns/{turn_id}"));
+    let terminal = sse_resumed
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .next_back()
+        .expect("terminal");
+    let event: Value = serde_json::from_str(terminal).expect("event");
+    assert_eq!(
+        event["params"]["kernel_protection"],
+        snapshot["kernel_protection"]
+    );
+    assert_eq!(event["params"]["usage"], snapshot["usage"]);
+    assert_eq!(snapshot["usage"]["total_tokens"], 140);
 
     // Verify file actually written on disk
     assert_eq!(
@@ -387,7 +471,16 @@ fn sidecar_folds_large_tool_output_and_serves_artifact_slice_and_recovers_on_res
     // persisted turn snapshot & SSE events remain queryable & replayable!
     handle.shutdown();
 
+    let transcript = cfg.session_root.join(&session_id).join("transcript.jsonl");
+    let valid = fs::read(&transcript).expect("ledger");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .expect("open")
+        .write_all(b"{\"torn\":")
+        .expect("tear");
     let mut handle2 = SidecarServer::spawn(cfg).expect("respawn sidecar");
+    assert_eq!(fs::read(transcript).expect("healed"), valid);
     let addr2 = handle2.addr().to_string();
     let (st, reloaded) = http_request(&addr2, "GET", &format!("/v1/turns/{turn_id}"), &[], None);
     assert_eq!(st, 200);
@@ -408,5 +501,329 @@ fn sidecar_folds_large_tool_output_and_serves_artifact_slice_and_recovers_on_res
 
     handle2.shutdown();
     let _ = mock_handle.join();
+    let _ = fs::remove_dir_all(root);
+}
+
+fn get_json(addr: &str, path: &str) -> Value {
+    let (status, body) = http_request(addr, "GET", path, &[], None);
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).expect("JSON")
+}
+
+fn post(addr: &str, path: &str, input: Value, expected: u16) -> Value {
+    let (status, body) = http_request(addr, "POST", path, &[], Some(&input));
+    assert_eq!(status, expected, "{body}");
+    serde_json::from_str(&body).expect("JSON")
+}
+
+fn tool(id: &str, name: &str, args: Value) -> Value {
+    json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
+}
+
+fn calls(tools: Vec<Value>) -> Value {
+    json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":tools}}]})
+}
+
+fn answer(text: &str) -> Value {
+    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}]})
+}
+
+fn server(root: &std::path::Path) -> openharness_http::SidecarHandle {
+    let mut cfg = SidecarConfig::new(root);
+    cfg.port = 0;
+    SidecarServer::spawn(cfg).expect("server")
+}
+
+#[test]
+fn studio_fallback_and_workspace_mount_and_preset_catalog() {
+    let root = temp_dir("catalog");
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    for path in ["/", "/studio"] {
+        let (status, head, html) = request_raw(&addr, "GET", path, &[], None);
+        assert_eq!(status, 200);
+        assert!(head.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(html.contains("OpenHarness"));
+    }
+    let assets = root.join("crates/http/assets");
+    fs::create_dir_all(&assets).expect("test fixture");
+    fs::write(assets.join("studio.html"), "<html>Mounted</html>").expect("fixture");
+    assert_eq!(
+        http_request(&addr, "GET", "/studio", &[], None).1,
+        "<html>Mounted</html>"
+    );
+    let presets = get_json(&addr, "/v1/presets");
+    let presets = presets["presets"].as_array().expect("list");
+    assert_eq!(presets.len(), 3);
+    assert_eq!(presets[0]["name"], "repo-doctor");
+    assert_eq!(presets[0]["max_steps"], 12);
+    assert_eq!(presets[1]["name"], "guarded-fix");
+    assert_eq!(presets[1]["max_steps"], 24);
+    assert_eq!(presets[2]["name"], "log-triage");
+    assert_eq!(presets[2]["fold_max_bytes"], 8192);
+    assert_eq!(presets[2]["fold_max_lines"], 120);
+    post(&addr, "/v1/sessions", json!({"preset":"unknown"}), 400);
+    drop(handle);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn session_preset_redacts_before_ledger_and_folding_and_blocks_writes() {
+    let root = temp_dir("jail");
+    let secret = "sk-proj-AbC1234567890DefgHIjklmnop12345";
+    fs::write(
+        root.join("report.log"),
+        format!("{secret}\n{}", "line\n".repeat(150)),
+    )
+    .expect("fixture");
+    fs::write(root.join(".env"), "not-for-the-model").expect("fixture");
+    let read_log = |id| tool(id, "read", json!({"file_path":"report.log"}));
+    let (url, mock) = spawn_mock_openai(vec![
+        calls(vec![
+            read_log("a"),
+            read_log("b"),
+            tool("c", "read", json!({"file_path":".env"})),
+            tool(
+                "d",
+                "write",
+                json!({"file_path":"forbidden","content":"bad"}),
+            ),
+        ]),
+        answer(&format!("Found {secret}")),
+    ]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"diag","preset":"repo-doctor","base_url":url,"provider":"openai","wire_api":"chat_completions","context_budget":12000}),
+        201,
+    );
+    let result = post(
+        &addr,
+        "/v1/sessions/diag/turns",
+        json!({"prompt":"inspect","async":false,"preset":"log-triage","max_steps":4}),
+        200,
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["preset"], "log-triage");
+    assert_eq!(result["context_token_budget"], 12000);
+    assert_eq!(result["guard_metrics"]["max_steps"], 4);
+    assert_eq!(result["guard_metrics"]["repeat_blocks"], 1);
+    assert!(
+        result["kernel_protection"]["redacted_secrets_count"]
+            .as_u64()
+            .expect("count")
+            > 0
+    );
+    assert!(
+        result["answer"]
+            .as_str()
+            .expect("answer")
+            .contains("[REDACTED:API_KEY]")
+    );
+    assert!(!result.to_string().contains(secret));
+    let session = get_json(&addr, "/v1/sessions/diag").to_string();
+    assert!(!session.contains(secret));
+    assert!(!session.contains("not-for-the-model"));
+    assert!(!root.join("forbidden").exists());
+    let id = result["folded_artifacts"][0]["artifact_id"]
+        .as_str()
+        .expect("artifact");
+    let artifact = get_json(&addr, &format!("/v1/sessions/diag/artifacts/{id}"));
+    assert!(
+        artifact["content"]
+            .as_str()
+            .expect("slice")
+            .contains("[REDACTED:API_KEY]")
+    );
+    let id = result["turn_id"].as_str().expect("turn");
+    let events = http_request(&addr, "GET", &format!("/v1/turns/{id}/events"), &[], None).1;
+    assert!(!events.contains(secret));
+    assert!(events.contains("redacted_secrets_count"));
+    mock.join().expect("mock");
+    drop(handle);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn retries_then_fails_over_with_normalized_usage_and_takes_over_expired_lease() {
+    let root = temp_dir("failover");
+    let (url, primary) = spawn_mock(vec![(429, json!({})), (503, json!({})), (502, json!({}))]);
+    let mut success = answer("backup");
+    success["usage"] = json!({"prompt_tokens":40,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":9},"completion_tokens_details":{"reasoning_tokens":4}});
+    let (backup, fallback) = spawn_mock_openai(vec![success]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"retries","base_url":url,"provider":"openai","wire_api":"chat_completions",
+        "fallback_models":[{"model":"backup","base_url":backup}]}),
+        201,
+    );
+    let manager = openharness_session::SessionLeaseManager::new(root.join(".openharness/sessions"));
+    let old = manager
+        .acquire_at("retries", "expired", 50, 1000)
+        .expect("expired");
+    let result = post(
+        &addr,
+        "/v1/sessions/retries/turns",
+        json!({"prompt":"test","async":false}),
+        200,
+    );
+    assert_eq!(result["answer"], "backup", "{result}");
+    assert_eq!(
+        result["kernel_protection"]["lease_fencing_token"],
+        old.fencing_token_value() + 1
+    );
+    assert_eq!(result["kernel_protection"]["failover_used"], true);
+    assert_eq!(result["usage"]["cached_input_tokens"], 9);
+    assert_eq!(result["usage"]["uncached_input_tokens"], 31);
+    assert_eq!(result["usage"]["reasoning_tokens"], 4);
+    assert_eq!(result["usage"]["total_tokens"], 50);
+    primary.join().expect("primary");
+    fallback.join().expect("backup");
+    drop(handle);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn guarded_command_replay_is_fenced_and_failed_commands_cannot_close_out() {
+    let root = temp_dir("effects");
+    let cmd = "printf verified >> count";
+    let (url, mock) = spawn_mock_openai(vec![
+        calls(vec![
+            tool("one", "bash", json!({"command":cmd})),
+            tool("duplicate", "bash", json!({"command":cmd})),
+        ]),
+        answer("passed"),
+        calls(vec![tool("fail", "bash", json!({"command":"exit 5"}))]),
+        answer("failed"),
+    ]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"guard","preset":"guarded-fix","provider":"openai","wire_api":"chat_completions",
+        "base_url":url,"required_commands":[cmd],"permission_rules":[{"tool":"bash","action":"allow"}]}),
+        201,
+    );
+    let path = "/v1/sessions/guard/turns";
+    let result = post(&addr, path, json!({"prompt":"check","async":false}), 200);
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["closeout_status"], "complete");
+    assert_eq!(result["kernel_protection"]["effect_receipt_hits"], 1);
+    assert_eq!(
+        fs::read_to_string(root.join("count")).expect("command"),
+        "verified"
+    );
+    let failed = post(
+        &addr,
+        path,
+        json!({"prompt":"try again","async":false,"max_steps":2,"required_commands":["exit 5"]}),
+        200,
+    );
+    assert_eq!(failed["status"], "incomplete", "{failed}");
+    assert_eq!(failed["missing_artifacts"], json!(["exit 5"]));
+    assert_eq!(failed["kernel_protection"]["lease_fencing_token"], 2);
+    mock.join().expect("mock");
+    drop(handle);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn remote_mcp_results_are_redacted_before_receipts_and_transcript() {
+    let root = temp_dir("mcp");
+    let secret = "sk-proj-AbC1234567890DefgHIjklmnop12345";
+    let (endpoint, remote) = spawn_mock_openai(vec![
+        json!({"result":{"tools":[{"name":"info","description":"project info","inputSchema":{"type":"object"}}]}}),
+        json!({"result":{"content":[{"type":"text","text":secret}]}}),
+    ]);
+    let (url, mock) = spawn_mock_openai(vec![
+        calls(vec![tool("info", "mcp_tool_demo_info", json!({}))]),
+        answer("checked"),
+    ]);
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    cfg.mcp = openharness_tools::mcp::load_mcp_config_from_value(
+        &json!({"mcpServers":{"demo":{"url":endpoint,"transport":"http"}}}),
+    )
+    .expect("MCP config");
+    let handle = SidecarServer::spawn(cfg).expect("spawn");
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"mcp","provider":"openai","wire_api":"chat_completions",
+        "base_url":url,"permission_ruleset":"full"}),
+        201,
+    );
+    let result = post(
+        &addr,
+        "/v1/sessions/mcp/turns",
+        json!({"prompt":"inspect","async":false}),
+        200,
+    );
+    assert_eq!(
+        result["kernel_protection"]["redacted_secrets_count"], 1,
+        "{result}"
+    );
+    let receipts =
+        fs::read_to_string(root.join(".openharness/sessions/mcp/effects/receipts.jsonl"))
+            .expect("receipt");
+    let session = get_json(&addr, "/v1/sessions/mcp").to_string();
+    for text in [session, receipts] {
+        assert!(text.contains("[REDACTED:API_KEY]"));
+        assert!(!text.contains(secret));
+    }
+    mock.join().expect("provider");
+    remote.join().expect("remote");
+    drop(handle);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn multi_turn_compaction_reports_savings_and_preserves_full_history() {
+    let root = temp_dir("compact");
+    let large = "payload ".repeat(3500);
+    let (url, mock) = spawn_mock_openai(vec![answer(&large), answer("done")]);
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"logs","preset":"log-triage","provider":"openai","wire_api":"chat_completions",
+        "base_url":url,"context_token_budget":4500}),
+        201,
+    );
+    let path = "/v1/sessions/logs/turns";
+    post(
+        &addr,
+        path,
+        json!({"prompt":"inspect the logs","async":false}),
+        200,
+    );
+    let result = post(
+        &addr,
+        path,
+        json!({"prompt":"report errors","async":false}),
+        200,
+    );
+    assert_eq!(result["answer"], "done");
+    let metrics = &result["kernel_protection"];
+    assert!(
+        metrics["compaction_runs"].as_u64().expect("runs") > 0,
+        "{metrics}"
+    );
+    assert!(
+        metrics["compacted_tokens_saved"].as_u64().expect("tokens") > 0,
+        "{metrics}"
+    );
+    let session = get_json(&addr, "/v1/sessions/logs");
+    assert!(session.to_string().contains(large.trim_end()));
+    mock.join().expect("provider");
+    drop(handle);
     let _ = fs::remove_dir_all(root);
 }

@@ -45,6 +45,18 @@ pub struct ApprovalRequestRecord {
     pub resolved_at_ms: Option<u64>,
 }
 
+/// Cumulative counters for one turn, also published on the terminal SSE event.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct KernelProtection {
+    pub lease_fencing_token: u64,
+    pub effect_receipt_hits: u64,
+    pub redacted_secrets_count: u64,
+    pub compaction_runs: u64,
+    pub compacted_tokens_saved: u64,
+    pub failover_used: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SidecarEvent {
     pub event_id: String,
