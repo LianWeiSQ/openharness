@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::ToolDefinition;
+use crate::{ToolDefinition, redaction::SecretRedactor, subprocess::SubprocessEnvPolicy};
 use openharness_protocol::{ToolConcurrency, ToolExecutionSchema, ToolExecutionScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -821,11 +821,11 @@ pub fn mcp_json_rpc(
         .text()
         .map_err(|error| format!("MCP response read failed: {error}"))?;
     if !status.is_success() {
-        return Err(format!(
+        return Err(SecretRedactor::new().redact_str(&format!(
             "HTTP {}: {}",
             status.as_u16(),
             summarize_mcp_http_error_body(&raw, &content_type)
-        ));
+        )));
     }
     let value = if content_type.contains("text/event-stream") {
         parse_sse_json_values(&raw)?
@@ -837,7 +837,8 @@ pub fn mcp_json_rpc(
             .map_err(|error| format!("MCP response was not JSON: {error}"))?
     };
     if let Some(error) = value.get("error") {
-        return Err(format!("MCP JSON-RPC error: {}", stable_json_dumps(error)));
+        return Err(SecretRedactor::new()
+            .redact_str(&format!("MCP JSON-RPC error: {}", stable_json_dumps(error))));
     }
     Ok(value.get("result").cloned().unwrap_or(value))
 }
@@ -875,7 +876,9 @@ impl StdioMcpSession {
         let mut command = ProcessCommand::new(program);
         command.args(args);
         command.current_dir(resolve_stdio_cwd(server, workspace));
-        command.envs(&server.environment);
+        SubprocessEnvPolicy::new()
+            .with_overrides(server.environment.clone())
+            .apply_to_command(&mut command);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
@@ -999,7 +1002,8 @@ impl StdioMcpSession {
                 continue;
             }
             if let Some(error) = value.get("error") {
-                return Err(format!("MCP JSON-RPC error: {}", stable_json_dumps(error)));
+                return Err(SecretRedactor::new()
+                    .redact_str(&format!("MCP JSON-RPC error: {}", stable_json_dumps(error))));
             }
             return Ok(value.get("result").cloned().unwrap_or(value));
         }
@@ -1012,7 +1016,8 @@ impl StdioMcpSession {
                 if trimmed.is_empty() {
                     String::new()
                 } else {
-                    format!("; stderr: {}", truncate_text(trimmed, 500))
+                    let redacted = SecretRedactor::new().redact_str(trimmed);
+                    format!("; stderr: {}", truncate_text(&redacted, 500))
                 }
             }
             Err(_) => String::new(),
@@ -1036,6 +1041,15 @@ impl StdioMcpSession {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for StdioMcpSession {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -1241,9 +1255,16 @@ pub fn normalize_tool_call_result(
     transport: Option<McpTransport>,
     result: &Value,
 ) -> RemoteMcpToolCallResult {
-    let (mut output, non_text_blocks) = render_tool_result_output(result);
+    let redactor = SecretRedactor::new();
+    let (raw_output, non_text_blocks) = render_tool_result_output(result);
+    let report = redactor.redact(&raw_output);
+    let mut output = report.redacted;
     let is_error = result.get("isError").is_some_and(legacy_truthy);
-    let metadata = build_result_metadata(descriptor, transport, is_error, &non_text_blocks);
+    let mut metadata = build_result_metadata(descriptor, transport, is_error, &non_text_blocks);
+    if report.count > 0 {
+        metadata.insert("redacted".to_string(), Value::Bool(true));
+        metadata.insert("redaction_count".to_string(), json!(report.count));
+    }
     let mut error = None;
     if is_error {
         error = Some(if output.is_empty() {
@@ -1434,8 +1455,21 @@ pub fn bridge_tool_output(
     descriptor: &RemoteMcpToolDescriptor,
     result: RemoteMcpToolCallResult,
 ) -> McpBridgeOutput {
+    let redactor = SecretRedactor::new();
     let title = result_title(&descriptor.server_name, &descriptor.original_name);
-    let mut metadata = result.metadata;
+    let output_report = redactor.redact(&result.output);
+    let mut extra_redactions = output_report.count;
+    let redacted_error = result.error.map(|error| {
+        let report = redactor.redact(&error);
+        extra_redactions += report.count;
+        report.redacted
+    });
+    let mut metadata = BTreeMap::new();
+    for (key, value) in result.metadata {
+        let (redacted_value, count) = redactor.redact_value(&value);
+        extra_redactions += count;
+        metadata.insert(key, redacted_value);
+    }
     metadata
         .entry("tool".to_string())
         .or_insert_with(|| Value::String(descriptor.dynamic_name.clone()));
@@ -1460,13 +1494,24 @@ pub fn bridge_tool_output(
     metadata
         .entry("mcp_non_text_blocks".to_string())
         .or_insert_with(|| json!([]));
+    if extra_redactions > 0 {
+        let prior = metadata
+            .get("redaction_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        metadata.insert("redacted".to_string(), Value::Bool(true));
+        metadata.insert(
+            "redaction_count".to_string(),
+            json!(prior.saturating_add(extra_redactions as u64)),
+        );
+    }
     McpBridgeOutput {
         title,
-        output: result.output,
+        output: output_report.redacted,
         metadata,
         truncated: false,
         attachments: Vec::new(),
-        error: result.error,
+        error: redacted_error,
     }
 }
 
@@ -1490,7 +1535,10 @@ pub fn sanitize_mcp_value(value: &Value, max_chars: usize) -> Value {
                 .map(|item| sanitize_mcp_value(item, max_chars))
                 .collect(),
         ),
-        Value::String(text) => Value::String(truncate_text(text, max_chars)),
+        Value::String(text) => {
+            let redacted = SecretRedactor::new().redact_str(text);
+            Value::String(truncate_text(&redacted, max_chars))
+        }
         _ => value.clone(),
     }
 }

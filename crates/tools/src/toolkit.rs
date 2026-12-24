@@ -1,6 +1,20 @@
 //! Workspace runtime, tool registry, built-in tools, and MCP bridge for OpenHarness.
 
+pub mod boundary;
 pub mod mcp;
+pub mod redaction;
+pub mod subprocess;
+
+pub use boundary::{BoundaryError, BoundaryErrorKind, WorkspaceBoundary, WorkspaceBoundaryConfig};
+pub use redaction::{
+    PLACEHOLDER_API_KEY, PLACEHOLDER_AWS_KEY, PLACEHOLDER_BEARER_TOKEN, PLACEHOLDER_GITHUB_TOKEN,
+    PLACEHOLDER_PRIVATE_KEY, PLACEHOLDER_URL_CREDENTIAL, RedactionReport, SecretRedactor,
+    redact_secrets, redact_secrets_with_report,
+};
+pub use subprocess::{
+    DEFAULT_SUBPROCESS_MAX_CAPTURE_BYTES, SubprocessEnvPolicy, SubprocessError, SubprocessOutput,
+    is_default_sensitive_env_var, run_command_bounded,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -205,6 +219,71 @@ const BINARY_EXTENSIONS: &[&str] = &[
 ];
 
 type ToolResultValue<T> = Result<T, String>;
+
+#[derive(Clone, Debug)]
+struct ToolExecError {
+    message: String,
+    error_kind: Option<&'static str>,
+    metadata: BTreeMap<String, Value>,
+}
+
+impl ToolExecError {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            error_kind: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+}
+
+impl From<String> for ToolExecError {
+    fn from(message: String) -> Self {
+        Self::plain(message)
+    }
+}
+
+impl From<BoundaryError> for ToolExecError {
+    fn from(error: BoundaryError) -> Self {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("boundary_path".to_string(), json!(error.requested_path));
+        Self {
+            message: error.message,
+            error_kind: Some(error.kind.as_code()),
+            metadata,
+        }
+    }
+}
+
+impl From<SubprocessError> for ToolExecError {
+    fn from(error: SubprocessError) -> Self {
+        let error_kind = error.error_kind();
+        let message = error.to_string();
+        let mut metadata = BTreeMap::new();
+        if let SubprocessError::TimedOut {
+            pid,
+            timeout_ms,
+            stdout,
+            stderr,
+        } = error
+        {
+            metadata.insert("timed_out".to_string(), json!(true));
+            metadata.insert("timeout_ms".to_string(), json!(timeout_ms));
+            metadata.insert("pid".to_string(), json!(pid));
+            let partial = format!("{stdout}{stderr}").trim().to_string();
+            if !partial.is_empty() {
+                metadata.insert("partial_output".to_string(), json!(partial));
+            }
+        }
+        Self {
+            message,
+            error_kind: Some(error_kind),
+            metadata,
+        }
+    }
+}
+
+type ToolExecResult<T> = Result<T, ToolExecError>;
 
 #[must_use]
 pub const fn crate_name() -> &'static str {
@@ -1343,6 +1422,8 @@ pub struct ToolContext {
     pub memory: BTreeMap<String, Value>,
     pub todos: Vec<TodoItem>,
     pub question_answers: Option<Vec<Vec<String>>>,
+    pub boundary_config: WorkspaceBoundaryConfig,
+    pub subprocess_env_policy: SubprocessEnvPolicy,
 }
 
 impl ToolContext {
@@ -1364,7 +1445,72 @@ impl ToolContext {
             memory: BTreeMap::new(),
             todos: Vec::new(),
             question_answers: None,
+            boundary_config: WorkspaceBoundaryConfig::default(),
+            subprocess_env_policy: SubprocessEnvPolicy::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_boundary_config(mut self, config: WorkspaceBoundaryConfig) -> Self {
+        self.boundary_config = config;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allowed_sensitive_patterns(
+        mut self,
+        patterns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.boundary_config
+            .allow_sensitive_patterns
+            .extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub fn with_subprocess_env_policy(mut self, policy: SubprocessEnvPolicy) -> Self {
+        self.subprocess_env_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allowed_env_vars(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.subprocess_env_policy
+            .allowlist
+            .extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub fn workspace_boundary(&self) -> WorkspaceBoundary {
+        let mut config = self.boundary_config.clone();
+        if let Some(extra) = self.agent_options.get("allow_sensitive_paths") {
+            match extra {
+                Value::Array(items) => {
+                    config.allow_sensitive_patterns.extend(
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(str::to_string),
+                    );
+                }
+                Value::String(raw) => {
+                    config.allow_sensitive_patterns.extend(
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(str::to_string),
+                    );
+                }
+                _ => {}
+            }
+        }
+        WorkspaceBoundary::with_config(&self.session_root, config)
     }
 
     #[must_use]
@@ -2076,16 +2222,41 @@ pub struct WorkspaceEntry {
 pub struct LocalWorkspaceRuntime {
     pub root: PathBuf,
     pub workspace_root: String,
+    pub boundary: WorkspaceBoundary,
+    pub env_policy: SubprocessEnvPolicy,
+    pub max_output_capture_bytes: usize,
 }
 
 impl LocalWorkspaceRuntime {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        let root = root_path(&root.into());
+        let boundary = WorkspaceBoundary::new(root.into());
+        let root = boundary.canonical_root().to_path_buf();
         Self {
             workspace_root: root.to_string_lossy().to_string(),
             root,
+            boundary,
+            env_policy: SubprocessEnvPolicy::default(),
+            max_output_capture_bytes: DEFAULT_SUBPROCESS_MAX_CAPTURE_BYTES,
         }
+    }
+
+    #[must_use]
+    pub fn with_boundary_config(mut self, config: WorkspaceBoundaryConfig) -> Self {
+        self.boundary = WorkspaceBoundary::with_config(&self.root, config);
+        self
+    }
+
+    #[must_use]
+    pub fn with_env_policy(mut self, policy: SubprocessEnvPolicy) -> Self {
+        self.env_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_output_capture_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_output_capture_bytes = max_bytes.max(1);
+        self
     }
 
     #[must_use]
@@ -2111,37 +2282,62 @@ impl LocalWorkspaceRuntime {
         default_to_root: bool,
     ) -> ToolResultValue<PathBuf> {
         match path {
-            Some(raw) => resolve_optional_path(&self.root, Some(raw)),
-            None if default_to_root => resolve_optional_path(&self.root, None),
+            Some(raw) => self
+                .boundary
+                .resolve_optional(Some(raw))
+                .map_err(|error| error.to_string()),
+            None if default_to_root => self
+                .boundary
+                .resolve_optional(None)
+                .map_err(|error| error.to_string()),
             None => Err("path is required".to_string()),
         }
     }
 
     pub fn resolve_file_path(&self, path: &str) -> ToolResultValue<PathBuf> {
-        resolve_path_in_root(&self.root, path)
+        self.boundary
+            .resolve_file(path)
+            .map_err(|error| error.to_string())
     }
 
     pub fn run_command(
         &self,
         command: &str,
         cwd: Option<&str>,
-        _timeout_ms: u64,
+        timeout_ms: u64,
     ) -> ToolResultValue<CommandResult> {
-        let resolved_cwd = self.resolve_path(cwd, true)?;
+        self.run_command_detailed(command, cwd, timeout_ms)
+            .map_err(|error| error.message)
+    }
+
+    fn run_command_detailed(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout_ms: u64,
+    ) -> ToolExecResult<CommandResult> {
+        let resolved_cwd = match cwd {
+            Some(raw) => self.boundary.resolve(raw)?,
+            None => self.boundary.canonical_root().to_path_buf(),
+        };
         if !resolved_cwd.is_dir() {
-            return Err(format!(
+            return Err(ToolExecError::plain(format!(
                 "working directory no longer exists or is not a directory: {}",
                 path_to_string(&resolved_cwd)
-            ));
+            )));
         }
-        let output = shell_command(command)
-            .current_dir(&resolved_cwd)
-            .output()
-            .map_err(|error| format!("failed to run command: {error}"))?;
+        let mut child_command = shell_command(command);
+        child_command.current_dir(&resolved_cwd);
+        self.env_policy.apply_to_command(&mut child_command);
+        let output = run_command_bounded(
+            &mut child_command,
+            Duration::from_millis(timeout_ms.max(1)),
+            self.max_output_capture_bytes,
+        )?;
         Ok(CommandResult {
-            returncode: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            returncode: output.returncode,
+            stdout: output.stdout,
+            stderr: output.stderr,
             cwd: path_to_string(&resolved_cwd),
         })
     }
@@ -2171,7 +2367,7 @@ impl LocalWorkspaceRuntime {
 
     pub fn glob(&self, base_path: Option<&str>, pattern: &str) -> ToolResultValue<Vec<PathBuf>> {
         let base = self.resolve_path(base_path, true)?;
-        let mut matches = glob_paths(&self.root, &base, pattern)?;
+        let mut matches = glob_paths(&self.boundary, &base, pattern)?;
         matches.sort_by(|left, right| {
             path_mtime(right)
                 .total_cmp(&path_mtime(left))
@@ -2188,7 +2384,7 @@ impl LocalWorkspaceRuntime {
         include_glob: Option<&str>,
     ) -> ToolResultValue<Vec<GrepMatch>> {
         let base = self.resolve_path(base_path, true)?;
-        grep_paths(&self.root, &base, pattern, include_glob)
+        grep_paths(&self.boundary, &base, pattern, include_glob)
     }
 
     pub fn ls(
@@ -2198,7 +2394,7 @@ impl LocalWorkspaceRuntime {
     ) -> ToolResultValue<Vec<WorkspaceEntry>> {
         let base = self.resolve_path(base_path, true)?;
         let mut entries = Vec::new();
-        for path in walk_paths(&base)? {
+        for path in walk_paths(&self.boundary, &base)? {
             if path == base {
                 continue;
             }
@@ -2448,15 +2644,31 @@ impl Toolkit {
         ctx.call_id = call_id.to_string();
         match execute_builtin(name, input, ctx) {
             Ok(output) => self.finish_tool_result(tool, call_id, output, governance_metadata, ctx),
-            Err(error) => ToolResult {
-                call_id: call_id.to_string(),
-                output: String::new(),
-                error: Some(error),
-                metadata: governance_metadata
-                    .into_iter()
-                    .chain([("tool".to_string(), json!(tool.id))])
-                    .collect(),
-            },
+            Err(error) => {
+                let redactor = SecretRedactor::new();
+                let message_report = redactor.redact(&error.message);
+                let mut total_redactions = message_report.count;
+                let mut metadata = governance_metadata;
+                metadata.insert("tool".to_string(), json!(tool.id));
+                if let Some(error_kind) = error.error_kind {
+                    metadata.insert("error_kind".to_string(), json!(error_kind));
+                }
+                for (key, value) in error.metadata {
+                    let (redacted_value, count) = redactor.redact_value(&value);
+                    total_redactions += count;
+                    metadata.insert(key, redacted_value);
+                }
+                if total_redactions > 0 {
+                    metadata.insert("redacted".to_string(), json!(true));
+                    metadata.insert("redaction_count".to_string(), json!(total_redactions));
+                }
+                ToolResult {
+                    call_id: call_id.to_string(),
+                    output: String::new(),
+                    error: Some(message_report.redacted),
+                    metadata,
+                }
+            }
         }
     }
 
@@ -2505,13 +2717,33 @@ impl Toolkit {
         governance_metadata: BTreeMap<String, Value>,
         ctx: &ToolContext,
     ) -> ToolResult {
+        let redactor = SecretRedactor::new();
+        let output_report = redactor.redact(&output.output);
+        let mut total_redactions = output_report.count;
+        let redacted_full_output = output_report.redacted;
+        let redacted_error = output.error.map(|error| {
+            let report = redactor.redact(&error);
+            total_redactions += report.count;
+            report.redacted
+        });
+        let redacted_title = {
+            let report = redactor.redact(&output.title);
+            total_redactions += report.count;
+            report.redacted
+        };
+
         let truncated_output = truncate_output(
-            &output.output,
+            &redacted_full_output,
             Some(self.max_output_lines),
             Some(self.max_output_bytes),
         );
         let output_truncated = truncated_output.truncated;
-        let mut metadata = output.metadata;
+        let mut metadata = BTreeMap::new();
+        for (key, value) in output.metadata {
+            let (redacted_value, count) = redactor.redact_value(&value);
+            total_redactions += count;
+            metadata.insert(key, redacted_value);
+        }
         for (key, value) in governance_metadata {
             metadata.entry(key).or_insert(value);
         }
@@ -2520,7 +2752,7 @@ impl Toolkit {
             .or_insert_with(|| json!(tool.id));
         metadata
             .entry("title".to_string())
-            .or_insert_with(|| json!(output.title));
+            .or_insert_with(|| json!(redacted_title));
         metadata.insert(
             "truncated".to_string(),
             json!(output.truncated || output_truncated),
@@ -2534,10 +2766,14 @@ impl Toolkit {
             "original_bytes".to_string(),
             json!(truncated_output.original_bytes),
         );
+        if total_redactions > 0 {
+            metadata.insert("redacted".to_string(), json!(true));
+            metadata.insert("redaction_count".to_string(), json!(total_redactions));
+        }
 
         let mut output_text = truncated_output.content;
         if output_truncated {
-            match write_truncated_output(&ctx.session_root, call_id, &output.output) {
+            match write_truncated_output(&ctx.session_root, call_id, &redacted_full_output) {
                 Ok(path) => {
                     metadata.insert("output_path".to_string(), json!(path_to_string(&path)));
                 }
@@ -2550,7 +2786,7 @@ impl Toolkit {
         ToolResult {
             call_id: call_id.to_string(),
             output: output_text,
-            error: output.error,
+            error: redacted_error,
             metadata,
         }
     }
@@ -3092,44 +3328,27 @@ pub fn ensure_within_root(
     root: impl AsRef<Path>,
     target: impl AsRef<Path>,
 ) -> ToolResultValue<PathBuf> {
-    let root_raw = root.as_ref();
-    let target_raw = target.as_ref();
-    let root_resolved = root_raw
-        .canonicalize()
-        .unwrap_or_else(|_| normalize_path(root_raw));
-    let target_joined = if target_raw.is_absolute() {
-        target_raw.to_path_buf()
-    } else {
-        root_resolved.join(target_raw)
-    };
-    let target_resolved = target_joined
-        .canonicalize()
-        .unwrap_or_else(|_| normalize_path(&target_joined));
-    if target_resolved == root_resolved || target_resolved.starts_with(&root_resolved) {
-        Ok(target_resolved)
-    } else {
-        Err(format!(
-            "Path escapes session root: {}",
-            target_raw.display()
-        ))
-    }
+    WorkspaceBoundary::new(root)
+        .resolve(target)
+        .map_err(|error| error.to_string())
 }
 
 pub fn resolve_path_in_root(root: impl AsRef<Path>, path: &str) -> ToolResultValue<PathBuf> {
-    ensure_within_root(root, Path::new(path))
+    WorkspaceBoundary::new(root)
+        .resolve_file(path)
+        .map_err(|error| error.to_string())
 }
 
 pub fn resolve_optional_path(
     root: impl AsRef<Path>,
     path: Option<&str>,
 ) -> ToolResultValue<PathBuf> {
-    match path {
-        Some(raw) => ensure_within_root(root, Path::new(raw)),
-        None => ensure_within_root(&root, root.as_ref()),
-    }
+    WorkspaceBoundary::new(root)
+        .resolve_optional(path)
+        .map_err(|error| error.to_string())
 }
 
-fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     match name {
         "read" => read_tool(input, ctx),
         READ_ARTIFACT_TOOL_ID => read_artifact_tool(input, ctx),
@@ -3139,25 +3358,29 @@ fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolResul
         "grep" => grep_tool(input, ctx),
         "ls" => ls_tool(input, ctx),
         "bash" => bash_tool(input, ctx),
-        WEB_FETCH_TOOL_ID => web_fetch_tool(input),
+        WEB_FETCH_TOOL_ID => web_fetch_tool(input).map_err(ToolExecError::from),
         "code_search" => code_search_tool(input, ctx),
-        "memory_read" => memory_read_tool(input, ctx),
-        "memory_write" => memory_write_tool(input, ctx),
-        "todowrite" => todo_write_tool(input, ctx),
-        "todoread" => todo_read_tool(input, ctx),
-        "question" => question_tool(input, ctx),
-        _ => Err(format!("No Rust builtin implementation for tool: {name}")),
+        "memory_read" => memory_read_tool(input, ctx).map_err(ToolExecError::from),
+        "memory_write" => memory_write_tool(input, ctx).map_err(ToolExecError::from),
+        "todowrite" => todo_write_tool(input, ctx).map_err(ToolExecError::from),
+        "todoread" => todo_read_tool(input, ctx).map_err(ToolExecError::from),
+        "question" => question_tool(input, ctx).map_err(ToolExecError::from),
+        _ => Err(ToolExecError::plain(format!(
+            "No Rust builtin implementation for tool: {name}"
+        ))),
     }
 }
 
-fn read_artifact_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn read_artifact_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let artifact_id = string_arg(&input, "artifact_id")?;
     if artifact_id.is_empty()
         || artifact_id.contains('/')
         || artifact_id.contains('\\')
         || artifact_id.contains("..")
     {
-        return Err(format!("Invalid artifact_id: {artifact_id}"));
+        return Err(ToolExecError::plain(format!(
+            "Invalid artifact_id: {artifact_id}"
+        )));
     }
     let offset = usize_arg(&input, "offset", 0)?;
     let limit = usize_arg(&input, "limit", 120)?.clamp(1, 2000);
@@ -3171,9 +3394,12 @@ fn read_artifact_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<To
                 .join(".openharness")
                 .join("artifacts")
         });
-    let target = artifacts_dir.join(format!("{artifact_id}.txt"));
+    let artifact_boundary = WorkspaceBoundary::new(&artifacts_dir);
+    let target = artifact_boundary.resolve(format!("{artifact_id}.txt"))?;
     if !target.exists() {
-        return Err(format!("Artifact not found: {artifact_id}"));
+        return Err(ToolExecError::plain(format!(
+            "Artifact not found: {artifact_id}"
+        )));
     }
     let text = read_text_checked(&target)?;
     let lines: Vec<&str> = text.lines().collect();
@@ -3215,20 +3441,24 @@ fn read_artifact_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<To
     Ok(output)
 }
 
-fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let file_path = string_arg(&input, "file_path")?;
     let offset = usize_arg(&input, "offset", 0)?;
     let limit = usize_arg(&input, "limit", DEFAULT_READ_LIMIT)?;
-    let root = normalize_path(&ctx.session_root);
-    let target = resolve_path_in_root(&root, &file_path)?;
+    let boundary = ctx.workspace_boundary();
+    let root = boundary.canonical_root().to_path_buf();
+    let target = boundary.resolve_file(&file_path)?;
     if !target.exists() {
-        return Err(format!("File not found: {}", target.display()));
+        return Err(ToolExecError::plain(format!(
+            "File not found: {}",
+            target.display()
+        )));
     }
     if target.is_dir() {
-        return Err(format!(
+        return Err(ToolExecError::plain(format!(
             "Path is a directory, not a file: {}",
             target.display()
-        ));
+        )));
     }
     let text = read_text_checked(&target)?;
     let formatted = format_read_output_from_text(&text, offset, limit);
@@ -3265,11 +3495,12 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput>
     Ok(output)
 }
 
-fn write_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn write_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let file_path = string_arg(&input, "file_path")?;
     let content = string_arg(&input, "content")?;
-    let root = normalize_path(&ctx.session_root);
-    let target = resolve_path_in_root(&root, &file_path)?;
+    let boundary = ctx.workspace_boundary();
+    let root = boundary.canonical_root().to_path_buf();
+    let target = boundary.resolve_file(&file_path)?;
     let existed = target.exists();
     require_existing_file_was_read(ctx, &target, "writing")?;
     write_text(&target, &content)?;
@@ -3289,42 +3520,47 @@ fn write_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput
     Ok(output)
 }
 
-fn edit_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn edit_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let file_path = string_arg(&input, "file_path")?;
     let old_string = string_arg(&input, "old_string")?;
     let new_string = string_arg(&input, "new_string")?;
     let replace_all = bool_arg(&input, "replace_all", false)?;
-    let root = normalize_path(&ctx.session_root);
-    let target = resolve_path_in_root(&root, &file_path)?;
+    let boundary = ctx.workspace_boundary();
+    let root = boundary.canonical_root().to_path_buf();
+    let target = boundary.resolve_file(&file_path)?;
     require_existing_file_was_read(ctx, &target, "editing")?;
 
     if old_string.is_empty() {
         write_text(&target, &new_string)?;
         ctx.remember_read(&target);
-        return edited_output(&root, &target, replace_all);
+        return Ok(edited_output(&root, &target, replace_all)?);
     }
     if !target.exists() {
-        return Err(format!("File not found: {}", target.display()));
+        return Err(ToolExecError::plain(format!(
+            "File not found: {}",
+            target.display()
+        )));
     }
     if target.is_dir() {
-        return Err(format!(
+        return Err(ToolExecError::plain(format!(
             "Path is a directory, not a file: {}",
             target.display()
-        ));
+        )));
     }
     let text = fs::read_to_string(&target).map_err(io_error)?;
     let new_text = replace_text(&text, &old_string, &new_string, replace_all)?;
     write_text(&target, &new_text)?;
     ctx.remember_read(&target);
-    edited_output(&root, &target, replace_all)
+    Ok(edited_output(&root, &target, replace_all)?)
 }
 
-fn glob_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn glob_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let pattern = string_arg(&input, "pattern")?;
     let path = optional_string_arg(&input, "path")?;
-    let root = normalize_path(&ctx.session_root);
-    let base = resolve_optional_path(&root, path.as_deref())?;
-    let mut matches = glob_paths(&root, &base, &pattern)?;
+    let boundary = ctx.workspace_boundary();
+    let root = boundary.canonical_root().to_path_buf();
+    let base = boundary.resolve_optional(path.as_deref())?;
+    let mut matches = glob_paths(&boundary, &base, &pattern)?;
     let truncated = matches.len() > GLOB_LIMIT;
     matches.sort_by(|left, right| {
         path_mtime(right)
@@ -3356,14 +3592,14 @@ fn glob_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput>
     Ok(output)
 }
 
-fn grep_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn grep_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let pattern = string_arg(&input, "pattern")?;
     let path = optional_string_arg(&input, "path")?;
     let include_glob =
         optional_string_arg(&input, "include")?.or(optional_string_arg(&input, "glob")?);
-    let root = normalize_path(&ctx.session_root);
-    let base = resolve_optional_path(&root, path.as_deref())?;
-    let mut matches = grep_paths(&root, &base, &pattern, include_glob.as_deref())?;
+    let boundary = ctx.workspace_boundary();
+    let base = boundary.resolve_optional(path.as_deref())?;
+    let mut matches = grep_paths(&boundary, &base, &pattern, include_glob.as_deref())?;
     matches.sort_by(|left, right| {
         right
             .mtime
@@ -3386,16 +3622,17 @@ fn grep_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput>
     Ok(output)
 }
 
-fn ls_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn ls_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let path = optional_string_arg(&input, "path")?;
     let mut ignore = SOURCE_ONLY_SCAN_IGNORE
         .iter()
         .map(|item| (*item).to_string())
         .collect::<Vec<_>>();
     ignore.extend(string_list_arg(&input, "ignore")?);
-    let root = normalize_path(&ctx.session_root);
-    let base = resolve_optional_path(&root, path.as_deref())?;
-    let (tree, count, truncated) = collect_ls_tree(&base, &ignore)?;
+    let boundary = ctx.workspace_boundary();
+    let root = boundary.canonical_root().to_path_buf();
+    let base = boundary.resolve_optional(path.as_deref())?;
+    let (tree, count, truncated) = collect_ls_tree(&boundary, &base, &ignore)?;
     let output_text = render_ls_tree(&format!("{}/", base.display()), &tree, truncated);
     let mut output = ToolOutput::new(display_path(&root, &base), output_text);
     output.metadata.insert("count".to_string(), json!(count));
@@ -3404,7 +3641,7 @@ fn ls_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
     Ok(output)
 }
 
-fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let command = string_arg(&input, "command")?;
     let timeout = u64_arg(&input, "timeout", 120_000)?;
     let workdir = optional_string_arg(&input, "workdir")?;
@@ -3412,12 +3649,14 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput>
     if !benchmark_mode_allows_shell_command(ctx)
         && let Some(blocked) = blocked_command(&command)
     {
-        return Err(format!(
+        return Err(ToolExecError::plain(format!(
             "{blocked} command is disabled for security reasons"
-        ));
+        )));
     }
-    let runtime = LocalWorkspaceRuntime::new(&ctx.session_root);
-    let command_result = runtime.run_command(&command, workdir.as_deref(), timeout)?;
+    let runtime = LocalWorkspaceRuntime::new(&ctx.session_root)
+        .with_boundary_config(ctx.boundary_config.clone())
+        .with_env_policy(ctx.subprocess_env_policy.clone());
+    let command_result = runtime.run_command_detailed(&command, workdir.as_deref(), timeout)?;
     let combined = format!("{}{}", command_result.stdout, command_result.stderr)
         .trim()
         .to_string();
@@ -3511,15 +3750,16 @@ fn web_fetch_tool(input: Value) -> ToolResultValue<ToolOutput> {
     Ok(output)
 }
 
-fn code_search_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
+fn code_search_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let query = string_arg(&input, "query")?;
     let glob = string_arg_or(&input, "glob", "*")?;
     let path = optional_string_arg(&input, "path")?;
-    let root = normalize_path(&ctx.session_root);
-    let base = resolve_optional_path(&root, path.as_deref())?;
+    let boundary = ctx.workspace_boundary();
+    let root = boundary.canonical_root().to_path_buf();
+    let base = boundary.resolve_optional(path.as_deref())?;
     let mut hits = Vec::new();
     let mut preview_hits = Vec::new();
-    for file_path in walk_files(&base)? {
+    for file_path in walk_files(&boundary, &base)? {
         let name = file_path
             .file_name()
             .and_then(OsStr::to_str)
@@ -3531,7 +3771,10 @@ fn code_search_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<Tool
         if !matches_glob(&glob, &relative, name) {
             continue;
         }
-        let content = match fs::read_to_string(&file_path) {
+        let Ok(resolved) = boundary.resolve_file(&file_path) else {
+            continue;
+        };
+        let content = match fs::read_to_string(&resolved) {
             Ok(content) => content,
             Err(_) => continue,
         };
@@ -3540,17 +3783,17 @@ fn code_search_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<Tool
                 continue;
             }
             let clipped = clip_chars(line, CODE_SEARCH_MAX_LINE_CHARS);
-            let hit = format!("{}:{}:{clipped}", file_path.display(), index + 1);
+            let hit = format!("{}:{}:{clipped}", resolved.display(), index + 1);
             hits.push(hit.clone());
             if preview_hits.len() < CODE_SEARCH_MAX_PREVIEW_HITS {
                 preview_hits.push(hit);
             }
             if hits.len() >= CODE_SEARCH_MAX_HITS {
-                return code_search_output(&root, &base, hits, preview_hits, true);
+                return Ok(code_search_output(&root, &base, hits, preview_hits, true)?);
             }
         }
     }
-    code_search_output(&root, &base, hits, preview_hits, false)
+    Ok(code_search_output(&root, &base, hits, preview_hits, false)?)
 }
 
 fn memory_read_tool(input: Value, ctx: &mut ToolContext) -> ToolResultValue<ToolOutput> {
@@ -3819,26 +4062,35 @@ fn edited_output(root: &Path, target: &Path, replace_all: bool) -> ToolResultVal
     Ok(output)
 }
 
-fn walk_paths(base: &Path) -> ToolResultValue<Vec<PathBuf>> {
+fn walk_paths(boundary: &WorkspaceBoundary, base: &Path) -> ToolResultValue<Vec<PathBuf>> {
     let ignore = SOURCE_ONLY_SCAN_IGNORE
         .iter()
         .map(|item| (*item).to_string())
         .collect::<Vec<_>>();
-    walk_paths_inner(base, base, &ignore)
+    let mut visited_dirs = BTreeSet::new();
+    walk_paths_inner(boundary, base, base, &ignore, &mut visited_dirs)
 }
 
 fn walk_paths_inner(
+    boundary: &WorkspaceBoundary,
     base: &Path,
     current: &Path,
     ignore: &[String],
+    visited_dirs: &mut BTreeSet<PathBuf>,
 ) -> ToolResultValue<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    if !current.exists() {
+    let Ok(resolved_current) = boundary.resolve(current) else {
+        return Ok(paths);
+    };
+    if !resolved_current.exists() {
         return Ok(paths);
     }
     paths.push(current.to_path_buf());
-    if current.is_dir() {
-        let mut entries = fs::read_dir(current)
+    if resolved_current.is_dir() {
+        if !visited_dirs.insert(resolved_current.clone()) {
+            return Ok(paths);
+        }
+        let mut entries = fs::read_dir(&resolved_current)
             .map_err(io_error)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
@@ -3853,33 +4105,46 @@ fn walk_paths_inner(
             if should_ignore(&relative, name, ignore) {
                 continue;
             }
-            if path.is_dir() {
-                paths.extend(walk_paths_inner(base, &path, ignore)?);
+            let Ok(resolved_entry) = boundary.resolve(&path) else {
+                continue;
+            };
+            if resolved_entry.is_dir() {
+                paths.extend(walk_paths_inner(
+                    boundary,
+                    base,
+                    &path,
+                    ignore,
+                    visited_dirs,
+                )?);
             } else {
-                paths.push(path);
+                paths.push(resolved_entry);
             }
         }
     }
     Ok(paths)
 }
 
-fn walk_files(base: &Path) -> ToolResultValue<Vec<PathBuf>> {
-    Ok(walk_paths(base)?
+fn walk_files(boundary: &WorkspaceBoundary, base: &Path) -> ToolResultValue<Vec<PathBuf>> {
+    Ok(walk_paths(boundary, base)?
         .into_iter()
         .filter(|path| path.is_file())
         .collect())
 }
 
-fn glob_paths(root: &Path, base: &Path, pattern: &str) -> ToolResultValue<Vec<PathBuf>> {
+fn glob_paths(
+    boundary: &WorkspaceBoundary,
+    base: &Path,
+    pattern: &str,
+) -> ToolResultValue<Vec<PathBuf>> {
     let mut matches = BTreeSet::new();
-    for path in walk_paths(base)? {
+    for path in walk_paths(boundary, base)? {
         let relative = path
             .strip_prefix(base)
             .map(path_to_string)
             .unwrap_or_else(|_| path_to_string(&path));
         let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
         if matches_glob(pattern, &relative, name)
-            && let Ok(resolved) = ensure_within_root(root, &path)
+            && let Ok(resolved) = boundary.resolve(&path)
         {
             matches.insert(resolved);
         }
@@ -3896,7 +4161,7 @@ pub struct GrepMatch {
 }
 
 fn grep_paths(
-    root: &Path,
+    boundary: &WorkspaceBoundary,
     base: &Path,
     pattern: &str,
     include_glob: Option<&str>,
@@ -3904,7 +4169,7 @@ fn grep_paths(
     let regex = Regex::new(pattern).map_err(|error| error.to_string())?;
     let include = include_glob.unwrap_or("*");
     let mut matches = Vec::new();
-    for file_path in walk_files(base)? {
+    for file_path in walk_files(boundary, base)? {
         let name = file_path
             .file_name()
             .and_then(OsStr::to_str)
@@ -3916,7 +4181,7 @@ fn grep_paths(
         if !matches_glob(include, &relative, name) {
             continue;
         }
-        let Ok(resolved) = ensure_within_root(root, &file_path) else {
+        let Ok(resolved) = boundary.resolve_file(&file_path) else {
             continue;
         };
         let content = match fs::read_to_string(&resolved) {
@@ -3972,7 +4237,11 @@ struct LsNode {
     files: Vec<String>,
 }
 
-fn collect_ls_tree(base: &Path, ignore: &[String]) -> ToolResultValue<(LsNode, usize, bool)> {
+fn collect_ls_tree(
+    boundary: &WorkspaceBoundary,
+    base: &Path,
+    ignore: &[String],
+) -> ToolResultValue<(LsNode, usize, bool)> {
     let mut root = LsNode::default();
     if base.is_file() {
         root.files.push(
@@ -3985,29 +4254,38 @@ fn collect_ls_tree(base: &Path, ignore: &[String]) -> ToolResultValue<(LsNode, u
     }
     let mut file_count = 0usize;
     let mut truncated = false;
+    let mut visited_dirs = BTreeSet::new();
     collect_ls_tree_inner(
+        boundary,
         base,
         base,
         ignore,
         &mut root,
         &mut file_count,
         &mut truncated,
+        &mut visited_dirs,
     )?;
     Ok((root, file_count, truncated))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ls_tree_inner(
+    boundary: &WorkspaceBoundary,
     base: &Path,
     dir: &Path,
     ignore: &[String],
     node: &mut LsNode,
     file_count: &mut usize,
     truncated: &mut bool,
+    visited_dirs: &mut BTreeSet<PathBuf>,
 ) -> ToolResultValue<()> {
-    if *truncated || !dir.is_dir() {
+    let Ok(resolved_dir) = boundary.resolve(dir) else {
+        return Ok(());
+    };
+    if *truncated || !resolved_dir.is_dir() || !visited_dirs.insert(resolved_dir.clone()) {
         return Ok(());
     }
-    let mut entries = fs::read_dir(dir)
+    let mut entries = fs::read_dir(&resolved_dir)
         .map_err(io_error)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -4022,8 +4300,20 @@ fn collect_ls_tree_inner(
         if should_ignore(&relative, name, ignore) {
             continue;
         }
+        if boundary.resolve(path).is_err() {
+            continue;
+        }
         let child = node.dirs.entry(name.to_string()).or_default();
-        collect_ls_tree_inner(base, path, ignore, child, file_count, truncated)?;
+        collect_ls_tree_inner(
+            boundary,
+            base,
+            path,
+            ignore,
+            child,
+            file_count,
+            truncated,
+            visited_dirs,
+        )?;
         if *truncated {
             return Ok(());
         }
@@ -4035,6 +4325,9 @@ fn collect_ls_tree_inner(
             .unwrap_or_default();
         let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
         if should_ignore(&relative, name, ignore) {
+            continue;
+        }
+        if boundary.resolve(&path).is_err() {
             continue;
         }
         node.files.push(name.to_string());
