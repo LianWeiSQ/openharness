@@ -33,6 +33,7 @@ from openharness import (  # noqa: E402
     BUILTIN_PRESETS,
     OpenHarnessClient,
     OpenHarnessError,
+    normalize_experience_config,
     parse_sse_lines,
     resolve_preset,
 )
@@ -267,6 +268,149 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer sec_123")
         self.assertEqual(headers["X-OpenHarness-Token"], "sec_123")
         self.assertEqual(headers["Last-Event-ID"], "4")
+
+    def test_experience_ablation_normalization_and_validation(self) -> None:
+        self.assertIsNone(normalize_experience_config(None))
+        cfg = normalize_experience_config(
+            {
+                "enabled": True,
+                "store_path": ".openharness/experiences.jsonl",
+                "min_similarity_threshold": 0.65,
+                "top_k": 2,
+                "max_chars_per_item": 180,
+                "placement": "user_tail_guarded",
+                "include_guardrail": True,
+                "unused_none": None,
+            }
+        )
+        assert cfg is not None
+        self.assertEqual(cfg["min_similarity_threshold"], 0.65)
+        self.assertEqual(cfg["placement"], "user_tail_guarded")
+        self.assertNotIn("unused_none", cfg)
+
+        with self.assertRaises(ValueError):
+            normalize_experience_config({"placement": "invalid_spot"})
+
+    def test_experience_and_trace_id_passthrough_and_404_fallback(self) -> None:
+        captured: list[tuple[str, str, dict[str, Any]]] = []
+        state = {"experiences_404": False}
+
+        class _MockSidecar(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/experiences":
+                    if state["experiences_404"]:
+                        body = json.dumps({"error": "not found", "code": "endpoint_not_found"}).encode()
+                        self.send_response(404)
+                    else:
+                        body = json.dumps(
+                            {
+                                "experiences": [
+                                    {
+                                        "exp_id": "exp_git_01",
+                                        "source_trace_ids": ["tr_abc123"],
+                                        "strategy": "Check symlink canonical root before patch.",
+                                    }
+                                ]
+                            }
+                        ).encode()
+                        self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/v1/turns/t_exp/events"):
+                    sse = (
+                        'id: 1\nevent: turn/completed\n'
+                        'data: {"sequence":1,"method":"turn/completed","params":{"status":"completed"}}\n\n'
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                if self.path == "/v1/turns/t_exp":
+                    body = json.dumps(
+                        {
+                            "turn_id": "t_exp",
+                            "session_id": "s_exp",
+                            "status": "completed",
+                            "answer": "ok",
+                            "kernel_protection": {
+                                "recalled_experiences": [
+                                    {
+                                        "exp_id": "exp_git_01",
+                                        "similarity": 0.84,
+                                        "source_trace_ids": ["tr_abc123"],
+                                    }
+                                ]
+                            },
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                captured.append((self.command, self.path, payload))
+                if self.path == "/v1/sessions":
+                    resp = {"session_id": "s_exp", "status": "idle"}
+                    code = 201
+                else:
+                    resp = {"turn_id": "t_exp", "session_id": "s_exp", "status": "queued"}
+                    code = 202
+                body = json.dumps(resp).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _ThreadingTCPServer(("127.0.0.1", 0), _MockSidecar)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            client = OpenHarnessClient(f"http://127.0.0.1:{srv.server_address[1]}")
+            items = client.list_experiences()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["exp_id"], "exp_git_01")
+
+            state["experiences_404"] = True
+            self.assertEqual(client.list_experiences(), [])
+
+            exp_cfg = {
+                "enabled": True,
+                "store_path": ".openharness/experiences.jsonl",
+                "min_similarity_threshold": 0.60,
+                "top_k": 1,
+                "max_chars_per_item": 200,
+                "placement": "system_head",
+                "include_guardrail": False,
+            }
+            snap = client.run_with_approval(
+                "Diagnose failure",
+                preset="repo-doctor",
+                experience=exp_cfg,
+                trace_id="trace_eval_42",
+            )
+            self.assertEqual(snap["status"], "completed")
+            self.assertEqual(len(captured), 2)
+            sess_body = captured[0][2]
+            turn_body = captured[1][2]
+            self.assertEqual(sess_body["trace_id"], "trace_eval_42")
+            self.assertEqual(sess_body["experience"], exp_cfg)
+            self.assertEqual(turn_body["trace_id"], "trace_eval_42")
+            self.assertEqual(turn_body["experience"], exp_cfg)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):

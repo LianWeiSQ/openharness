@@ -22,6 +22,41 @@
 export type PresetId = "repo-doctor" | "guarded-fix" | "log-triage" | (string & {});
 export type PermissionRuleset = "plan_only" | "readonly" | "full" | "none";
 export type TaskComplexity = "quick" | "inspection" | "engineering" | "multi_file" | "benchmark";
+export type ExperiencePlacement = "user_tail_guarded" | "system_head";
+
+export interface ExperienceConfig {
+  enabled?: boolean;
+  store_path?: string;
+  min_similarity_threshold?: number;
+  top_k?: number;
+  max_chars_per_item?: number;
+  placement?: ExperiencePlacement;
+  include_guardrail?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ExperienceRecord {
+  exp_id: string;
+  source_trace_ids: string[];
+  trigger_keywords?: string[];
+  tool_error_fingerprint?: string | null;
+  scenario_summary?: string;
+  pitfall?: string;
+  strategy?: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export interface RecalledExperience {
+  exp_id: string;
+  similarity?: number;
+  score?: number;
+  source_trace_ids?: string[];
+  scenario_summary?: string;
+  pitfall?: string;
+  strategy?: string;
+  [key: string]: unknown;
+}
 
 export interface ScenarioPreset {
   id: string;
@@ -42,6 +77,9 @@ export interface HealthResponse {
   workspace: string;
   auth_required: boolean;
   recovered_turns: number;
+  telemetry_exported_events?: number;
+  telemetry_dropped_events?: number;
+  telemetry_export_errors?: number;
 }
 
 export interface PermissionRuleSpec {
@@ -117,17 +155,21 @@ export interface KernelProtectionSnapshot {
   compaction_runs: number;
   compacted_tokens_saved: number;
   failover_used: boolean;
+  recalled_experiences?: RecalledExperience[];
+  recalled_experience_ids?: string[];
+  experience_recall_latency_us?: number;
 }
 
 export interface TurnStateSnapshot {
   turn_id: string;
   session_id: string;
   status: string;
+  stop_reason?: string;
   prompt: string;
   answer: string;
   steps: number;
   tool_calls: number;
-  usage: { input_tokens: number; output_tokens: number; cost: number };
+  usage: { input_tokens: number; output_tokens: number; cost: number; [key: string]: unknown };
   closeout_status: "not_required" | "complete" | "incomplete";
   missing_artifacts: string[];
   pending_approvals: ApprovalRequestRecord[];
@@ -135,6 +177,9 @@ export interface TurnStateSnapshot {
   folded_artifacts: SessionArtifactRecord[];
   guard_metrics?: GuardMetricsSnapshot;
   kernel_protection?: KernelProtectionSnapshot;
+  telemetry_exported_events?: number;
+  telemetry_dropped_events?: number;
+  telemetry_export_errors?: number;
   error?: string;
   created_at_ms: number;
   updated_at_ms: number;
@@ -162,6 +207,8 @@ export interface CreateSessionOptions {
   complexity?: TaskComplexity;
   max_steps?: number;
   required_files?: string[];
+  experience?: ExperienceConfig;
+  trace_id?: string;
   [key: string]: unknown;
 }
 
@@ -186,6 +233,8 @@ export interface StartTurnOptions {
   remaining_step_warn_threshold?: number;
   repeat_call_threshold?: number;
   inspection_loop_threshold?: number;
+  experience?: ExperienceConfig;
+  trace_id?: string;
   [key: string]: unknown;
 }
 
@@ -203,6 +252,7 @@ export type ApprovalDecisionOutcome =
 export interface RunWithApprovalOptions extends StartTurnOptions {
   sessionId?: string;
   title?: string;
+  traceId?: string;
   signal?: AbortSignal;
   onApproval?: (
     request: ApprovalRequestRecord,
@@ -287,6 +337,27 @@ export function resolvePreset(name?: string | null): ScenarioPreset | null {
     );
   }
   return { ...preset };
+}
+
+export const EXPERIENCE_PLACEMENTS = new Set<string>(["user_tail_guarded", "system_head"]);
+
+export function normalizeExperienceConfig(
+  experience?: ExperienceConfig | null,
+): Record<string, unknown> | undefined {
+  if (!experience) return undefined;
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(experience)) {
+    if (v !== undefined && v !== null) cleaned[k] = v;
+  }
+  if (
+    cleaned.placement !== undefined &&
+    !EXPERIENCE_PLACEMENTS.has(String(cleaned.placement))
+  ) {
+    throw new Error(
+      `Invalid experience placement "${String(cleaned.placement)}"; expected user_tail_guarded or system_head`,
+    );
+  }
+  return cleaned;
 }
 
 export class OpenHarnessError extends Error {
@@ -397,9 +468,25 @@ export class OpenHarnessClient {
     return Object.values(BUILTIN_PRESETS).map((p) => ({ ...p }));
   }
 
+  async listExperiences(): Promise<ExperienceRecord[]> {
+    try {
+      const data = await this.requestJson<
+        ExperienceRecord[] | { experiences?: ExperienceRecord[]; items?: ExperienceRecord[] }
+      >("GET", "/v1/experiences");
+      if (Array.isArray(data)) return data;
+      if (Array.isArray(data.experiences)) return data.experiences;
+      if (Array.isArray(data.items)) return data.items;
+      return [];
+    } catch (err) {
+      if (err instanceof OpenHarnessError && err.statusCode === 404) return [];
+      throw err;
+    }
+  }
+
   async createSession(options: CreateSessionOptions = {}): Promise<Record<string, unknown>> {
-    const { preset, ...rest } = options;
+    const { preset, experience, ...rest } = options;
     const resolved = resolvePreset(preset);
+    const normExp = normalizeExperienceConfig(experience);
     const payload: Record<string, unknown> = {};
     if (resolved) {
       payload.preset = resolved.id;
@@ -409,6 +496,7 @@ export class OpenHarnessClient {
     for (const [k, v] of Object.entries(rest)) {
       if (v !== undefined) payload[k] = v;
     }
+    if (normExp !== undefined) payload.experience = normExp;
     return this.requestJson<Record<string, unknown>>("POST", "/v1/sessions", payload);
   }
 
@@ -432,8 +520,9 @@ export class OpenHarnessClient {
     prompt: string,
     options: StartTurnOptions = {},
   ): Promise<Record<string, unknown>> {
-    const { preset, async: asyncMode = true, ...rest } = options;
+    const { preset, async: asyncMode = true, experience, ...rest } = options;
     const resolved = resolvePreset(preset);
+    const normExp = normalizeExperienceConfig(experience);
     const payload: Record<string, unknown> = { prompt, async: asyncMode };
     if (resolved) {
       payload.preset = resolved.id;
@@ -451,6 +540,7 @@ export class OpenHarnessClient {
     for (const [k, v] of Object.entries(rest)) {
       if (v !== undefined) payload[k] = v;
     }
+    if (normExp !== undefined) payload.experience = normExp;
     return this.requestJson<Record<string, unknown>>(
       "POST",
       `/v1/sessions/${encodeURIComponent(sessionId)}/turns`,
@@ -626,12 +716,14 @@ export class OpenHarnessClient {
     const {
       sessionId,
       title,
+      traceId,
       signal,
       onApproval,
       onEvent,
       preset = "guarded-fix",
       ...turnOpts
     } = options;
+    const resolvedTraceId = turnOpts.trace_id ?? traceId;
 
     let activeSessionId = sessionId;
     if (!activeSessionId) {
@@ -640,12 +732,15 @@ export class OpenHarnessClient {
         preset,
         permission_ruleset: turnOpts.permission_ruleset,
         complexity: turnOpts.complexity,
+        experience: turnOpts.experience,
+        trace_id: resolvedTraceId,
       });
       activeSessionId = String(created.session_id);
     }
 
     const started = await this.startTurn(activeSessionId, prompt, {
       ...turnOpts,
+      trace_id: resolvedTraceId,
       preset,
       async: true,
     });
@@ -680,6 +775,7 @@ export class OpenHarnessClient {
   }
 
   // Snake-case convenience aliases matching Python SDK method names
+  list_experiences = this.listExperiences.bind(this);
   create_session = this.createSession.bind(this);
   start_turn = this.startTurn.bind(this);
   stream_events = this.streamEvents.bind(this);

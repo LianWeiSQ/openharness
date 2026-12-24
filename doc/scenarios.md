@@ -20,9 +20,10 @@ cargo build --release --bin openharness
 ```
 
 - **Web Studio Console**: Open `http://127.0.0.1:8787/` in your browser (or open `crates/http/assets/studio.html` directly and point **Endpoint** to any running `openharness serve` address and optional `--auth-token`).
-- **Offline End-to-End Demo (No API Key Required)**:
+- **Offline End-to-End Demos & Chaos Benchmark (No API Key Required)**:
   ```bash
   python3 examples/03_guarded_repo_bugfix.py
+  python3 examples/04_kill9_chaos_recovery_benchmark.py --rounds 20
   ```
 
 ---
@@ -181,3 +182,82 @@ for (const art of turn.folded_artifacts) {
   console.log(art.artifact_id, page.total_lines, page.content);
 }
 ```
+
+---
+
+## 4. Experience Recall Ablation & Langfuse Trace Provenance (`[experience]`)
+
+When `.openharness/experiences.jsonl` is populated, OpenHarness can recall matching troubleshooting strategies (`0.65 * BM25_norm + 0.35 * FingerprintMatch`) without relaxing `PermissionManager` rulesets or invalidating static system-prompt KV caches (`placement: "user_tail_guarded"`). Both embed SDKs and **OpenHarness Studio** expose experience provenance and ablation controls out of the box.
+
+### Web Studio (`Experience & Trace` Drawer Card)
+
+1. Open **Endpoint / 接口设置** in the top bar to confirm or customize the local **Langfuse** URL (defaults to `http://127.0.0.1:3000`).
+2. In the right-hand **Guardrails & Artifacts** drawer, inspect the **Experience & Trace / 经验召回与观测溯源** card:
+   - Displays live Langfuse ingestion counters (`telemetry_exported_events`, `telemetry_dropped_events`, `telemetry_export_errors`) and a direct trace link for the active turn.
+   - Lists every recalled experience (`exp_id`, similarity score badge, strategy summary) alongside clickable `↗ <trace_id>` chips linking directly to `http://127.0.0.1:3000/trace/<trace_id>`.
+   - Degrades cleanly when no experience bank is enabled or when a turn has zero hits.
+
+### Python / TypeScript SDK Ablation Example
+
+**Python**:
+
+```python
+from openharness import OpenHarnessClient
+
+client = OpenHarnessClient("http://127.0.0.1:8787")
+print("Loaded experiences:", len(client.list_experiences()))
+turn = client.run_with_approval(
+    "Fix the tier boundary bug in pricing.py and run unit tests.",
+    preset="guarded-fix",
+    trace_id="eval_ablation_user_tail_01",
+    experience={
+        "enabled": True,
+        "min_similarity_threshold": 0.60,
+        "top_k": 1,
+        "max_chars_per_item": 200,
+        "placement": "user_tail_guarded",  # or "system_head"
+        "include_guardrail": True,
+    },
+    on_approval=lambda req: req["tool_name"] in {"write", "edit", "bash"},
+)
+print(turn["kernel_protection"].get("recalled_experiences", []))
+```
+
+**TypeScript**:
+
+```ts
+import { OpenHarnessClient } from "./sdk/ts/openharness";
+
+const client = new OpenHarnessClient("http://127.0.0.1:8787");
+const bank = await client.listExperiences();
+const turn = await client.runWithApproval("Fix the tier boundary bug in pricing.py.", {
+  preset: "guarded-fix",
+  traceId: "eval_ablation_user_tail_01",
+  experience: {
+    enabled: true,
+    min_similarity_threshold: 0.6,
+    top_k: 1,
+    placement: "user_tail_guarded",
+    include_guardrail: true,
+  },
+  onApproval: async (req) => ["write", "edit", "bash"].includes(req.tool_name),
+});
+console.log(bank.length, turn.kernel_protection?.recalled_experiences ?? []);
+```
+
+---
+
+## 5. G3 `SIGKILL` (`kill -9`) Chaos Recovery Benchmark
+
+`examples/04_kill9_chaos_recovery_benchmark.py` runs a zero-API-key, pure-stdlib fault-injection benchmark against `./target/release/openharness serve` in an isolated `/tmp` sandbox:
+
+```bash
+cargo build --release --bin openharness
+python3 examples/04_kill9_chaos_recovery_benchmark.py --rounds 20 --json-out /tmp/g3_kill9_report.json
+```
+
+Across 20 rounds (default `--rounds 20`), each iteration starts a multi-step mutating turn, sends `os.kill(pid, signal.SIGKILL)` mid-turn, injects non-newline-terminated torn JSONL trailing bytes into active session WAL files, immediately restarts `openharness serve` on the same `--workspace` and `--session-root`, and verifies:
+
+1. **WAL Torn-Tail Self-Healing & Honest Convergence**: `/healthz` and `GET /v1/sessions/{id}` deserialize cleanly (`0%` ledger corruption), and the crashed turn converges to `status: "interrupted"` (`stop_reason: "interrupted"`).
+2. **Monotonic Lease Takeover & Active `409` Fencing**: a recovery turn takes over the same `session_id` with `lease_fencing_token == previous + 1`, while concurrent turn submissions receive `HTTP 409` (`code: "lease_conflict"`).
+3. **Idempotent Side Effects & `Last-Event-ID` SSE Resume**: `EffectReceiptStore` and turn idempotency prevent duplicate shell/file mutations (`0` duplicate side effects), and `Last-Event-ID` cursor streaming recovers all committed pre-crash events.

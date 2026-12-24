@@ -63,7 +63,7 @@ max_queue_size = 1024
 
 `--langfuse-host` overrides `OPENHARNESS_LANGFUSE_HOST`, then `LANGFUSE_HOST`, then the workspace setting. The example shows the defaults. The queue accepts 1 to 65,536 events. A worker sends batches of up to 32 events at the configured interval or when a turn finishes. The exporter scrubs text before enqueueing and clips string fields after 16 KiB. Events above 64 KiB, queue overflow and rejected events count as drops. A failed or partially accepted batch increments the error counter. Turns never wait for the receiver. A single-use CLI process waits up to 1,500 ms at exit.
 
-Session and turn requests can set `metadata.trace_id` and `metadata.recalled_experience_ids` (an array of strings). A turn override wins over session defaults. The default trace ID is the session ID. Each turn contributes a root span with its preset, stop reason and protection counters. Child observations cover provider usage, tool and MCP execution, folded artifacts, guard warnings and approval decisions. Both prompt and final answer are exported after redaction.
+Session and turn requests can set `trace_id` (or `metadata.trace_id`), `recalled_experience_ids` (or `metadata.recalled_experience_ids`), and per-session / per-turn `experience` recall configuration. A turn override wins over session defaults. The default trace ID is the session ID. Each turn contributes a root span with its preset, stop reason, recalled experience IDs, and protection counters. Child observations cover provider usage, tool and MCP execution, folded artifacts, guard warnings and approval decisions. Both prompt and final answer are exported after redaction.
 
 `GET /healthz` and `GET /v1/turns/{turn_id}` report live process-wide counters. Read them again after asynchronous delivery to see acknowledgements. `openharness doctor --format json` reports `telemetry.configured` and `telemetry.langfuse_host` without sending a request. Its counters start at zero in its own process.
 
@@ -115,6 +115,29 @@ Returns the built-in scenario presets and their default guard, folding, and cont
 
 ---
 
+### `GET /v1/experiences`
+
+Lists experience records currently loaded from the workspace experience bank (default `.openharness/experiences.jsonl`) when `[experience]` is configured:
+
+```json
+{
+  "experiences": [
+    {
+      "exp_id": "exp_pricing_boundary_01",
+      "source_trace_ids": ["tr_langfuse_91a4f"],
+      "trigger_keywords": ["pricing", "tier", "boundary", "10000"],
+      "tool_error_fingerprint": "AssertionError:9999!=9000",
+      "scenario_summary": "Inclusive tier threshold check in pricing boundary calculation",
+      "pitfall": "Strict `>` comparison skips exact boundary values such as 10000 cents",
+      "strategy": "Check inclusive `>=` boundary conditions and verify exact threshold unit tests before closing out.",
+      "status": "active"
+    }
+  ]
+}
+```
+
+---
+
 ### `POST /v1/sessions`
 
 Creates a durable session (`201 Created`) and persists optional session-level turn defaults.
@@ -137,7 +160,17 @@ Request body (all fields optional):
   "fold_max_lines": 200,
   "fallback_models": ["gpt-4.1-mini"],
   "required_files": ["ANALYSIS_REPORT.md"],
-  "required_commands": ["cargo test"]
+  "required_commands": ["cargo test"],
+  "trace_id": "tr_eval_case_01",
+  "experience": {
+    "enabled": true,
+    "store_path": ".openharness/experiences.jsonl",
+    "min_similarity_threshold": 0.60,
+    "top_k": 1,
+    "max_chars_per_item": 200,
+    "placement": "user_tail_guarded",
+    "include_guardrail": true
+  }
 }
 ```
 
@@ -275,6 +308,15 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 - `required_files`, `required_commands` (closeout deliverables verified by `ExecutionGuard`)
 - `fold_max_bytes`, `fold_max_lines` (`ContextPack` single-output folding thresholds)
 - `remaining_step_warn_threshold`, `repeat_call_threshold`, `inspection_loop_threshold`
+- `trace_id` (optional trace correlation ID forwarded to Langfuse telemetry; also accepted at `metadata.trace_id`)
+- `experience` (optional per-turn `[experience]` recall / ablation configuration overriding session or `.openharness.toml` settings):
+  - `enabled` (bool)
+  - `store_path` (workspace-relative path to `experiences.jsonl`)
+  - `min_similarity_threshold` (float in `0.0..=1.0`, default `0.60`)
+  - `top_k` (positive integer, default `1`)
+  - `max_chars_per_item` (positive integer character cap per recalled strategy, default `200`)
+  - `placement` (`"user_tail_guarded"` default — appends hints after the user prompt so system prompt KV cache prefixes remain unchanged; or `"system_head"` for placement ablation)
+  - `include_guardrail` (bool, default `true` — wraps recalled hints with explicit reference-only guardrail framing; never modifies tool permissions)
 
 ---
 
@@ -309,8 +351,20 @@ Returns the current durable `TurnStateSnapshot` (`200 OK`), including machine-re
     "redacted_secrets_count": 2,
     "compaction_runs": 1,
     "compacted_tokens_saved": 1120,
-    "failover_used": false
+    "failover_used": false,
+    "recalled_experiences": [
+      {
+        "exp_id": "exp_pricing_boundary_01",
+        "score": 0.84,
+        "source_trace_ids": ["tr_langfuse_91a4f"],
+        "strategy": "Check inclusive `>=` boundary conditions and verify exact threshold unit tests before closing out."
+      }
+    ],
+    "experience_recall_latency_us": 185
   },
+  "telemetry_exported_events": 6,
+  "telemetry_dropped_events": 0,
+  "telemetry_export_errors": 0,
   "preset": "guarded-fix",
   "context_token_budget": 32000,
   "closeout_status": "complete",
@@ -372,7 +426,7 @@ Event `method` catalog:
 - Turn lifecycle: `turn/started`, `turn/completed`, `turn/failed`, `turn/cancelled`, `turn/interrupted` (terminal events include `stop_reason` along with cumulative `usage` and `kernel_protection` in `params`)
 - Agent output: `item/agentMessage/delta`
 - Tool execution: `item/toolCall/started`, `item/toolCall/completed`, `item/toolCall/failed`
-- Context folding & compaction: `tool/output_folded`, `context/compacted`
+- Context folding, compaction & experience recall: `tool/output_folded`, `context/compacted`, `experience/recalled`
 - Guardrails & approvals: `guard/warning`, `turn/approval_requested`, `turn/approval_resolved`
 
 ---
