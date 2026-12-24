@@ -2,7 +2,7 @@
 
 An embeddable Rust Agent Runtime and HTTP/SSE Sidecar packaged as a single ~7.6 MiB `openharness` binary with zero external runtime dependencies—built for **Guarded Repo Ops & Drop-in App Sidecar** workflows.
 
-> **中文导览**：OpenHarness 是一个单二进制（~7.6 MiB、零外部运行时依赖）的可嵌入 Rust Agent Runtime 与 HTTP/SSE Sidecar。开箱内置三大工程预设（`repo-doctor` 只读代码仓体检、`guarded-fix` 在线审批补丁修复、`log-triage` 大日志紧凑折叠排障）、44 KB 单文件可视化审批控台 **OpenHarness Studio**（`http://127.0.0.1:8787/`），以及零第三方依赖的 5 行 Python / TypeScript 宿主接入 SDK；内核层集成上下文折叠与微压缩（`ContextPack` + `MicroCompactor`）、执行护栏（`ExecutionGuard`）、目录与软链接牢笼 + 全链路凭据脱敏（`WorkspaceBoundary` + `SecretRedactor`）、跨进程租约围栏与崩溃自愈日志（`SessionLease` + `JsonlWal` + `EffectReceiptStore`），以及多模型重试与主备故障切换（`FailoverChain`）。
+> **中文导览**：OpenHarness 是一个单二进制（~7.6 MiB、零外部运行时依赖）的可嵌入 Rust Agent Runtime 与 HTTP/SSE Sidecar。开箱内置三大工程预设（`repo-doctor` 只读代码仓体检、`guarded-fix` 在线审批补丁修复、`log-triage` 大日志紧凑折叠排障）、46 KB 单文件可视化审批控台 **OpenHarness Studio**（`http://127.0.0.1:8787/`），以及零第三方依赖的 5 行 Python / TypeScript 宿主接入 SDK；内核层集成上下文折叠与微压缩（`ContextPack` + `MicroCompactor`）、执行护栏（`ExecutionGuard`）、目录与软链接牢笼 + 全链路凭据脱敏（`WorkspaceBoundary` + `SecretRedactor`）、跨进程租约围栏与崩溃自愈日志（`SessionLease` + `JsonlWal` + `EffectReceiptStore`）、零权限经验库按需召回（`ExperienceBank`），以及多模型重试与主备故障切换（`FailoverChain`）。
 
 ---
 
@@ -23,11 +23,11 @@ Initialize workspace defaults and start the Sidecar server:
 ./target/release/openharness serve --host 127.0.0.1 --port 8787
 ```
 
-Open **`http://127.0.0.1:8787/`** (or `/studio`) in your browser to load the bundled 44 KB single-file **OpenHarness Studio** ([crates/http/assets/studio.html](crates/http/assets/studio.html), resolved from `OPENHARNESS_STUDIO_HTML`, workspace, or executable directory, with a minimal built-in fallback status page):
+Open **`http://127.0.0.1:8787/`** (or `/studio`) in your browser to load the bundled 46 KB single-file **OpenHarness Studio** ([crates/http/assets/studio.html](crates/http/assets/studio.html), resolved from `OPENHARNESS_STUDIO_HTML`, workspace, or executable directory, with a minimal built-in fallback status page):
 
 - Launch **Repo Doctor**, **Guarded Bugfix**, or **Incident Log Triage** in one click (synced with `GET /v1/presets`).
 - Inspect formatted tool arguments inline and click **Approve** or **Deny** whenever file edits or shell commands pause on an approval gate (`POST /v1/turns/{turn_id}/approvals/{request_id}`).
-- Browse paginated, line-numbered raw slices of folded multi-thousand-line tool outputs in the right-hand artifact drawer, alongside live `kernel_protection` counters (redacted secrets, micro-compaction saved tokens, and lease fencing token).
+- Browse paginated, line-numbered raw slices of folded multi-thousand-line tool outputs in the right-hand drawer, alongside live `kernel_protection` counters, **Experience & Trace** provenance (`exp_id`, similarity score, and clickable `http://127.0.0.1:3000/trace/<id>` Langfuse trace links), and telemetry export counters.
 
 ### 2. 5-Line Host App Embedding (Zero-Dependency Python & TypeScript SDKs)
 
@@ -109,6 +109,26 @@ Discoverable via `GET /v1/presets`, selectable via `--preset <name>`, `.openharn
 | **`WorkspaceBoundary` & `SecretRedactor`** | Canonical path and symlink jail blocking parent traversal (`../`), out-of-root symlinks, symlink loops, and direct reads of sensitive credential files (`.env`, SSH private keys, `.git/credentials`, `auth.json`, `*.pem`). Deterministic `SecretRedactor` scrubs leaked API keys, GitHub/AWS/Bearer tokens, PEM keys, and URL credentials (`[REDACTED:...]`) before receipt storage, artifact folding, session persistence, and model projection. `SubprocessEnvPolicy` strips host secrets from child processes. |
 | **`SessionLease`, Crash-Safe WAL & `EffectReceiptStore`** | Cross-process exclusive `SessionLease` with monotonic `FencingToken`s fences all session and turn writes—concurrent turn submissions against an active session fail closed with `HTTP 409` (`code: "lease_conflict"`, `active_lease`). `JsonlWal` automatically truncates `SIGKILL`-torn trailing frames on startup recovery, and `EffectReceiptStore` records idempotent tool execution receipts to prevent duplicate side effects across crash recovery. |
 | **Provider Resilience & Normalized Usage** | Typed `ProviderErrorKind` classification (`rate_limited`, `transient_upstream`, `context_window_exceeded`, `authentication_failed`, `invalid_request`, `malformed_stream`), bounded exponential backoff honoring `Retry-After` headers, ordered multi-endpoint `FailoverChain` (`--fallback-model` / `fallback_models`), and cross-vendor `NormalizedUsage` accounting (`cached_input_tokens`, `cache_creation_input_tokens`, `uncached_input_tokens`, `reasoning_tokens`, `latency_ms`). |
+| **Native Zero-Permission Experience Recall (`[experience]`)** | Hybrid BM25 + error-fingerprint retrieval over `.openharness/experiences.jsonl` with strict `min_similarity_threshold` gating, concise `max_chars_per_item` cap, cache-preserving `user_tail_guarded` placement (never altering tool permissions or system prompt prefixes by default), and end-to-end `source_trace_ids` provenance surfaced in `kernel_protection.recalled_experiences`, Studio UI, and Langfuse traces. |
+
+---
+
+## Native Experience Recall (`[experience]`)
+
+OpenHarness supports optional, zero-permission experience retrieval from a local JSONL experience bank (`.openharness/experiences.jsonl`). Recalled items provide concise diagnostic hints without granting tool permissions, overriding `PermissionManager` rulesets, or mutating the static system prompt prefix (preserving upstream KV prompt caching when `placement = "user_tail_guarded"`).
+
+Configure `[experience]` in `.openharness.toml` or pass per-session / per-turn overrides via the HTTP API and Python / TypeScript SDKs for controlled A/B and ablation runs:
+
+```toml
+[experience]
+enabled = true
+store_path = ".openharness/experiences.jsonl"
+min_similarity_threshold = 0.60
+top_k = 1
+max_chars_per_item = 200
+placement = "user_tail_guarded" # or "system_head" for placement ablation
+include_guardrail = true
+```
 
 ---
 
@@ -171,9 +191,9 @@ See [MODULES.md](MODULES.md) and [doc/README.md](doc/README.md) for module bound
 | `crates/core` | `openharness-core` | `ContextPack`, `MicroCompactor`, output folding, `ExecutionGuard`, `PRESETS`, unified leased `AgentLoop` |
 | `crates/http` | `openharness-http` | Zero-framework HTTP/SSE Sidecar, `/v1/presets`, inline approval pause/resume, Studio HTML serving |
 | `crates/cli` | `openharness-cli` | Single `openharness` CLI (`init`, `serve`, `run`, `doctor`, `session`) and `.openharness.toml` loader |
-| [crates/http/assets/studio.html](crates/http/assets/studio.html) | `OpenHarness Studio` | Single-file (<45 KB, zero-CDN) bilingual paper/dark Web Console with inline approvals & artifact slice viewer |
-| [sdk/python/openharness.py](sdk/python/openharness.py) | Python Embed SDK | Zero-dependency stdlib Python client (`OpenHarnessClient`, `run_with_approval`) + [test_openharness_sdk.py](sdk/python/test_openharness_sdk.py) |
-| [sdk/ts/openharness.ts](sdk/ts/openharness.ts) | TypeScript Embed SDK | Zero-dependency Web `fetch` TypeScript client (`OpenHarnessClient`, `runWithApproval`) |
+| [crates/http/assets/studio.html](crates/http/assets/studio.html) | `OpenHarness Studio` | Single-file (<48 KB, zero-CDN) bilingual paper/dark Web Console with inline approvals, Experience & Langfuse trace provenance, and artifact slice viewer |
+| [sdk/python/openharness.py](sdk/python/openharness.py) | Python Embed SDK | Zero-dependency stdlib Python client (`OpenHarnessClient`, `run_with_approval`, `list_experiences`) + [test_openharness_sdk.py](sdk/python/test_openharness_sdk.py) |
+| [sdk/ts/openharness.ts](sdk/ts/openharness.ts) | TypeScript Embed SDK | Zero-dependency Web `fetch` TypeScript client (`OpenHarnessClient`, `runWithApproval`, `listExperiences`) |
 | [doc/scenarios.md](doc/scenarios.md) | Scenario Guide | End-to-end CLI, Web Studio, and 5-line Python/TS playbooks for `repo-doctor`, `guarded-fix`, and `log-triage` |
 
 ---
@@ -191,6 +211,9 @@ python3 examples/02_context_fold_and_guard.py
 
 # Example 3: Guarded Repo Bugfix (.env boundary block + secret redaction + patch/test approvals + closeout check)
 python3 examples/03_guarded_repo_bugfix.py
+
+# Example 4 (G3 Chaos Benchmark): 20 rounds of real mid-turn SIGKILL (kill -9) + torn WAL tail self-healing
+python3 examples/04_kill9_chaos_recovery_benchmark.py --rounds 20
 
 # Python SDK unit + live `openharness serve` E2E test suite
 python3 -m unittest discover -s sdk/python -p 'test_*.py' -v
@@ -210,7 +233,8 @@ Complete request/response schemas, status codes, and SSE event payloads are docu
 | `GET /` (alias `GET /studio`) | Serve embedded **OpenHarness Studio** Web Console (`OPENHARNESS_STUDIO_HTML` or `crates/http/assets/studio.html`) |
 | `GET /healthz` (alias `GET /api/health`) | Liveness probe (`ok`, `version`, `workspace`, `auth_required`, `recovered_turns`) |
 | `GET /v1/presets` | List built-in scenario presets (`repo-doctor`, `guarded-fix`, `log-triage`) and budget defaults |
-| `POST /v1/sessions` | Create a durable session with optional `preset`, `permission_ruleset`, `context_token_budget`, `fallback_models` |
+| `GET /v1/experiences` | List active experience bank entries (`exp_id`, `source_trace_ids`, `trigger_keywords`, `strategy`) |
+| `POST /v1/sessions` | Create a durable session with optional `preset`, `permission_ruleset`, `context_token_budget`, `fallback_models`, `experience`, `trace_id` |
 | `GET /v1/sessions` | List persisted sessions |
 | `GET /v1/sessions/{session_id}` | Inspect full session state, messages, folded `artifacts`, and `execution_id`-keyed `executions` map |
 | `GET /v1/sessions/{session_id}/artifacts/{artifact_id}` | Read paginated line-numbered slice (`?offset=0&limit=100`) of a folded tool output |

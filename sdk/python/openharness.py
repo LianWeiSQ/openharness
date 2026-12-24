@@ -28,13 +28,17 @@ from typing import Any, Callable, Iterable, Iterator
 
 __all__ = [
     "BUILTIN_PRESETS",
+    "EXPERIENCE_PLACEMENTS",
     "TERMINAL_EVENT_METHODS",
     "TERMINAL_TURN_STATUSES",
     "OpenHarnessClient",
     "OpenHarnessError",
+    "normalize_experience_config",
     "parse_sse_lines",
     "resolve_preset",
 ]
+
+EXPERIENCE_PLACEMENTS = frozenset({"user_tail_guarded", "system_head"})
 
 TERMINAL_EVENT_METHODS = frozenset(
     {"turn/completed", "turn/failed", "turn/cancelled", "turn/interrupted"}
@@ -101,6 +105,28 @@ def resolve_preset(name: str | None) -> dict[str, Any] | None:
             f"unknown preset {name!r}; expected one of {sorted(BUILTIN_PRESETS)}"
         )
     return dict(preset)
+
+
+def normalize_experience_config(
+    experience: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Validates and strips `None` entries from an `[experience]` ablation dict.
+
+    Supported keys: `enabled`, `store_path`, `min_similarity_threshold`,
+    `top_k`, `max_chars_per_item`, `placement` (`user_tail_guarded` |
+    `system_head`), and `include_guardrail`.
+    """
+    if experience is None:
+        return None
+    if not isinstance(experience, dict):
+        raise TypeError("experience config must be a dict or None")
+    cleaned = {k: v for k, v in experience.items() if v is not None}
+    placement = cleaned.get("placement")
+    if placement is not None and str(placement) not in EXPERIENCE_PLACEMENTS:
+        raise ValueError(
+            f"invalid experience placement {placement!r}; expected one of {sorted(EXPERIENCE_PLACEMENTS)}"
+        )
+    return cleaned
 
 
 class OpenHarnessError(Exception):
@@ -266,6 +292,26 @@ class OpenHarnessClient:
                 raise
         return [dict(v) for v in BUILTIN_PRESETS.values()]
 
+    def list_experiences(self) -> list[dict[str, Any]]:
+        """Lists ExperienceBank entries from `GET /v1/experiences`.
+
+        Gracefully returns `[]` when the sidecar does not expose `/v1/experiences`
+        (HTTP 404) or when no experiences are loaded.
+        """
+        try:
+            resp = self._request_json("GET", "/v1/experiences")
+        except OpenHarnessError as exc:
+            if exc.status_code == 404:
+                return []
+            raise
+        if isinstance(resp, list):
+            return list(resp)
+        items = resp.get("experiences")
+        if isinstance(items, list):
+            return list(items)
+        alt = resp.get("items")
+        return list(alt) if isinstance(alt, list) else []
+
     def create_session(
         self,
         *,
@@ -277,10 +323,13 @@ class OpenHarnessClient:
         required_files: list[str] | None = None,
         preset: str | None = None,
         session_id: str | None = None,
+        experience: dict[str, Any] | None = None,
+        trace_id: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
         """Creates a durable session (`POST /v1/sessions`)."""
         resolved = resolve_preset(preset)
+        norm_exp = normalize_experience_config(experience)
         body: dict[str, Any] = {}
         if resolved:
             body["preset"] = resolved["id"]
@@ -300,6 +349,10 @@ class OpenHarnessClient:
             body["max_steps"] = max_steps
         if required_files is not None:
             body["required_files"] = required_files
+        if norm_exp is not None:
+            body["experience"] = norm_exp
+        if trace_id is not None:
+            body["trace_id"] = trace_id
         body.update(extra)
         return self._request_json("POST", "/v1/sessions", payload=body)
 
@@ -320,10 +373,13 @@ class OpenHarnessClient:
         *,
         preset: str | None = None,
         async_mode: bool = True,
+        experience: dict[str, Any] | None = None,
+        trace_id: str | None = None,
         **options: Any,
     ) -> dict[str, Any]:
         """Submits a turn (`POST /v1/sessions/{session_id}/turns`)."""
         resolved = resolve_preset(preset)
+        norm_exp = normalize_experience_config(experience)
         body: dict[str, Any] = {"prompt": prompt, "async": async_mode}
         if resolved:
             body["preset"] = resolved["id"]
@@ -337,6 +393,10 @@ class OpenHarnessClient:
             ):
                 if field in resolved:
                     body[field] = resolved[field]
+        if norm_exp is not None:
+            body["experience"] = norm_exp
+        if trace_id is not None:
+            body["trace_id"] = trace_id
         for key, value in options.items():
             if value is not None:
                 body[key] = value
@@ -471,6 +531,8 @@ class OpenHarnessClient:
         preset: str | None = "guarded-fix",
         session_id: str | None = None,
         title: str | None = None,
+        experience: dict[str, Any] | None = None,
+        trace_id: str | None = None,
         on_approval: ApprovalHandler | None = None,
         on_event: EventHandler | None = None,
         **turn_options: Any,
@@ -490,6 +552,8 @@ class OpenHarnessClient:
                 preset=preset,
                 permission_ruleset=turn_options.get("permission_ruleset"),
                 complexity=turn_options.get("complexity"),
+                experience=experience,
+                trace_id=trace_id,
             )
             active_session_id = str(session["session_id"])
 
@@ -498,6 +562,8 @@ class OpenHarnessClient:
             prompt,
             preset=preset,
             async_mode=True,
+            experience=experience,
+            trace_id=trace_id,
             **turn_options,
         )
         turn_id = str(started["turn_id"])
