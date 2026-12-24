@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{FileSessionStore, SessionResult};
+use super::{
+    EffectReceiptStore, FencingToken, FileSessionStore, JsonlWal, LeaseError, SessionLease,
+    SessionLeaseManager, SessionResult, SyncPolicy, WalRecoveryReport, append_jsonl_with_policy,
+};
 
 pub const EXECUTION_LEDGER_SCHEMA_VERSION: &str = "openagent.execution_event.v1";
 pub const EXECUTION_RECORD_SCHEMA_VERSION: &str = "openagent.execution.v1";
@@ -251,6 +254,22 @@ pub struct EffectReceipt {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_args_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fencing_token: Option<FencingToken>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -455,12 +474,27 @@ impl RecoveryPolicy {
 #[derive(Clone, Debug)]
 pub struct DurableExecutionStore {
     root: PathBuf,
+    sync_policy: SyncPolicy,
 }
 
 impl DurableExecutionStore {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            sync_policy: SyncPolicy::EveryRecord,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_sync_policy(mut self, sync_policy: SyncPolicy) -> Self {
+        self.sync_policy = sync_policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn sync_policy(&self) -> SyncPolicy {
+        self.sync_policy
     }
 
     #[must_use]
@@ -469,8 +503,41 @@ impl DurableExecutionStore {
     }
 
     #[must_use]
+    pub fn lease_manager(&self) -> SessionLeaseManager {
+        SessionLeaseManager::new(&self.root)
+    }
+
+    #[must_use]
+    pub fn effect_receipt_store(&self) -> EffectReceiptStore {
+        EffectReceiptStore::new(&self.root).with_sync_policy(self.sync_policy)
+    }
+
+    #[must_use]
     pub fn ledger_path(&self, session_id: &str) -> PathBuf {
         self.root.join(session_id).join(EXECUTION_LEDGER_FILE)
+    }
+
+    /// Scans and self-heals any torn trailing record in `<session_id>/lifecycle.jsonl`.
+    pub fn recover_wal(&self, session_id: &str) -> SessionResult<WalRecoveryReport> {
+        validate_path_component(session_id, "session_id")?;
+        let _guard = execution_ledger_lock()
+            .lock()
+            .map_err(|_| "execution ledger lock poisoned")?;
+        let _file_guard = self.lock_session_ledger(session_id)?;
+        let wal = JsonlWal::with_sync_policy(self.ledger_path(session_id), self.sync_policy);
+        let (_events, report) = wal.recover_typed::<ExecutionLifecycleEvent>()?;
+        Ok(report)
+    }
+
+    /// Lease-fenced variant of `create`. Rejects stale holders with `LeaseError::StaleFencingToken`.
+    pub fn create_fenced(
+        &self,
+        spec: NewExecution,
+        lease: &SessionLease,
+    ) -> SessionResult<CreateExecutionResult> {
+        ensure_lease_session(&spec.session_id, lease)?;
+        self.lease_manager()
+            .fenced_write(lease, |_guard| self.create(spec))
     }
 
     pub fn create(&self, spec: NewExecution) -> SessionResult<CreateExecutionResult> {
@@ -532,6 +599,18 @@ impl DurableExecutionStore {
         Ok(record)
     }
 
+    /// Lease-fenced variant of `upsert_snapshot`.
+    pub fn upsert_snapshot_fenced(
+        &self,
+        record: DurableExecutionRecord,
+        event_type: &str,
+        lease: &SessionLease,
+    ) -> SessionResult<DurableExecutionRecord> {
+        ensure_lease_session(&record.session_id, lease)?;
+        self.lease_manager()
+            .fenced_write(lease, |_guard| self.upsert_snapshot(record, event_type))
+    }
+
     pub fn transition(
         &self,
         session_id: &str,
@@ -557,6 +636,22 @@ impl DurableExecutionStore {
             record.lease = None;
         }
         self.upsert_snapshot(record, "execution.transitioned")
+    }
+
+    /// Lease-fenced variant of `transition`.
+    pub fn transition_fenced(
+        &self,
+        session_id: &str,
+        execution_id: &str,
+        next: ExecutionStatus,
+        phase: ExecutionPhase,
+        reason: Option<&str>,
+        lease: &SessionLease,
+    ) -> SessionResult<DurableExecutionRecord> {
+        ensure_lease_session(session_id, lease)?;
+        self.lease_manager().fenced_write(lease, |_guard| {
+            self.transition(session_id, execution_id, next, phase, reason)
+        })
     }
 
     pub fn retry(
@@ -679,6 +774,7 @@ impl DurableExecutionStore {
         policy: &RecoveryPolicy,
         timestamp_ms: u64,
     ) -> SessionResult<Vec<(DurableExecutionRecord, RecoveryDecision)>> {
+        let _ = self.recover_wal(session_id)?;
         let mut decisions = Vec::new();
         for mut record in self.project_session(session_id)?.into_values() {
             let decision = policy.classify(&record, timestamp_ms);
@@ -726,6 +822,14 @@ impl DurableExecutionStore {
             claimed_at_ms: timestamp_ms,
             updated_at_ms: timestamp_ms,
             result: None,
+            session_id: Some(session_id.to_string()),
+            turn_id: Some(execution_id.to_string()),
+            step_index: None,
+            tool_name: None,
+            canonical_args_sha256: None,
+            result_summary: None,
+            error: None,
+            fencing_token: None,
         };
         match create_json_file(&path, &receipt) {
             Ok(()) => {
@@ -809,7 +913,7 @@ impl DurableExecutionStore {
             execution_id: record.execution_id.clone(),
             record,
         };
-        append_json_line(&path, &event)?;
+        append_jsonl_with_policy(&path, &event, self.sync_policy)?;
         if let Ok(catalog) = DurableSessionCatalog::open(&self.root) {
             let _ = catalog.apply_execution_event(&event);
         }
@@ -1142,6 +1246,17 @@ fn value_text(value: &Value) -> Option<String> {
     None
 }
 
+fn ensure_lease_session(session_id: &str, lease: &SessionLease) -> SessionResult<()> {
+    if lease.session_id != session_id {
+        return Err(LeaseError::InvalidInput(format!(
+            "lease session_id '{}' does not match target session '{}'",
+            lease.session_id, session_id
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_path_component(value: &str, label: &str) -> SessionResult<()> {
     if value.is_empty()
         || value == "."
@@ -1165,17 +1280,6 @@ fn next_event_seq(path: &Path) -> SessionResult<u64> {
         .max()
         .unwrap_or_default()
         .saturating_add(1))
-}
-
-fn append_json_line(path: &Path, value: &impl Serialize) -> SessionResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_data()?;
-    Ok(())
 }
 
 fn create_json_file(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
