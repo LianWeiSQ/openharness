@@ -1,0 +1,96 @@
+use std::time::{Duration, Instant};
+
+use openharness_core::{ExperienceBank, ExperienceConfig, ExperienceRecord};
+use serde_json::json;
+
+fn record(id: &str, keywords: &str) -> ExperienceRecord {
+    serde_json::from_value(json!({
+        "exp_id":id, "trigger_keywords":[keywords], "strategy":"Inspect the workspace first",
+        "source_trace_ids":["original"], "future_extension":true
+    }))
+    .expect("record")
+}
+
+#[test]
+fn deterministic_mixed_language_recall_is_thresholded_and_respects_status() {
+    let mut old = record("a", "HTTPServer parse_error lib.rs E0425 编译失败");
+    old.status = Some("deprecated".into());
+    let bank = ExperienceBank::from_records(vec![
+        old,
+        record("z", "HTTPServer parse_error lib.rs E0425 编译失败"),
+        record("b", "HTTPServer parse_error lib.rs E0425 编译失败"),
+        record("d", "database insert unique constraint"),
+    ]);
+    assert_eq!(bank.records().len(), 3);
+    let config = ExperienceConfig::default();
+    let query = "http_server ParseError lib.rs E0425 编译失败";
+    let hits = bank.search(query, &config);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.exp_id, "b");
+    assert!((0.60..=1.).contains(&hits[0].similarity));
+    for term in ["http_server", "parseError", ".rs", "E0425", "译失"] {
+        assert_eq!(bank.search(term, &config)[0].record.exp_id, "b");
+    }
+    for negative in [
+        "",
+        "paint an orange sunrise",
+        "database timezone on a train",
+        "生成月度报表",
+    ] {
+        assert!(bank.search(negative, &config).is_empty(), "{negative}");
+    }
+    assert!(
+        bank.search(query, &ExperienceConfig { top_k: 0, ..config })
+            .is_empty()
+    );
+}
+
+#[test]
+fn fingerprint_jaccard_cosine_and_inclusive_threshold() {
+    let mut item = record("1", "retry");
+    item.tool_error_fingerprint = Some("read ENOENT".into());
+    item.embedding = Some(vec![1., 0.]);
+    let bank = ExperienceBank::from_records(vec![item]);
+    let mut cfg = ExperienceConfig::default();
+    let score = bank.search("read ENOENT missing", &cfg)[0].similarity;
+    assert!((score - (0.65 + 0.35 * 2. / 3.)).abs() < 1e-10);
+    cfg.min_similarity_threshold = score;
+    assert_eq!(bank.search("read ENOENT missing", &cfg).len(), 1);
+    cfg.min_similarity_threshold += 0.001;
+    assert!(bank.search("read ENOENT missing", &cfg).is_empty());
+    cfg.embedding = Some(vec![1., 0.]);
+    assert!(bank.search("read ENOENT missing", &cfg)[0].similarity > score);
+    for vector in [vec![0., 0.], vec![1.], vec![0., 1.]] {
+        cfg.embedding = Some(vector);
+        assert!(bank.search("read ENOENT missing", &cfg).is_empty());
+    }
+}
+
+#[test]
+fn search_500_records() {
+    let bank = ExperienceBank::from_records(
+        (0..500)
+            .map(|i| {
+                let mut item = record(&format!("exp{i}"), &format!("cargo check E{i:04} 构建失败"));
+                item.tool_error_fingerprint = Some(format!("cargo E{i:04}"));
+                item
+            })
+            .collect(),
+    );
+    let cfg = ExperienceConfig::default();
+    let query = "cargo check E0425 构建失败";
+    assert_eq!(bank.search(query, &cfg)[0].record.exp_id, "exp425");
+    let mut samples = Vec::new();
+    for _ in 0..101 {
+        let start = Instant::now();
+        let hits = bank.search(std::hint::black_box(query), &cfg);
+        samples.push(start.elapsed());
+        assert_eq!(hits[0].record.exp_id, "exp425");
+    }
+    samples.sort();
+    eprintln!(
+        "500 records, 101 searches, p50 {:?}, p95 {:?}, max {:?}",
+        samples[50], samples[95], samples[100]
+    );
+    assert!(samples[95] < Duration::from_millis(10));
+}

@@ -798,6 +798,17 @@ impl MicroCompactor {
         messages: &[ChatMessage],
         ctx: &CompactionContext,
     ) -> CompactionProjection {
+        self.compact_with_reference(messages, ctx, None)
+    }
+
+    // An optional reference must stay with the current task, never promoted to
+    // a user constraint by the timeline summarizer.
+    pub(crate) fn compact_with_reference(
+        &self,
+        messages: &[ChatMessage],
+        ctx: &CompactionContext,
+        reference: Option<&str>,
+    ) -> CompactionProjection {
         let effective_budget = self.config.effective_input_budget();
         let trigger_tokens = self.config.compaction_trigger_tokens();
         let fixed_overhead = estimate_prompt_tokens(ctx.system_prompt.as_deref(), &[], &ctx.tools);
@@ -820,7 +831,7 @@ impl MicroCompactor {
             .saturating_add(body_tokens);
 
         // Extract global timeline facts & semantic anchors across the full session.
-        let timeline = analyze_timeline(&pinned_head, &body_units, ctx);
+        let timeline = analyze_timeline(&pinned_head, &body_units, ctx, reference);
 
         // 3. Fast path: already fits within trigger and effective budget.
         if canonical_tokens <= trigger_tokens && canonical_tokens <= effective_budget {
@@ -861,6 +872,19 @@ impl MicroCompactor {
             tail_count = body_units.len().saturating_sub(1);
         }
 
+        // Keep a later turn's referenced task even if its tool exchanges push
+        // it out of the verbatim tail. Charge it once against the same budget.
+        let task = reference.and_then(|suffix| {
+            body_units.iter().rposition(|unit| {
+                unit.messages
+                    .first()
+                    .is_some_and(|m| m.role == Role::User && m.content.ends_with(suffix))
+            })
+        });
+        let pinned_task = |split| {
+            task.filter(|&index| index < split)
+                .map(|index| &body_units[index])
+        };
         let (chosen_tail_count, chosen_summary) = loop {
             let split_idx = body_units.len().saturating_sub(tail_count);
             let middle_units = &body_units[..split_idx];
@@ -872,7 +896,8 @@ impl MicroCompactor {
                 .fold(0_u64, u64::saturating_add);
             let base_tokens = fixed_overhead
                 .saturating_add(head_tokens)
-                .saturating_add(tail_tokens);
+                .saturating_add(tail_tokens)
+                .saturating_add(pinned_task(split_idx).map_or(0, |unit| unit.token_estimate));
 
             if middle_units.is_empty() {
                 if base_tokens <= effective_budget || tail_count == 0 {
@@ -928,6 +953,9 @@ impl MicroCompactor {
         } else {
             None
         };
+        if let Some(unit) = pinned_task(split_idx) {
+            projected.extend(unit.messages.iter().cloned());
+        }
         for unit in tail_units {
             projected.extend(unit.messages.iter().cloned());
         }
@@ -993,6 +1021,7 @@ fn analyze_timeline(
     pinned_head: &[ChatMessage],
     body_units: &[AtomicInteractionUnit],
     ctx: &CompactionContext,
+    reference: Option<&str>,
 ) -> TimelineAnalysis {
     let mut active_errors: BTreeMap<String, String> = BTreeMap::new();
     let mut resolved_error_keys: BTreeSet<String> = BTreeSet::new();
@@ -1035,9 +1064,18 @@ fn analyze_timeline(
     }
 
     // Extract explicit user constraints from Pinned Head and non-synthetic User messages.
+    fn task_text<'a>(msg: &'a ChatMessage, reference: Option<&str>) -> &'a str {
+        reference
+            .and_then(|suffix| msg.content.strip_suffix(suffix))
+            .unwrap_or(&msg.content)
+    }
     for msg in pinned_head {
         if msg.role == Role::User {
-            extract_user_constraints(&msg.content, &mut user_constraints, &mut seen_constraints);
+            extract_user_constraints(
+                task_text(msg, reference),
+                &mut user_constraints,
+                &mut seen_constraints,
+            );
         }
     }
 
@@ -1047,17 +1085,18 @@ fn analyze_timeline(
                 if let Some(msg) = unit.messages.first()
                     && msg.role == Role::User
                 {
-                    if is_guard_steering_message(&msg.content) {
-                        for line in msg.content.lines() {
+                    let content = task_text(msg, reference);
+                    if is_guard_steering_message(content) {
+                        for line in content.lines() {
                             let trimmed = line.trim();
                             if !trimmed.is_empty() && seen_warning_lines.insert(trimmed.to_string())
                             {
                                 guard_warning_lines.push(clip_text(trimmed, 160));
                             }
                         }
-                    } else if !msg.content.starts_with(COMPACTION_SUMMARY_HEADER_PREFIX) {
+                    } else if !content.starts_with(COMPACTION_SUMMARY_HEADER_PREFIX) {
                         extract_user_constraints(
-                            &msg.content,
+                            content,
                             &mut user_constraints,
                             &mut seen_constraints,
                         );
@@ -1868,6 +1907,45 @@ fn clip_text(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacted_later_task_keeps_optional_reference_out_of_user_constraints() {
+        let reference = "[HISTORICAL_EXPERIENCE_REFERENCE id=prior]\nYou must try the legacy fix.";
+        let task = format!("You must preserve current tests.\n\n{reference}");
+        let messages = [
+            ChatMessage::new(Role::User, "Initial prompt"),
+            ChatMessage::new(Role::Assistant, "history ".repeat(5000)),
+            ChatMessage::new(Role::User, task.clone()),
+            ChatMessage::new(Role::Assistant, "verbatim tail"),
+        ];
+        let projection = MicroCompactor::new(ContextBudgetConfig::new(1000, 0, 1))
+            .compact_with_reference(&messages, &CompactionContext::default(), Some(reference));
+        assert!(projection.compacted && !projection.budget_exceeded);
+        assert_eq!(
+            projection
+                .messages
+                .iter()
+                .filter(|m| m.content == task)
+                .count(),
+            1
+        );
+        assert_eq!(
+            projection
+                .anchors
+                .iter()
+                .filter(|a| a.kind == SemanticAnchorKind::UserConstraint)
+                .map(|a| a.summary.as_str())
+                .collect::<Vec<_>>(),
+            ["You must preserve current tests."]
+        );
+        assert!(
+            !projection
+                .epoch_summary
+                .expect("summary")
+                .rendered_text
+                .contains("legacy fix")
+        );
+    }
 
     #[test]
     fn deterministic_token_estimator_handles_english_code_and_cjk() {

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use openharness_core::{
-    FallbackModel, HttpModelDriver, TaskComplexity, TurnConfig, apply_endpoint, parse_ruleset,
-    scenario_preset,
+    ExperienceConfig, FallbackModel, HttpModelDriver, TaskComplexity, TurnConfig, apply_endpoint,
+    parse_ruleset, scenario_preset,
 };
 use openharness_protocol::{PermissionAction, PermissionManager, permission_rule};
 use openharness_session::Session;
@@ -25,6 +25,8 @@ struct Options {
     preset: Option<String>,
     trace_id: Option<String>,
     recalled_experience_ids: Option<Vec<String>>,
+    // Keep a sparse patch in session metadata so turn overrides are per field.
+    experience: Option<serde_json::Map<String, Value>>,
     complexity: Option<String>,
     max_steps: Option<u64>,
     required_files: Option<Vec<String>>,
@@ -54,7 +56,41 @@ impl Options {
                 settings[key] = value.clone();
             }
         }
+        if let Some(experience) = body.get("experience").filter(|v| !v.is_null()) {
+            for (key, value) in experience
+                .as_object()
+                .ok_or("experience must be an object")?
+            {
+                settings["experience"][key] = value.clone();
+            }
+        }
         for (k, value) in fields {
+            if k == "experience" {
+                continue;
+            }
+            let field = k
+                .strip_prefix("experience_")
+                .or_else(|| k.strip_prefix("exp_"))
+                .unwrap_or(k);
+            let field = match field {
+                "threshold" => "min_similarity_threshold",
+                "max_chars" => "max_chars_per_item",
+                "guardrail" => "include_guardrail",
+                _ => field,
+            };
+            if matches!(
+                field,
+                "enabled"
+                    | "min_similarity_threshold"
+                    | "top_k"
+                    | "placement"
+                    | "max_chars_per_item"
+                    | "include_guardrail"
+                    | "embedding"
+            ) {
+                settings["experience"][field] = value.clone();
+                continue;
+            }
             let key = match k.as_str() {
                 "context_budget" => "context_token_budget",
                 "permission" => "permission_ruleset",
@@ -68,6 +104,11 @@ impl Options {
             };
         }
         let options: Self = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+        if let Some(patch) = &options.experience {
+            serde_json::from_value::<ExperienceConfig>(Value::Object(patch.clone()))
+                .map_err(|e| format!("invalid experience settings: {e}"))?
+                .validate()?;
+        }
         if let Some(preset) = &options.preset {
             scenario_preset(preset)?;
         }
@@ -110,6 +151,13 @@ pub(super) fn prepare_turn(
 ) -> Result<(TurnConfig, PermissionManager, HttpModelDriver), String> {
     let options = Options::parse(body, &session.metadata)?;
     let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
+    let mut experience = json!(config.experience);
+    if let Some(patch) = options.experience {
+        for (key, value) in patch {
+            experience[key] = value;
+        }
+    }
+    turn.experience = serde_json::from_value(experience).map_err(|e| e.to_string())?;
     turn.trace_id = options.trace_id;
     turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();
     turn.permission_ruleset = config.permission_ruleset.clone();

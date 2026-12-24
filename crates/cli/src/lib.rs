@@ -111,6 +111,13 @@ Options:\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
+  --experience-store <path>   Workspace JSONL experience bank\n  \
+  --no-experience             Disable recall\n  \
+  --exp-threshold <0..1>      Minimum similarity (default 0.60)\n  \
+  --exp-top-k <n>             Maximum references (default 1)\n  \
+  --exp-max-chars-per-item <n>   Strategy character limit (default 200)\n  \
+  --exp-placement <mode>      user_tail_guarded | system_head\n  \
+  --no-exp-guardrail          Omit the historical reference warning\n  \
   --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --auth-token <token>    Optional Bearer / X-OpenHarness-Token secret\n  \
   --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n"
@@ -127,6 +134,13 @@ Options:\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
+  --experience-store <path>   Workspace JSONL experience bank\n  \
+  --no-experience             Disable recall\n  \
+  --exp-threshold <0..1>      Minimum similarity (default 0.60)\n  \
+  --exp-top-k <n>             Maximum references (default 1)\n  \
+  --exp-max-chars-per-item <n>   Strategy character limit (default 200)\n  \
+  --exp-placement <mode>      user_tail_guarded | system_head\n  \
+  --no-exp-guardrail          Omit the historical reference warning\n  \
   --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --session <id>          Resume or target a specific session ID\n  \
   --provider <name>       Provider id (openai, anthropic, gemini, ...)\n  \
@@ -182,6 +196,8 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.context_token_budget = settings.context_budget;
     cfg.mcp = settings.mcp;
     cfg.telemetry = settings.telemetry;
+    cfg.experience = settings.experience;
+    cfg.experience_store = settings.experience_store;
     if let Some(host) = flag_value(args, "--host") {
         cfg.host = host;
     }
@@ -315,6 +331,8 @@ fn cmd_run(args: &[String]) -> CliOutput {
     };
     turn_cfg.context_token_budget = settings.context_budget.or(turn_cfg.context_token_budget);
     turn_cfg.mcp = settings.mcp;
+    turn_cfg.experience = settings.experience;
+    turn_cfg.experience_store = settings.experience_store;
     let toolkit = Toolkit::with_builtins();
     let permissions = turn_cfg.permissions();
     let mut driver = HttpModelDriver::new(provider_cfg).with_fallbacks(settings.fallbacks);
@@ -686,6 +704,7 @@ fn cmd_session(args: &[String]) -> CliOutput {
 // fall through to a live provider request or change the positional prompt.
 fn flag_spec(command: &str, name: &str) -> Option<bool> {
     match (command, name) {
+        ("run" | "serve", "--no-experience" | "--no-exp-guardrail") => Some(false),
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
         ("init" | "run" | "serve" | "doctor" | "session", "--workspace")
         | ("init" | "run" | "serve", "--preset")
@@ -694,8 +713,19 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
         | ("doctor" | "run" | "serve", "--mcp-config" | "--langfuse-host")
         | (
             "run" | "serve",
-            "--provider" | "--model" | "--base-url" | "--wire-api" | "--context-budget"
-            | "--fallback-model" | "--permission",
+            "--provider"
+            | "--model"
+            | "--base-url"
+            | "--wire-api"
+            | "--context-budget"
+            | "--fallback-model"
+            | "--permission"
+            | "--experience-store"
+            | "--exp-threshold"
+            | "--exp-top-k"
+            | "--exp-max-chars-per-item"
+            | "--exp-max-chars"
+            | "--exp-placement",
         )
         | (
             "run",

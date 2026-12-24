@@ -201,7 +201,7 @@ impl TurnTrace<'_> {
         &mut self,
         reason: TurnStopReason,
         answer: &str,
-        protection: KernelProtection,
+        protection: &KernelProtection,
     ) {
         self.finished = true;
         let cfg = self.config;
@@ -209,7 +209,13 @@ impl TurnTrace<'_> {
         metadata["preset"] = json!(cfg.preset);
         metadata["stop_reason"] = json!(reason);
         metadata["turn_id"] = json!(cfg.turn_id);
-        metadata["recalled_experience_ids"] = json!(cfg.recalled_experience_ids);
+        let mut ids = cfg.recalled_experience_ids.clone();
+        for hit in &protection.recalled_experiences {
+            if !ids.contains(&hit.exp_id) {
+                ids.push(hit.exp_id.clone());
+            }
+        }
+        metadata["recalled_experience_ids"] = json!(ids);
         let end = now_ms().max(self.start);
         self.send(
             "span-create",
@@ -248,7 +254,7 @@ impl Drop for TurnTrace<'_> {
     fn drop(&mut self) {
         // Persistence or tool setup may fail before the normal terminal event.
         if !self.finished {
-            self.finish(TurnStopReason::Failed, "", self.initial);
+            self.finish(TurnStopReason::Failed, "", &self.initial.clone());
         }
     }
 }
