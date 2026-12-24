@@ -129,7 +129,40 @@ Accepted field aliases on both `POST /v1/sessions` and `POST /v1/sessions/{sessi
 ### `GET /v1/sessions` and `GET /v1/sessions/{session_id}`
 
 - `GET /v1/sessions`: lists persisted sessions (`session_id`, `workspace`, `status`, `message_count`, `metadata`).
-- `GET /v1/sessions/{session_id}`: returns full durable session state (`session_id`, `workspace`, `status`, `messages`, `artifacts`, `executions`, `metadata`).
+- `GET /v1/sessions/{session_id}`: returns full durable session state (`session_id`, `workspace`, `status`, `messages`, `artifacts`, `executions`, `metadata`). Note that `executions` is serialized as an **`execution_id`-keyed JSON object/map** (`BTreeMap<String, DurableExecutionRecord>`, not an array), where each turn execution record carries its synchronized `status` and `stop_reason`:
+
+```json
+{
+  "session_id": "sess_1766563190000_1",
+  "workspace": "/path/to/workspace",
+  "status": "stop",
+  "messages": [
+    { "role": "user", "content": "Fix the boundary bug in pricing.py and run unit tests.", "metadata": {} }
+  ],
+  "artifacts": [],
+  "executions": {
+    "turn_1766563200000_1": {
+      "schema_version": "openagent.execution.v1",
+      "execution_id": "turn_1766563200000_1",
+      "session_id": "sess_1766563190000_1",
+      "kind": "turn",
+      "status": "completed",
+      "stop_reason": "completed",
+      "phase": "finalize",
+      "attempt": 1,
+      "idempotency_key": "turn:turn_1766563200000_1",
+      "created_at_ms": 1766563200000,
+      "updated_at_ms": 1766563202450,
+      "metadata": {
+        "prompt": "Fix the boundary bug in pricing.py and run unit tests."
+      }
+    }
+  },
+  "metadata": {
+    "preset": "guarded-fix"
+  }
+}
+```
 
 ---
 
@@ -176,7 +209,7 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
     "events_url": "/v1/turns/turn_1766563200000_1/events"
   }
   ```
-- **Synchronous mode (`"async": false` or `?async=false`)** — waits for turn execution and returns `200 OK` with `TurnStateSnapshot`. When a synchronous turn suspends on an `ask` tool approval gate without an interactive waiter, it returns promptly with pending approval state (`status: "awaiting_approval"` / `"waiting_approval"` and `pending_approvals` populated) rather than hanging the HTTP connection indefinitely, allowing the caller to resolve the approval via `POST /v1/turns/{turn_id}/approvals/{request_id}`.
+- **Synchronous mode (`"async": false` or `?async=false`)** — waits for turn execution and returns `200 OK` with `TurnStateSnapshot`. When a synchronous turn suspends on an `ask` tool approval gate without an interactive waiter, it returns promptly with `status: "awaiting_approval"`, `stop_reason: "awaiting_approval"`, and `pending_approvals` populated rather than hanging the HTTP connection indefinitely, allowing the caller to resolve the approval via `POST /v1/turns/{turn_id}/approvals/{request_id}`.
 - **Concurrent session lease conflict (`409 Conflict`)** — only one turn may hold a session lease at a time across CLI and Sidecar processes. Concurrent turn submissions against an active session receive:
   ```json
   {
@@ -224,13 +257,14 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 
 ### `GET /v1/turns/{turn_id}`
 
-Returns the current durable `TurnStateSnapshot` (`200 OK`), including cross-vendor `NormalizedUsage` and `KernelProtection` counters:
+Returns the current durable `TurnStateSnapshot` (`200 OK`), including machine-readable `stop_reason`, cross-vendor `NormalizedUsage`, and `KernelProtection` counters:
 
 ```json
 {
   "turn_id": "turn_1766563200000_1",
   "session_id": "sess_1766563190000_1",
   "status": "completed",
+  "stop_reason": "completed",
   "prompt": "Fix the boundary bug in pricing.py and run unit tests.",
   "answer": "Updated pricing.py to use >= 10_000 and verified unit tests pass.",
   "steps": 4,
@@ -278,6 +312,20 @@ Returns the current durable `TurnStateSnapshot` (`200 OK`), including cross-vend
 }
 ```
 
+#### `stop_reason` Values (Synchronized Across Snapshot, Execution Map & SSE)
+
+`stop_reason` is omitted while a turn is actively `queued` or `running`, and populated consistently on `TurnStateSnapshot`, `executions[turn_id]`, and terminal SSE `params` whenever the turn pauses on synchronous approval or reaches a terminal state:
+
+| `stop_reason` | Corresponding `status` | Meaning |
+| --- | --- | --- |
+| `"completed"` | `"completed"` | Model finished cleanly and all required closeout deliverables passed |
+| `"awaiting_approval"` | `"awaiting_approval"` | Synchronous (`"async": false`) turn paused at an `ask` approval gate (`pending_approvals` populated) |
+| `"step_budget_exhausted"` | `"incomplete"` | Turn exhausted `max_steps` before producing a complete final answer |
+| `"closeout_artifacts_missing"` | `"incomplete"` | Turn ended with missing or failing `required_files` / `required_commands` |
+| `"cancelled"` | `"cancelled"` | Turn was cancelled via `POST /v1/turns/{turn_id}/cancel` or shutdown |
+| `"failed"` | `"failed"` | Unrecoverable provider or runtime error (`error` populated) |
+| `"interrupted"` | `"interrupted"` | In-flight turn recovered as interrupted after an unclean process restart |
+
 ---
 
 ### `GET /v1/turns/{turn_id}/events`
@@ -298,7 +346,7 @@ Resume & control options:
 
 Event `method` catalog:
 
-- Turn lifecycle: `turn/started`, `turn/completed`, `turn/failed`, `turn/cancelled`, `turn/interrupted` (terminal events include cumulative `usage` and `kernel_protection` in `params`)
+- Turn lifecycle: `turn/started`, `turn/completed`, `turn/failed`, `turn/cancelled`, `turn/interrupted` (terminal events include `stop_reason` along with cumulative `usage` and `kernel_protection` in `params`)
 - Agent output: `item/agentMessage/delta`
 - Tool execution: `item/toolCall/started`, `item/toolCall/completed`, `item/toolCall/failed`
 - Context folding & compaction: `tool/output_folded`, `context/compacted`

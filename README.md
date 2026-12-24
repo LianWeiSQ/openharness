@@ -23,7 +23,7 @@ Initialize workspace defaults and start the Sidecar server:
 ./target/release/openharness serve --host 127.0.0.1 --port 8787
 ```
 
-Open **`http://127.0.0.1:8787/`** (or `/studio`) in your browser to use the built-in 44 KB single-file **OpenHarness Studio** ([crates/http/assets/studio.html](crates/http/assets/studio.html)):
+Open **`http://127.0.0.1:8787/`** (or `/studio`) in your browser to load the bundled 44 KB single-file **OpenHarness Studio** ([crates/http/assets/studio.html](crates/http/assets/studio.html), resolved from `OPENHARNESS_STUDIO_HTML`, workspace, or executable directory, with a minimal built-in fallback status page):
 
 - Launch **Repo Doctor**, **Guarded Bugfix**, or **Incident Log Triage** in one click (synced with `GET /v1/presets`).
 - Inspect formatted tool arguments inline and click **Approve** or **Deny** whenever file edits or shell commands pause on an approval gate (`POST /v1/turns/{turn_id}/approvals/{request_id}`).
@@ -197,10 +197,10 @@ Complete request/response schemas, status codes, and SSE event payloads are docu
 | `GET /v1/presets` | List built-in scenario presets (`repo-doctor`, `guarded-fix`, `log-triage`) and budget defaults |
 | `POST /v1/sessions` | Create a durable session with optional `preset`, `permission_ruleset`, `context_token_budget`, `fallback_models` |
 | `GET /v1/sessions` | List persisted sessions |
-| `GET /v1/sessions/{session_id}` | Inspect full session state, messages, folded `artifacts`, and fenced `executions` |
+| `GET /v1/sessions/{session_id}` | Inspect full session state, messages, folded `artifacts`, and `execution_id`-keyed `executions` map |
 | `GET /v1/sessions/{session_id}/artifacts/{artifact_id}` | Read paginated line-numbered slice (`?offset=0&limit=100`) of a folded tool output |
 | `POST /v1/sessions/{session_id}/turns` | Submit a turn (`202` async with `events_url`, `200` sync, or `409 lease_conflict` on concurrent active turn) |
-| `GET /v1/turns/{turn_id}` | Read `TurnStateSnapshot` (`status`, `usage`, `kernel_protection`, `pending_approvals`, `warnings`, `answer`) |
+| `GET /v1/turns/{turn_id}` | Read `TurnStateSnapshot` (`status`, `stop_reason`, `usage`, `kernel_protection`, `pending_approvals`, `warnings`, `answer`) |
 | `GET /v1/turns/{turn_id}/events` | Stream `SidecarEvent` SSE frames with `Last-Event-ID` / `?cursor=` resume |
 | `POST /v1/turns/{turn_id}/approvals/{request_id}` | Approve or deny a paused tool call (`{"decision":"approve"\|"deny","reason":"..."}`) |
 | `POST /v1/turns/{turn_id}/cancel` | Idempotently cancel a running or approval-paused turn |
