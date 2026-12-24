@@ -13,6 +13,7 @@ uv.lock
 .ruff_cache/
 .coverage
 .openagent/
+.openharness/
 node_modules/
 htmlcov/
 dist/

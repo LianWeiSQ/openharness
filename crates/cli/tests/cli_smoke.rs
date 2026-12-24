@@ -406,3 +406,43 @@ fn guarded_fix_sanitizes_subprocess_env_and_blocks_outside_paths() {
     server.join().expect("provider");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn invalid_flags_and_missing_credentials_do_not_create_a_ledger() {
+    let root = temp_dir("preflight");
+    for command in [
+        "run", "serve", "init", "doctor", "session", "version", "help",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+            .current_dir(&root)
+            .args([command, "--bogus-flag=oops"])
+            .output()
+            .expect("CLI");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--bogus-flag"));
+    }
+    for args in [
+        vec!["run", "hello", "--bogus-flag"],
+        vec!["run", "hello", "--max-steps", "bad"],
+        vec!["run", "hello", "--permission"],
+        vec!["run", "hello", "--model", "-y"],
+        vec!["run", "hello", "--format", "bad"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("CLI");
+        assert_eq!(out.status.code(), Some(2));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+        .current_dir(&root)
+        .env_clear()
+        .args(["run", "hello", "--provider", "openai"])
+        .output()
+        .expect("CLI");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing_api_key"));
+    assert!(!root.join(".openharness").exists());
+    let _ = fs::remove_dir_all(root);
+}

@@ -40,6 +40,8 @@ impl<'a> TurnTools<'a> {
         // ExecutionGuard owns authorization. ToolContext keeps the strict workspace
         // boundary, sensitive-file rules and subprocess environment policy.
         ctx.dangerously_skip_permissions = true;
+        // ContextPack persists and folds the full redacted read once.
+        ctx.defer_read_folding = true;
         ctx.agent_options.insert(
             "artifacts_dir".into(),
             json!(store.artifacts_dir(&config.session_id)),

@@ -45,6 +45,19 @@ pub struct ApprovalRequestRecord {
     pub resolved_at_ms: Option<u64>,
 }
 
+/// Stable machine-readable reason a turn stopped or yielded for approval.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStopReason {
+    Completed,
+    StepBudgetExhausted,
+    CloseoutArtifactsMissing,
+    AwaitingApproval,
+    Cancelled,
+    Failed,
+    Interrupted,
+}
+
 /// Cumulative counters for one turn, also published on the terminal SSE event.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]

@@ -1097,7 +1097,7 @@ fn analyze_timeline(
             } else {
                 succeeded_bash_commands
                     .iter()
-                    .any(|ran| ran.trim() == cmd.trim())
+                    .any(|ran| crate::guard::satisfies_required_command(ran, cmd))
             };
             let status = if passed { "passed" } else { "pending" };
             anchors.push(SemanticAnchor {

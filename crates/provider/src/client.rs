@@ -100,6 +100,56 @@ impl ProviderRequestConfig {
         }
     }
 
+    /// Check configuration and credentials without opening a connection.
+    pub fn preflight(&self) -> Result<(), ProviderError> {
+        self.checked_endpoint().map(|_| ())
+    }
+
+    fn checked_endpoint(&self) -> Result<(String, String, Option<String>), ProviderError> {
+        let provider = normalize_provider(Some(&self.provider)).map_err(|err| {
+            ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                &self.provider,
+                &self.model,
+                None,
+                Some("invalid_provider".to_string()),
+                err,
+            )
+        })?;
+        let api_key = self.resolved_api_key();
+        let requires_key = provider_requires_api_key(&provider).unwrap_or(true);
+        let base_url = self.resolved_base_url().trim_end_matches('/').to_string();
+        let url = reqwest::Url::parse(&base_url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::InvalidRequest,
+                    &provider,
+                    &self.model,
+                    None,
+                    Some("invalid_base_url".into()),
+                    "invalid provider base URL",
+                )
+            })?;
+        let is_local_endpoint = url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if requires_key && api_key.is_none() && !is_local_endpoint {
+            return Err(ProviderError::new(
+                ProviderErrorKind::AuthenticationFailed,
+                &provider,
+                &self.model,
+                None,
+                Some("missing_api_key".to_string()),
+                format!(
+                    "missing API key for provider `{provider}` (set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENHARNESS_API_KEY)"
+                ),
+            ));
+        }
+
+        Ok((provider, base_url, api_key))
+    }
+
     #[must_use]
     pub fn resolved_api_key(&self) -> Option<String> {
         match &self.api_key {
@@ -203,34 +253,7 @@ pub(crate) fn call_provider_step_once(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<SingleAttemptOutput, ProviderError> {
-    let provider = normalize_provider(Some(&config.provider)).map_err(|err| {
-        ProviderError::new(
-            ProviderErrorKind::InvalidRequest,
-            &config.provider,
-            &config.model,
-            None,
-            Some("invalid_provider".to_string()),
-            err,
-        )
-    })?;
-    let api_key = config.resolved_api_key();
-    let requires_key = provider_requires_api_key(&provider).unwrap_or(true);
-    let base_url = config.resolved_base_url().trim_end_matches('/').to_string();
-    let is_local_endpoint = base_url.starts_with("http://127.0.0.1")
-        || base_url.starts_with("http://localhost")
-        || base_url.starts_with("http://[::1]");
-    if requires_key && api_key.is_none() && !is_local_endpoint {
-        return Err(ProviderError::new(
-            ProviderErrorKind::AuthenticationFailed,
-            &provider,
-            &config.model,
-            None,
-            Some("missing_api_key".to_string()),
-            format!(
-                "missing API key for provider `{provider}` (set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENHARNESS_API_KEY)"
-            ),
-        ));
-    }
+    let (provider, base_url, api_key) = config.checked_endpoint()?;
 
     let effective_timeout_ms = if config.timeout_ms == 0 {
         default_timeout_ms()

@@ -1012,3 +1012,71 @@ fn subprocess_output_capture_is_strictly_bounded() -> Result<(), Box<dyn Error>>
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn bash_operands_obey_the_workspace_even_with_full_permissions() -> Result<(), Box<dyn Error>> {
+    let root = unique_temp_dir("bash-boundary")?;
+    let workspace = root.join("ws");
+    fs::create_dir_all(workspace.join("sub"))?;
+    fs::write(root.join("outside"), "canary")?;
+    fs::write(workspace.join("ordinary file"), "inside")?;
+    std::os::unix::fs::symlink(root.join("outside"), workspace.join("escape_link"))?;
+    let toolkit = Toolkit::with_builtins();
+    let mut ctx = ToolContext::new(&workspace);
+    ctx.dangerously_skip_permissions = true;
+    for (code, commands) in [
+        (
+            "workspace_boundary_denied",
+            &[
+                "cat escape_link",
+                "cat ../outside",
+                "cat /etc/hosts",
+                "cat \"$HOME/.ssh/config\"",
+                "cat ./sub/../../outside",
+                "cat <escape_link",
+                "cd sub && cat ../escape_link",
+                "printf x > marker; cat '../outside'",
+                "cat /root/secret",
+                "cat ~/private",
+            ][..],
+        ),
+        (
+            "sensitive_file_denied",
+            &[
+                "cat .env",
+                "cat '.env.local'",
+                "cat auth.json",
+                "cat id_rsa",
+                "cat id_ed25519",
+                "cat host.pem",
+                "cat .git/credentials",
+                "printf x>.env",
+                "cat .e\"nv\"",
+                "cat --file=auth.json",
+                "cd sub && cat ../.git/credentials",
+            ][..],
+        ),
+    ] {
+        for command in commands {
+            let result = toolkit.execute("bash", json!({"command":command}), "deny", &mut ctx);
+            assert_eq!(result.metadata["error_kind"], code, "{command} {result:?}");
+            assert!(result.error.expect("denied command").contains(code));
+        }
+    }
+    assert!(!workspace.join("marker").exists());
+    for command in [
+        "/bin/echo ok",
+        "cargo test --help",
+        "cat 'ordinary file'",
+        "cd sub && cat ../ordinary\\ file",
+        "python3 -c 'print(42)'",
+        "printf ok > safe && cat safe",
+    ] {
+        let result = toolkit.execute("bash", json!({"command":command}), "allow", &mut ctx);
+        assert!(result.error.is_none(), "{command} {result:?}");
+        assert_eq!(result.metadata["returncode"], 0, "{command} {result:?}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

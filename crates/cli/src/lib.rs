@@ -59,30 +59,20 @@ impl CliOutput {
 
 #[must_use]
 pub fn run_cli(args: &[String]) -> CliOutput {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    let Some(command) = args.first() else {
+        return CliOutput::ok(root_help());
+    };
+    if let Err(message) = validate_flags(command, &args[1..]) {
+        return CliOutput::err(2, format!("{message}\n"));
+    }
+    if matches!(command.as_str(), "-h" | "--help" | "help") {
         return CliOutput::ok(root_help());
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
         return CliOutput::ok(format!("{BIN_NAME} {VERSION}\n"));
     }
 
-    for (index, arg) in args.iter().enumerate() {
-        if matches!(
-            arg.as_str(),
-            "--preset"
-                | "--workspace"
-                | "--require-cmd"
-                | "--fallback-model"
-                | "--context-budget"
-                | "--mcp-config"
-        ) && args
-            .get(index + 1)
-            .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
-        {
-            return CliOutput::err(2, format!("missing value for {arg}\n"));
-        }
-    }
-    match args[0].as_str() {
+    match command.as_str() {
         "init" => config::init(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -283,6 +273,9 @@ fn cmd_run(args: &[String]) -> CliOutput {
     let auto_approve = args.iter().any(|a| a == "--yes" || a == "-y");
     let required_files = repeated_flag_values(args, "--require-file");
 
+    if let Err(err) = provider_cfg.preflight() {
+        return CliOutput::err(1, format!("provider error: {err}\n"));
+    }
     let store = FileSessionStore::new(&session_root);
     let session_id = flag_value(args, "--session").unwrap_or_else(|| format!("sess_{}", now_ms()));
     let turn_id = format!("turn_{}_{}", now_ms(), std::process::id());
@@ -654,6 +647,62 @@ fn cmd_session(args: &[String]) -> CliOutput {
     }
 }
 
+// Some(true) means a value is required. An unrecognized flag must never
+// fall through to a live provider request or change the positional prompt.
+fn flag_spec(command: &str, name: &str) -> Option<bool> {
+    match (command, name) {
+        (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
+        ("init" | "run" | "serve" | "doctor" | "session", "--workspace")
+        | ("init" | "run" | "serve", "--preset")
+        | ("session" | "run" | "serve", "--session-root")
+        | ("session" | "doctor" | "run", "--format")
+        | ("doctor" | "run" | "serve", "--mcp-config")
+        | (
+            "run" | "serve",
+            "--provider" | "--model" | "--base-url" | "--wire-api" | "--context-budget"
+            | "--fallback-model" | "--permission",
+        )
+        | (
+            "run",
+            "--session" | "--complexity" | "--max-steps" | "--require-file" | "--require-cmd",
+        )
+        | ("serve", "--host" | "--port" | "--auth-token") => Some(true),
+        _ => None,
+    }
+}
+
+fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        match flag_spec(command, flag) {
+            None => return Err(format!("unknown flag for {command}: {flag}")),
+            Some(false) if inline.is_some() => return Err(format!("{flag} does not take a value")),
+            Some(false) => continue,
+            Some(true) => {}
+        }
+        let value = inline
+            .or_else(|| iter.next().map(String::as_str))
+            .filter(|v| !v.trim().is_empty() && (inline.is_some() || !v.starts_with('-')))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--format" if !matches!(value, "text" | "json") => {
+                return Err("invalid --format (expected text or json)".into());
+            }
+            "--wire-api" if !matches!(value, "chat_completions" | "responses") => {
+                return Err("invalid --wire-api (expected chat_completions or responses)".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn has_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "-h" || a == "--help")
 }
@@ -692,30 +741,11 @@ fn repeated_flag_values(args: &[String], flag: &str) -> Vec<String> {
 }
 
 fn positional_prompt(args: &[String]) -> String {
-    let value_flags = [
-        "--workspace",
-        "--session-root",
-        "--session",
-        "--provider",
-        "--model",
-        "--base-url",
-        "--wire-api",
-        "--complexity",
-        "--max-steps",
-        "--require-file",
-        "--require-cmd",
-        "--preset",
-        "--fallback-model",
-        "--context-budget",
-        "--mcp-config",
-        "--permission",
-        "--format",
-    ];
     let mut positionals = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if value_flags.contains(&arg.as_str()) {
+        if flag_spec("run", arg) == Some(true) {
             i += 2;
             continue;
         }
