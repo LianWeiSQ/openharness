@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OpenHarness Studio</title>
+<style>
+:root{--bg:#f7f4ed;--bg2:#efeae0;--surf:#fff;--surf2:#faf8f3;--ink:#1e2229;--ink2:#555d6b;--ink3:#868e9c;--bd:#e3ddd1;--bd2:#cfc7b8;--code:#f3efe6;--acc:#b45309;--acc2:#92400e;--acc-bg:#fef3c7;--ok:#15803d;--ok-bg:#dcfce7;--warn:#b45309;--warn-bg:#fef3c7;--err:#b91c1c;--err-bg:#fee2e2;--info:#1d4ed8;--info-bg:#dbeafe;--sh:0 1px 3px rgba(28,25,20,.06);--sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;--mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+[data-theme="dark"]{--bg:#16181d;--bg2:#1c1f26;--surf:#21252e;--surf2:#272c37;--ink:#eceae4;--ink2:#a7aebc;--ink3:#737b8c;--bd:#313744;--bd2:#434b5c;--code:#181b22;--acc:#e08a3c;--acc2:#eea058;--acc-bg:rgba(224,138,60,.16);--ok:#4ade80;--ok-bg:rgba(74,222,128,.14);--warn:#fbbf24;--warn-bg:rgba(251,191,36,.15);--err:#f87171;--err-bg:rgba(248,113,113,.15);--info:#60a5fa;--info-bg:rgba(96,165,250,.15);--sh:0 2px 6px rgba(0,0,0,.28)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--ink);font:13.5px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--bd);background:var(--surf);border-radius:6px;padding:5px 10px}
+button:hover:not(:disabled){background:var(--surf2);border-color:var(--bd2)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.btn-p{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+.btn-p:hover:not(:disabled){background:var(--acc2);border-color:var(--acc2)}
+[data-theme="dark"] .btn-p{color:#16181d}
+.btn-ok{background:var(--ok);color:#fff;border-color:var(--ok);font-weight:600}
+[data-theme="dark"] .btn-ok{color:#0f1712}
+.btn-err{background:transparent;color:var(--err);border-color:var(--err);font-weight:500}
+.btn-err:hover:not(:disabled){background:var(--err-bg)}
+input,select,textarea{background:var(--surf);border:1px solid var(--bd);border-radius:6px;padding:5px 8px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--acc)}
+.topbar,.s-head,.scen-hd,.p-foot,.msg-hd,.evt,.apr-hd,.p-hd,.s-nav,.stbar,.a-btn,.s-meta{display:flex;align-items:center;justify-content:space-between}
+.sidebar,.main,.drawer,.s-list,.s-item,.p-card,.tl,.apr,.comp,.d-scroll,.panel,.w-list,.a-list{display:flex;flex-direction:column}
+.brand,.top-r,.pill,.conn label,.evt-l,.apr-t,.apr-act,.c-opts,.c-opts label,.st-g{display:flex;align-items:center}
+.app{display:grid;grid-template-rows:auto auto 1fr auto;height:100vh;overflow:hidden}
+.topbar{gap:12px;padding:8px 16px;background:var(--surf);border-bottom:1px solid var(--bd)}
+.brand{gap:10px}
+.mark{width:26px;height:26px;border-radius:6px;background:var(--acc-bg);color:var(--acc);display:grid;place-items:center;font:700 13px var(--mono);border:1px solid var(--bd)}
+.b-title{font-weight:700;font-size:14.5px}.b-sub{color:var(--ink3);font-size:12px}
+.top-r{gap:8px;flex-wrap:wrap}
+.pill{gap:5px;padding:2px 8px;border-radius:999px;font:11.5px var(--mono);border:1px solid var(--bd);background:var(--surf2);color:var(--ink2)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ink3)}.dot.ok{background:var(--ok)}.dot.err{background:var(--err)}
+.conn{display:none;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 16px;background:var(--bg2);border-bottom:1px solid var(--bd);font-size:12px}
+.conn.open{display:flex}.conn label{gap:5px;color:var(--ink2)}.conn input{font:12px var(--mono);padding:4px 7px}
+.ws{display:grid;grid-template-columns:210px 1fr 335px;overflow:hidden;min-height:0}
+@media(max-width:1060px){.ws{grid-template-columns:175px 1fr 285px}}
+@media(max-width:820px){.ws{grid-template-columns:1fr}.sidebar,.drawer{display:none}}
+.sidebar{background:var(--bg2);border-right:1px solid var(--bd);min-height:0}
+.s-head{padding:9px 12px;border-bottom:1px solid var(--bd);font-weight:600;font-size:12.5px;color:var(--ink2)}
+.s-list{flex:1;overflow-y:auto;padding:8px;gap:5px}
+.s-item{text-align:left;padding:7px 9px;border-radius:7px;border:1px solid transparent;background:transparent;gap:3px}
+.s-item:hover{background:var(--surf);border-color:var(--bd)}.s-item.active{background:var(--surf);border-color:var(--acc);box-shadow:var(--sh)}
+.s-title{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.s-meta{font:11px var(--mono);color:var(--ink3)}
+.main,.drawer{min-height:0;overflow:hidden}
+.scen-box{padding:10px 16px;border-bottom:1px solid var(--bd);background:var(--surf2)}
+.scen-hd{margin-bottom:8px}.scen-hd h2{font-size:12px;font-weight:600;color:var(--ink2)}
+.scen-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:940px){.scen-grid{grid-template-columns:1fr}}
+.p-card{background:var(--surf);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;justify-content:space-between;gap:8px;box-shadow:var(--sh);cursor:pointer}
+.p-card:hover{border-color:var(--bd2)}.p-card.sel{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.p-top{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}
+.p-name{font-weight:700;font-size:13.5px}
+.p-tag{font:10.5px var(--mono);padding:1px 6px;border-radius:4px;background:var(--code);color:var(--ink2);white-space:nowrap}
+.p-desc{font-size:12px;color:var(--ink2);line-height:1.42;margin-top:4px}
+.p-foot{gap:6px}.p-foot button{font-size:11.5px;padding:3px 9px}
+.tl{flex:1;overflow-y:auto;padding:14px 18px;gap:9px}
+.empty{margin:auto;text-align:center;max-width:440px;color:var(--ink3);padding:24px}.empty h3{color:var(--ink2);font-size:14px;margin-bottom:6px}
+.msg{border:1px solid var(--bd);border-radius:8px;padding:10px 13px;background:var(--surf);box-shadow:var(--sh)}
+.msg.user{background:var(--surf2);border-left:3px solid var(--ink2)}.msg.assistant{border-left:3px solid var(--acc)}
+.msg-hd{font:11px var(--mono);color:var(--ink3);margin-bottom:4px}.msg-bd{white-space:pre-wrap;word-break:break-word}
+.evt{gap:8px;padding:5px 10px;border-radius:6px;background:var(--code);border:1px solid var(--bd);font:12px var(--mono)}
+.evt-l{gap:7px;min-width:0;overflow:hidden}.evt-l .sum{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink2)}
+.bdg{display:inline-block;padding:1px 6px;border-radius:4px;font:600 10.5px var(--mono);white-space:nowrap}
+.b-info{background:var(--info-bg);color:var(--info)}.b-ok{background:var(--ok-bg);color:var(--ok)}
+.b-warn{background:var(--warn-bg);color:var(--warn)}.b-err{background:var(--err-bg);color:var(--err)}
+.apr{border:1.5px solid var(--warn);background:var(--surf);border-radius:9px;padding:11px 14px;box-shadow:var(--sh);gap:8px}
+.apr.done{border-color:var(--bd);opacity:.92}.apr-hd{gap:8px}.apr-t{font-weight:700;color:var(--warn);gap:6px}
+.apr-pre{background:var(--code);border:1px solid var(--bd);border-radius:6px;padding:8px 10px;font:11.5px var(--mono);max-height:155px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.apr-act{gap:8px;flex-wrap:wrap}.apr-act input{flex:1;min-width:160px;font-size:12px}
+.comp{border-top:1px solid var(--bd);background:var(--surf);padding:10px 16px;gap:8px}
+.c-opts{gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink2)}.c-opts label{gap:4px}
+.c-opts select,.c-opts input{font-size:12px;padding:3px 6px}.req-in{flex:1;min-width:170px;font-family:var(--mono)}
+.c-row{display:flex;gap:8px;align-items:flex-end}.c-row textarea{flex:1;resize:vertical;min-height:50px;max-height:140px;padding:7px 10px;line-height:1.45}
+.drawer{background:var(--bg2);border-left:1px solid var(--bd)}.d-scroll{flex:1;overflow-y:auto;padding:10px 12px;gap:11px}
+.panel{background:var(--surf);border:1px solid var(--bd);border-radius:8px;padding:10px;gap:7px}
+.p-hd{font-size:12px;font-weight:700;color:var(--ink2)}.kvs{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.kv{background:var(--surf2);border:1px solid var(--bd);border-radius:6px;padding:5px 8px}
+.kv-k{font-size:10.5px;color:var(--ink3)}.kv-v{font:600 12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w-list,.a-list{gap:5px;font-size:12px}.w-item{padding:6px 8px;border-radius:6px;background:var(--warn-bg);border:1px solid var(--bd);font-size:11.5px}
+.w-item code{font:700 11px var(--mono)}.a-btn{text-align:left;padding:6px 8px;border-radius:6px;font:11.5px var(--mono);gap:6px}
+.a-btn.active{border-color:var(--acc);background:var(--acc-bg)}
+.s-box{background:var(--code);border:1px solid var(--bd);border-radius:6px;padding:8px;font:11px/1.45 var(--mono);max-height:245px;overflow:auto;white-space:pre}
+.s-nav{gap:5px;font:11.5px var(--mono)}.s-nav input{width:62px;padding:2px 5px;font:11.5px var(--mono)}
+.stbar{gap:10px;flex-wrap:wrap;padding:5px 16px;background:var(--surf);border-top:1px solid var(--bd);font:11.5px var(--mono);color:var(--ink2)}
+.st-g{gap:12px;flex-wrap:wrap}.st-g b{color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="app">
+<header class="topbar">
+<div class="brand"><div class="mark">OH</div><div><div class="b-title">OpenHarness Studio</div><div class="b-sub" id="brandSub"></div></div></div>
+<div class="top-r">
+<span class="pill" title="/healthz"><span class="dot" id="hDot"></span><span id="hTxt">--</span></span>
+<span class="pill" id="wsPill">--</span>
+<button type="button" id="btnConn"></button><button type="button" id="btnLang">EN</button><button type="button" id="btnTheme"></button>
+</div>
+</header>
+<div class="conn" id="connBar">
+<label><span data-k="apiUrl"></span><input type="url" id="inApi" size="24" placeholder="http://127.0.0.1:8787"></label>
+<label><span data-k="authToken"></span><input type="password" id="inTok" size="16" placeholder="Bearer token"></label>
+<label><span data-k="providerOpt"></span><input type="text" id="inProv" size="9" placeholder="openai"></label>
+<label><span data-k="modelOpt"></span><input type="text" id="inMod" size="14" placeholder="default"></label>
+<label><span data-k="baseUrlOpt"></span><input type="url" id="inLlmUrl" size="20" placeholder="optional base_url"></label>
+<button type="button" class="btn-p" id="btnSaveConn" data-k="connectBtn"></button>
+</div>
+<div class="ws">
+<aside class="sidebar">
+<div class="s-head"><span data-k="sessionsTitle"></span><div style="display:flex;gap:4px"><button type="button" id="btnRefSess" title="Refresh">↻</button><button type="button" class="btn-p" id="btnNewSess" style="padding:2px 8px;font-size:12px" data-k="newSess"></button></div></div>
+<div class="s-list" id="sessList"></div>
+</aside>
+<main class="main">
+<section class="scen-box">
+<div class="scen-hd"><h2 data-k="scenariosTitle"></h2><span class="pill" id="presetSrc"></span></div>
+<div class="scen-grid" id="scenGrid"></div>
+</section>
+<section class="tl" id="timeline"></section>
+<footer class="comp">
+<div class="c-opts">
+<label><span data-k="permLabel"></span><select id="selPerm"><option value="plan_only">plan_only</option><option value="readonly">readonly</option><option value="full">full</option></select></label>
+<label><span data-k="compLabel"></span><select id="selComp"><option value="inspection">inspection (8)</option><option value="engineering" selected>engineering (24)</option><option value="quick">quick (4)</option><option value="multi_file">multi_file (36)</option><option value="benchmark">benchmark (80)</option></select></label>
+<label><span data-k="foldLabel"></span><input type="number" id="inFold" value="16384" min="512" step="1024" style="width:76px"> B</label>
+<label style="flex:1;min-width:210px"><span data-k="reqCmdLabel"></span><input type="text" id="inReqCmd" class="req-in"></label>
+</div>
+<div class="c-row">
+<textarea id="inPrompt" rows="2"></textarea>
+<div style="display:flex;flex-direction:column;gap:6px">
+<button type="button" class="btn-p" id="btnSend" style="padding:8px 16px" data-k="runBtn"></button>
+<button type="button" class="btn-err" id="btnCancel" style="display:none;font-size:12px" data-k="cancelBtn"></button>
+</div>
+</div>
+</footer>
+</main>
+<aside class="drawer">
+<div class="s-head"><span data-k="drawerTitle"></span><span class="pill" id="closeoutPill">not_required</span></div>
+<div class="d-scroll">
+<div class="panel">
+<div class="p-hd"><span data-k="guardMetricsTitle"></span></div>
+<div class="kvs">
+<div class="kv"><div class="kv-k" data-k="kvSteps"></div><div class="kv-v" id="kvSteps">0 / --</div></div>
+<div class="kv"><div class="kv-k" data-k="kvTools"></div><div class="kv-v" id="kvTools">0</div></div>
+<div class="kv"><div class="kv-k" data-k="kvRedacted"></div><div class="kv-v" id="kvRedacted">0</div></div>
+<div class="kv"><div class="kv-k" data-k="kvCompacted"></div><div class="kv-v" id="kvCompacted">0 tok</div></div>
+<div class="kv"><div class="kv-k" data-k="kvLease"></div><div class="kv-v" id="kvLease">--</div></div>
+<div class="kv"><div class="kv-k" data-k="kvRepeat"></div><div class="kv-v" id="kvRepeat">0</div></div>
+</div>
+</div>
+<div class="panel"><div class="p-hd"><span data-k="warningsTitle"></span><span class="bdg b-warn" id="warnCnt">0</span></div><div class="w-list" id="warnList"></div></div>
+<div class="panel">
+<div class="p-hd"><span data-k="artifactsTitle"></span><span class="bdg b-info" id="artCnt">0</span></div>
+<div class="a-list" id="artList"></div>
+<div id="sliceBox" style="display:none;flex-direction:column;gap:6px;margin-top:4px">
+<div class="s-nav">
+<span id="sliceMeta">--</span>
+<div style="display:flex;gap:4px;align-items:center">
+<input type="number" id="inOffset" min="0" step="50" value="0">
+<button type="button" id="btnGo" style="padding:2px 6px" data-k="goBtn"></button>
+<button type="button" id="btnPrev" style="padding:2px 7px">‹</button>
+<button type="button" id="btnNext" style="padding:2px 7px">›</button>
+</div>
+</div>
+<pre class="s-box" id="slicePre"></pre>
+</div>
+</div>
+</div>
+</aside>
+</div>
+<div class="stbar">
+<div class="st-g">
+<span><span data-k="stTurn"></span>: <b id="stTurn">idle</b></span>
+<span>SSE: <b id="stSeq">seq #0</b></span>
+<span><span data-k="stTokens"></span>: <b id="stTok">0 in / 0 out</b></span>
+</div>
+<div class="st-g">
+<span><span data-k="kvRedacted"></span>: <b id="stRed">0</b></span>
+<span><span data-k="kvCompacted"></span>: <b id="stCmp">0 tok</b></span>
+<span><span data-k="kvLease"></span>: <b id="stLse">--</b></span>
+<span><span data-k="warningsTitle"></span>: <b id="stWrn">0</b></span>
+</div>
+</div>
+</div>
+<script>
+(() => {
+const L = {
+ brandSub:["本地智能体运行时与护栏控台","Local Agent Runtime & Guardrail Console"],
+ connBtn:["接口设置","Endpoint"], themeLight:["浅色纸感","Paper Light"], themeDark:["柔和深色","Soft Dark"],
+ online:["已连接","Connected"], offline:["未连接","Offline"],
+ apiUrl:["Sidecar 地址","Sidecar URL"], authToken:["鉴权密钥","Auth Token"],
+ providerOpt:["厂商","Provider"], modelOpt:["模型","Model"], baseUrlOpt:["模型网关","LLM Base URL"],
+ connectBtn:["保存重连","Save & Connect"], sessionsTitle:["持久化会话","Durable Sessions"],
+ newSess:["+ 新建","+ New"], noSessions:["暂无历史会话","No sessions yet"],
+ scenariosTitle:["三大主打场景一键启动","Flagship Scenario Quickstart"],
+ presetSynced:["已同步 /v1/presets","Synced /v1/presets"], presetBuiltin:["内置标准预设","Built-in Presets"],
+ usePreset:["套用参数","Apply"], quickLaunch:["一键启动","Launch"],
+ permLabel:["权限规则","Permissions"], compLabel:["预算档位","Complexity"],
+ foldLabel:["折叠阈值","Fold Limit"], reqCmdLabel:["必过测试","Required Tests"],
+ reqCmdPh:["多个命令用逗号分隔，如 cargo test, pytest -q","Comma-separated, e.g. cargo test, pytest -q"],
+ promptPh:["输入任务描述（Cmd/Ctrl + Enter 发送）…","Enter task prompt (Cmd/Ctrl + Enter to run)..."],
+ runBtn:["发送运行","Run Turn"], cancelBtn:["停止回合","Cancel Turn"],
+ drawerTitle:["护栏与折叠产物","Guardrails & Artifacts"],
+ guardMetricsTitle:["内核防护与执行计数","Kernel Protection & Counters"],
+ kvSteps:["步数预算","Step Budget"], kvTools:["工具调用","Tool Calls"],
+ kvRedacted:["脱敏密钥","Secrets Redacted"], kvCompacted:["微压缩省流","Compaction Saved"],
+ kvLease:["租约号","Lease Token"], kvRepeat:["重复拦截","Repeat Blocks"],
+ warningsTitle:["护栏告警","Guard Warnings"], noWarnings:["当前无护栏告警","No guard warnings"],
+ artifactsTitle:["折叠长输出产物","Folded Output Artifacts"], noArtifacts:["暂无折叠产物","No folded artifacts yet"],
+ goBtn:["跳转","Go"], stTurn:["回合状态","Status"], stTokens:["Token 用量","Tokens"],
+ emptyTitle:["点击上方场景一键开跑，或直接输入指令","Launch a scenario card above or enter a prompt below"],
+ emptyBody:["工具执行默认开启目录越界拦截、敏感密钥脱敏、写操作挂起审批与 ContextPack 长输出折叠。","Every tool call runs under path boundary guards, secret redaction, inline approval gates, and ContextPack output folding."],
+ aprTitle:["待人工审批操作","Pending Tool Approval"],
+ aprSub:["回合已挂起，请核对工具参数后放行执行","Turn paused — review tool arguments before resuming"],
+ aprApprove:["批准执行","Approve"], aprDeny:["拒绝","Deny"],
+ aprReasonPh:["可选：填写拒绝原因反馈给模型","Optional reason returned to model on deny"],
+ aprApproved:["已批准执行","Approved"], aprDenied:["已拒绝","Denied"],
+ viewSlice:["查看原始切片 →","Inspect Slice →"], foldedNotice:["超长输出已折叠","Oversized output folded"],
+ reconnecting:["断连续传中","Resuming SSE"]
+};
+const PRESETS = [
+ { id:"repo-doctor", title:["代码仓安全体检","Repo Doctor"], tag:"readonly · inspection",
+   desc:["只读扫描目录结构、潜在缺陷与配置隐患，自动防越界访问并脱敏密钥。","Read-only scan of layout, bug risks, and risky configs with boundary guard and secret redaction."],
+   permission_ruleset:"readonly", complexity:"inspection", fold_max_bytes:16384, fold_max_lines:200, required_commands:[],
+   prompt:["只读扫描当前代码仓目录结构与关键配置，排查潜在缺陷与配置隐患，输出简洁体检清单。","Run a read-only health scan of this repository's layout and key configs, summarizing bug risks and config hazards."] },
+ { id:"guarded-fix", title:["受控补丁修复","Guarded Bugfix"], tag:"plan_only · approval",
+   desc:["读文件自动放行；写文件与执行命令自动挂起待批，支持填写必过测试命令。","Auto-allows reads; pauses file writes and shell commands for inline approval with required test verification."],
+   permission_ruleset:"plan_only", complexity:"engineering", fold_max_bytes:16384, fold_max_lines:200, required_commands:[],
+   prompt:["定位当前工作区中的代码缺陷，提交最小化修复补丁（写文件与跑命令前等待审批），并在结束前运行测试验证。","Diagnose the bug in this workspace, apply a minimal patch (pausing for approval on writes and commands), and run tests before finishing."] },
+ { id:"log-triage", title:["大日志故障排障","Incident Log Triage"], tag:"readonly · 8 KiB fold",
+   desc:["针对数万行报错日志开启 8 KiB 紧凑折叠与上下文预算控制，支持右侧分页查阅原文。","Compact 8 KiB output folding and context token budget for multi-thousand-line error logs with paginated slice viewing."],
+   permission_ruleset:"readonly", complexity:"engineering", fold_max_bytes:8192, fold_max_lines:120, context_token_budget:12000, required_commands:[],
+   prompt:["排查工作区中的故障或报错日志，定位首个根因异常栈与时间线，并给出修复建议。","Triage error logs in this workspace, isolate the first root-cause stack trace and timeline, and suggest a fix."] }
+];
+const defOrigin = location.protocol.startsWith("http") ? location.origin : "http://127.0.0.1:8787";
+const ls = (k, v) => v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v);
+const enc = encodeURIComponent;
+const $ = id => document.getElementById(id);
+const mk = (t, c, h) => { const e = document.createElement(t); if (c) e.className = c; if (h) e.innerHTML = h; return e; };
+const S = {
+ lang: ls("oh_lang") || (navigator.language.startsWith("zh") ? "zh" : "en"),
+ theme: ls("oh_theme") || "light",
+ apiUrl: (ls("oh_api_url") || defOrigin).replace(/\/+$/, ""),
+ token: ls("oh_token") || "", provider: ls("oh_provider") || "", model: ls("oh_model") || "", llmUrl: ls("oh_llm_base_url") || "",
+ presets: PRESETS.map(p => ({ ...p })), fromServer: false, presetId: "guarded-fix",
+ sessions: [], sid: null, tid: null, terminal: true, cursor: 0, abort: null, turnSnap: null,
+ artifacts: [], aid: null, offset: 0, limit: 100, hasMore: false,
+ savedTok: 0, redacted: 0, lease: "--", msgMap: new Map(), aprMap: new Map(), seenSeq: new Set()
+};
+const tr = k => L[k] ? L[k][S.lang === "zh" ? 0 : 1] : k;
+const pick = v => Array.isArray(v) ? v[S.lang === "zh" ? 0 : 1] : (v || "");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+const countRed = s => (String(s || "").match(/\[REDACTED:[A-Z0-9_]+\]/g) || []).length;
+const TERM_ST = new Set(["completed","incomplete","failed","cancelled","interrupted"]);
+const TERM_EV = new Set(["turn/completed","turn/failed","turn/cancelled","turn/interrupted"]);
+const isTermSt = s => TERM_ST.has(String(s || "").toLowerCase());
+function hdrs(extra = {}) {
+ const h = { ...extra };
+ if (S.token) { h.Authorization = `Bearer ${S.token}`; h["X-OpenHarness-Token"] = S.token; }
+ return h;
+}
+async function api(path, method = "GET", body = null) {
+ const opts = { method, headers: hdrs() };
+ if (body !== null) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+ const res = await fetch(`${S.apiUrl}${path}`, opts);
+ const data = await res.json().catch(() => ({}));
+ if (!res.ok) { const e = new Error(data.error || `HTTP ${res.status}`); e.status = res.status; e.data = data; throw e; }
+ return data;
+}
+function applyUiText() {
+ document.documentElement.setAttribute("data-theme", S.theme);
+ document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
+ $("brandSub").textContent = tr("brandSub"); $("btnConn").textContent = tr("connBtn");
+ $("btnLang").textContent = S.lang === "zh" ? "EN" : "中文";
+ $("btnTheme").textContent = S.theme === "light" ? tr("themeDark") : tr("themeLight");
+ $("inReqCmd").placeholder = tr("reqCmdPh"); $("inPrompt").placeholder = tr("promptPh");
+ $("presetSrc").textContent = S.fromServer ? tr("presetSynced") : tr("presetBuiltin");
+ document.querySelectorAll("[data-k]").forEach(el => { el.textContent = tr(el.getAttribute("data-k")); });
+ renderScenarios(); renderSessions(); renderDrawer();
+ if (!$("timeline").children.length || $("timeline").querySelector(".empty")) renderEmpty();
+}
+function renderEmpty() { $("timeline").innerHTML = `<div class="empty"><h3>${esc(tr("emptyTitle"))}</h3><p>${esc(tr("emptyBody"))}</p></div>`; }
+function clearEmpty() { $("timeline").querySelector(".empty")?.remove(); }
+function scrollEnd() { const tl = $("timeline"); tl.scrollTop = tl.scrollHeight; }
+async function syncHealthAndPresets() {
+ try {
+  const h = await api("/healthz");
+  $("hDot").className = "dot ok"; $("hTxt").textContent = `${tr("online")} v${h.version || "0.2"}`;
+  const ws = String(h.workspace || ".");
+  $("wsPill").textContent = ws.split(/[\\/]/).filter(Boolean).pop() || ws; $("wsPill").title = ws;
+ } catch (_) { $("hDot").className = "dot err"; $("hTxt").textContent = tr("offline"); }
+ try {
+  const raw = await api("/v1/presets");
+  const arr = Array.isArray(raw) ? raw : raw.presets;
+  if (Array.isArray(arr) && arr.length) {
+   const map = new Map(PRESETS.map(p => [p.id, { ...p }]));
+   for (const it of arr) {
+    const id = String(it.id || it.name || "").replace(/_/g, "-");
+    if (!id) continue;
+    const b = map.get(id) || { id, title:[it.title || id, it.title || id], desc:[it.description || "", it.description || ""], prompt:[it.default_prompt || "", it.default_prompt || ""] };
+    const perm = String(it.permission_ruleset || it.permission || b.permission_ruleset || "plan_only").toLowerCase();
+    const comp = it.complexity || b.complexity || "engineering";
+    map.set(id, { ...b, permission_ruleset:perm, complexity:comp, fold_max_bytes:it.fold_max_bytes ?? b.fold_max_bytes ?? 16384, fold_max_lines:it.fold_max_lines ?? b.fold_max_lines ?? 200, context_token_budget:it.context_token_budget ?? b.context_token_budget, required_commands:Array.isArray(it.required_commands) ? it.required_commands : (b.required_commands || []), tag:`${perm} · ${comp}` });
+   }
+   S.presets = Array.from(map.values()); S.fromServer = true;
+   $("presetSrc").textContent = tr("presetSynced"); renderScenarios();
+  }
+ } catch (_) { S.fromServer = false; $("presetSrc").textContent = tr("presetBuiltin"); }
+}
+function renderScenarios() {
+ const g = $("scenGrid"); g.innerHTML = "";
+ for (const p of S.presets) {
+  const el = mk("div", "p-card" + (S.presetId === p.id ? " sel" : ""), `<div><div class="p-top"><span class="p-name">${esc(pick(p.title))}</span><span class="p-tag">${esc(p.tag || p.permission_ruleset)}</span></div><p class="p-desc">${esc(pick(p.desc))}</p></div><div class="p-foot"><button type="button" data-a="use">${esc(tr("usePreset"))}</button><button type="button" class="btn-p" data-a="go">${esc(tr("quickLaunch"))}</button></div>`);
+  el.onclick = ev => { const a = ev.target?.getAttribute?.("data-a"); selectPreset(p, true); if (a === "go") launchPreset(p); };
+  g.appendChild(el);
+ }
+}
+function selectPreset(p, fillPrompt = false) {
+ S.presetId = p.id; $("selPerm").value = p.permission_ruleset || "plan_only";
+ $("selComp").value = p.complexity || "engineering"; $("inFold").value = p.fold_max_bytes || 16384;
+ if (Array.isArray(p.required_commands) && p.required_commands.length) $("inReqCmd").value = p.required_commands.join(", ");
+ else if (p.id !== "guarded-fix") $("inReqCmd").value = "";
+ const cur = $("inPrompt").value.trim();
+ const isDef = S.presets.some(x => Array.isArray(x.prompt) ? x.prompt.includes(cur) : x.prompt === cur);
+ if (fillPrompt && (!cur || isDef)) $("inPrompt").value = pick(p.prompt);
+ renderScenarios();
+}
+async function refreshSessions() {
+ const d = await api("/v1/sessions").catch(() => null);
+ if (d) { S.sessions = Array.isArray(d.sessions) ? d.sessions : []; renderSessions(); }
+}
+function renderSessions() {
+ const box = $("sessList");
+ if (!S.sessions.length) { box.innerHTML = `<div style="padding:12px;font-size:12px;color:var(--ink3);text-align:center">${esc(tr("noSessions"))}</div>`; return; }
+ box.innerHTML = "";
+ for (const s of S.sessions) {
+  const b = mk("button", "s-item" + (s.session_id === S.sid ? " active" : ""), `<div class="s-title">${esc(s.metadata?.title || s.session_id)}</div><div class="s-meta"><span>${esc(s.status || "idle")}</span><span>${Number(s.message_count || 0)} msg</span></div>`);
+  b.type = "button"; b.onclick = () => loadSession(s.session_id); box.appendChild(b);
+ }
+}
+function stopStream() { if (S.abort) { S.abort.abort(); S.abort = null; } }
+function resetTurn() { S.turnSnap = null; S.cursor = S.savedTok = S.redacted = 0; S.msgMap.clear(); S.aprMap.clear(); S.seenSeq.clear(); }
+async function loadSession(sid) {
+ stopStream(); resetTurn(); S.sid = sid; S.tid = null; S.terminal = true; renderSessions();
+ try {
+  const snap = await api(`/v1/sessions/${enc(sid)}`);
+  S.artifacts = Array.isArray(snap.artifacts) ? [...snap.artifacts] : [];
+  syncSessionTelemetry(snap); $("timeline").innerHTML = "";
+  const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+  if (!msgs.length) renderEmpty();
+  for (const m of msgs) {
+   const r = String(m.role || "").toLowerCase();
+   if ((r === "user" || r === "assistant") && m.content) addBubble(r, m.content);
+   else if (r === "tool") addEvt("b-info", m.name || "tool", String(m.content || "").slice(0, 110), m.metadata?.artifact_id);
+  }
+  renderDrawer(); updateStatusBar();
+  const execs = execList(snap);
+  const last = execs[execs.length - 1];
+  if (last?.execution_id) {
+   const ts = await api(`/v1/turns/${enc(last.execution_id)}`).catch(() => null);
+   if (ts) { S.tid = ts.turn_id; applyTurnSnap(ts); if (!isTermSt(ts.status)) { S.terminal = false; streamTurn(ts.turn_id, 0); } }
+  }
+ } catch (e) { addEvt("b-err", "error", e.message); }
+}
+function execList(snap) {
+ const ex = snap?.executions;
+ return Array.isArray(ex) ? ex : Object.values(ex || {}).sort((a, b) => (a?.updated_at_ms || 0) - (b?.updated_at_ms || 0));
+}
+function syncSessionTelemetry(snap) {
+ let red = 0;
+ for (const m of (snap.messages || [])) red += Number(m.metadata?.redaction_count || 0) || countRed(m.content);
+ S.redacted = Math.max(S.redacted, red);
+ const ft = snap.lease?.fencing_token ?? snap.fencing_token;
+ if (ft != null) { S.lease = `#${ft}`; return; }
+ const lse = execList(snap).slice().reverse().find(e => e?.lease)?.lease;
+ if (lse) S.lease = lse.fencing_token != null ? `#${lse.fencing_token}` : String(lse.owner_id || "--");
+}
+function addBubble(role, text, key = null, append = false) {
+ clearEmpty();
+ if (key && S.msgMap.has(key)) {
+  const bd = S.msgMap.get(key).querySelector(".msg-bd");
+  bd.textContent = append ? bd.textContent + text : text; scrollEnd(); return;
+ }
+ const d = mk("div", `msg ${role}`, `<div class="msg-hd"><span>${esc(role.toUpperCase())}</span><span>${new Date().toLocaleTimeString()}</span></div><div class="msg-bd"></div>`);
+ d.querySelector(".msg-bd").textContent = text; $("timeline").appendChild(d);
+ if (key) S.msgMap.set(key, d); scrollEnd();
+}
+function addEvt(cls, tag, sum, aid = null) {
+ clearEmpty();
+ const r = mk("div", "evt", `<div class="evt-l"><span class="bdg ${cls}">${esc(tag)}</span><span class="sum">${esc(sum)}</span></div>`);
+ if (aid) {
+  const b = mk("button", ""); b.type = "button"; b.style.fontSize = "11px"; b.style.padding = "2px 7px";
+  b.textContent = tr("viewSlice"); b.onclick = () => loadSlice(aid, 0); r.appendChild(b);
+ }
+ $("timeline").appendChild(r); scrollEnd();
+}
+function showApproval(req) {
+ clearEmpty();
+ if (S.aprMap.has(req.request_id)) { markApproval(req.request_id, req.decision, req.reason); return; }
+ const c = mk("div", "apr", `<div class="apr-hd"><div class="apr-t"><span>⚠</span><span>${esc(tr("aprTitle"))}</span></div><span class="bdg b-warn" data-r="st">${esc(req.tool_name || "tool")} · ${esc(req.pattern || "*")}</span></div><div style="font-size:12px;color:var(--ink2)">${esc(tr("aprSub"))}</div><pre class="apr-pre">${esc(JSON.stringify(req.input ?? {}, null, 2))}</pre><div class="apr-act" data-r="act"><button type="button" class="btn-ok" data-a="ok">${esc(tr("aprApprove"))}</button><button type="button" class="btn-err" data-a="no">${esc(tr("aprDeny"))}</button><input type="text" data-r="rsn" placeholder="${esc(tr("aprReasonPh"))}"></div>`);
+ const bOk = c.querySelector('[data-a="ok"]'), bNo = c.querySelector('[data-a="no"]'), inR = c.querySelector('[data-r="rsn"]');
+ const decide = async decision => {
+  bOk.disabled = bNo.disabled = true;
+  try {
+   const body = { decision }; if (decision === "deny" && inR.value.trim()) body.reason = inR.value.trim();
+   await api(`/v1/turns/${enc(req.turn_id)}/approvals/${enc(req.request_id)}`, "POST", body);
+   markApproval(req.request_id, decision, body.reason);
+  } catch (e) {
+   if (e.status === 409) markApproval(req.request_id, e.data?.approval?.decision || decision, e.data?.approval?.reason);
+   else { bOk.disabled = bNo.disabled = false; addEvt("b-err", "approval_error", e.message); }
+  }
+ };
+ bOk.onclick = () => decide("approve"); bNo.onclick = () => decide("deny");
+ $("timeline").appendChild(c); S.aprMap.set(req.request_id, c); scrollEnd();
+}
+function markApproval(rid, decision, reason) {
+ const c = S.aprMap.get(rid); if (!c || !decision) return;
+ c.classList.add("done");
+ const ok = ["approve","approved"].includes(String(decision).toLowerCase());
+ const st = c.querySelector('[data-r="st"]');
+ if (st) { st.className = `bdg ${ok ? "b-ok" : "b-err"}`; st.textContent = ok ? tr("aprApproved") : `${tr("aprDenied")}${reason ? ": " + reason : ""}`; }
+ const act = c.querySelector('[data-r="act"]'); if (act) act.style.display = "none";
+}
+async function launchPreset(p) {
+ selectPreset(p, true); S.sid = S.aid = null; S.artifacts = [];
+ $("sliceBox").style.display = "none"; $("timeline").innerHTML = ""; await submitTurn();
+}
+async function submitTurn() {
+ const prompt = $("inPrompt").value.trim();
+ if (!prompt) { $("inPrompt").focus(); return; }
+ stopStream(); resetTurn();
+ const perm = $("selPerm").value, comp = $("selComp").value;
+ const fold = Math.max(512, Number($("inFold").value) || 16384);
+ const reqCmds = $("inReqCmd").value.split(",").map(s => s.trim()).filter(Boolean);
+ const preset = S.presets.find(p => p.id === S.presetId);
+ $("btnSend").disabled = true;
+ try {
+  if (!S.sid) {
+   const sb = { title: prompt.slice(0, 48), permission_ruleset: perm, complexity: comp };
+   if (preset) sb.preset = preset.id;
+   S.sid = (await api("/v1/sessions", "POST", sb)).session_id; await refreshSessions();
+  }
+  addBubble("user", prompt); $("inPrompt").value = "";
+  const tb = { prompt, async: true, permission_ruleset: perm, complexity: comp, fold_max_bytes: fold, fold_max_lines: fold <= 8192 ? 120 : 200 };
+  if (preset && preset.permission_ruleset === perm && preset.complexity === comp) {
+   tb.preset = preset.id; if (preset.context_token_budget) tb.context_token_budget = preset.context_token_budget;
+  }
+  if (reqCmds.length) tb.required_commands = reqCmds;
+  if (S.provider) tb.provider = S.provider;
+  if (S.model) tb.model = S.model;
+  if (S.llmUrl) tb.base_url = S.llmUrl;
+  const res = await api(`/v1/sessions/${enc(S.sid)}/turns`, "POST", tb);
+  S.tid = res.turn_id; S.terminal = false; $("btnCancel").style.display = "inline-block";
+  updateStatusBar("running"); refreshSessionMeta(S.sid); streamTurn(res.turn_id, 0);
+ } catch (e) { addEvt("b-err", "submit_failed", e.message); S.terminal = true; }
+ finally { $("btnSend").disabled = false; }
+}
+async function refreshSessionMeta(sid) {
+ if (!sid) return;
+ const snap = await api(`/v1/sessions/${enc(sid)}`).catch(() => null);
+ if (!snap) return;
+ syncSessionTelemetry(snap);
+ if (Array.isArray(snap.artifacts)) mergeArts(snap.artifacts);
+ renderDrawer(); updateStatusBar();
+}
+function mergeArts(list) {
+ const m = new Map(S.artifacts.map(a => [a.artifact_id, a]));
+ for (const x of list) if (x?.artifact_id) m.set(x.artifact_id, { ...(m.get(x.artifact_id) || {}), ...x });
+ S.artifacts = Array.from(m.values());
+}
+async function streamTurn(tid, startCur = 0) {
+ stopStream(); const ctrl = new AbortController(); S.abort = ctrl; let cur = startCur;
+ while (!ctrl.signal.aborted && !S.terminal && S.tid === tid) {
+  try {
+   const h = hdrs({ Accept: "text/event-stream" }); if (cur > 0) h["Last-Event-ID"] = String(cur);
+   const res = await fetch(`${S.apiUrl}/v1/turns/${enc(tid)}/events?cursor=${cur}&timeout_ms=25000`, { headers: h, signal: ctrl.signal });
+   if (!res.ok || !res.body) throw new Error(`SSE ${res.status}`);
+   const rdr = res.body.getReader(), dec = new TextDecoder();
+   let buf = "", fid = 0, dLines = [];
+   const flush = () => {
+    if (!dLines.length) return;
+    const raw = dLines.join("\n"); dLines = [];
+    try {
+     const ev = JSON.parse(raw), seq = Number(ev.sequence || fid || 0);
+     if (seq > 0 && S.seenSeq.has(seq)) return;
+     if (seq > 0) { S.seenSeq.add(seq); cur = Math.max(cur, seq); S.cursor = cur; }
+     onEvent(ev);
+    } catch (_) {}
+    fid = 0;
+   };
+   while (true) {
+    const { value, done } = await rdr.read();
+    if (done) { flush(); break; }
+    buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+     const ln = buf.slice(0, nl).replace(/\r$/, ""); buf = buf.slice(nl + 1);
+     if (!ln) flush();
+     else if (ln.startsWith("id:")) fid = Number(ln.slice(3).trim()) || 0;
+     else if (ln.startsWith("data:")) dLines.push(ln.slice(5).trimStart());
+    }
+   }
+  } catch (_) {
+   if (ctrl.signal.aborted) return;
+   $("stSeq").textContent = `${tr("reconnecting")} #${cur}`;
+   await new Promise(r => setTimeout(r, 850));
+  }
+  if (!ctrl.signal.aborted && !S.terminal && S.tid === tid) {
+   const snap = await api(`/v1/turns/${enc(tid)}`).catch(() => null);
+   if (snap) { applyTurnSnap(snap); if (isTermSt(snap.status)) { S.terminal = true; break; } }
+   await new Promise(r => setTimeout(r, 180));
+  }
+ }
+ if (S.tid === tid) {
+  $("btnCancel").style.display = "none";
+  const snap = await api(`/v1/turns/${enc(tid)}`).catch(() => null);
+  if (snap) applyTurnSnap(snap);
+  await refreshSessionMeta(S.sid); await refreshSessions();
+ }
+}
+function onEvent(ev) {
+ const m = ev.method || "", p = ev.params || {};
+ S.redacted += countRed(JSON.stringify(p));
+ if (m === "turn/started") addEvt("b-info", m, `complexity=${p.complexity || "engineering"} max_steps=${p.max_steps || "--"}`);
+ else if (m === "item/agentMessage/delta") addBubble("assistant", p.delta || "", `${ev.turn_id}:${p.step || 0}`, true);
+ else if (m === "item/toolCall/started") addEvt("b-info", `tool ▸ ${p.name}`, JSON.stringify(p.input || {}).slice(0, 96));
+ else if (m === "item/toolCall/completed") addEvt("b-ok", `ok ▸ ${p.name}`, `${p.output_bytes ?? 0} B`);
+ else if (m === "item/toolCall/failed") addEvt("b-err", `fail ▸ ${p.name}`, p.error || "failed");
+ else if (m === "tool/output_folded") {
+  mergeArts([{ artifact_id: p.artifact_id, tool_name: p.tool, bytes: p.original_bytes, lines: p.original_lines }]);
+  addEvt("b-info", "output_folded", `${tr("foldedNotice")}: ${p.tool} (${p.original_lines}L, ${p.original_bytes}B → ${p.artifact_id})`, p.artifact_id);
+  renderDrawer();
+ } else if (m === "context/compacted") {
+  const sv = Math.max(0, Number(p.original_tokens || 0) - Number(p.projected_tokens || 0));
+  S.savedTok += sv; addEvt("b-ok", "compacted", `${p.original_tokens} → ${p.projected_tokens} tok (-${sv})`);
+ } else if (m === "guard/warning") {
+  addEvt("b-warn", `guard:${p.code || "warn"}`, p.message || "");
+  api(`/v1/turns/${enc(ev.turn_id)}`).then(applyTurnSnap).catch(() => {});
+ } else if (m === "turn/approval_requested") { showApproval(p); updateStatusBar("waiting_approval"); }
+ else if (m === "turn/approval_resolved") { markApproval(p.request_id, p.decision, p.reason); updateStatusBar("running"); }
+ else if (TERM_EV.has(m)) {
+  S.terminal = true; $("btnCancel").style.display = "none";
+  const st = p.status || m.split("/")[1];
+  addEvt(st === "completed" ? "b-ok" : (st === "cancelled" ? "b-warn" : "b-err"), m, p.error || `status=${st} steps=${p.steps ?? "--"} tools=${p.tool_calls ?? "--"}`);
+  updateStatusBar(st);
+ }
+ updateStatusBar();
+}
+function applyTurnSnap(snap) {
+ if (!snap) return;
+ S.turnSnap = snap;
+ if (Array.isArray(snap.folded_artifacts) && snap.folded_artifacts.length) mergeArts(snap.folded_artifacts);
+ if (Array.isArray(snap.pending_approvals)) snap.pending_approvals.forEach(showApproval);
+ if (isTermSt(snap.status)) { S.terminal = true; $("btnCancel").style.display = "none"; }
+ else if (S.tid === snap.turn_id) $("btnCancel").style.display = "inline-block";
+ renderDrawer(); updateStatusBar(snap.status);
+}
+function metrics() {
+ const s = S.turnSnap || {}, gm = s.guard_metrics || {}, kp = s.kernel_protection || {};
+ const lse = kp.lease_fencing_token ?? s.lease_fencing_token ?? s.fencing_token ?? s.lease?.fencing_token ?? kp.fencing_token ?? null;
+ return {
+  steps: s.steps ?? 0, maxSteps: gm.max_steps ?? "--", tools: s.tool_calls ?? gm.tool_call_count ?? 0,
+  repeat: gm.repeat_blocks ?? 0,
+  redacted: kp.redacted_secrets_count ?? kp.redacted_secrets ?? s.redacted_secrets ?? s.redaction_count ?? S.redacted ?? 0,
+  compacted: kp.compacted_tokens_saved ?? s.compacted_tokens_saved ?? S.savedTok ?? 0,
+  lease: lse != null ? `#${lse}` : S.lease,
+  warnings: Array.isArray(s.warnings) ? s.warnings : [],
+  closeout: s.closeout_status || gm.closeout_status || "not_required",
+  inTok: s.usage?.input_tokens ?? 0, outTok: s.usage?.output_tokens ?? 0
+ };
+}
+function renderDrawer() {
+ const m = metrics();
+ $("kvSteps").textContent = `${m.steps} / ${m.maxSteps}`; $("kvTools").textContent = String(m.tools);
+ $("kvRedacted").textContent = String(m.redacted); $("kvCompacted").textContent = `${m.compacted} tok`;
+ $("kvLease").textContent = m.lease; $("kvRepeat").textContent = String(m.repeat);
+ $("closeoutPill").textContent = m.closeout; $("warnCnt").textContent = String(m.warnings.length);
+ $("warnList").innerHTML = m.warnings.length
+  ? m.warnings.map(w => `<div class="w-item"><code>${esc(w.code)}</code>: ${esc(w.message)}</div>`).join("")
+  : `<div style="color:var(--ink3);font-size:12px">${esc(tr("noWarnings"))}</div>`;
+ $("artCnt").textContent = String(S.artifacts.length);
+ const al = $("artList");
+ if (!S.artifacts.length) { al.innerHTML = `<div style="color:var(--ink3);font-size:12px">${esc(tr("noArtifacts"))}</div>`; return; }
+ al.innerHTML = "";
+ for (const a of S.artifacts) {
+  const b = mk("button", "a-btn" + (S.aid === a.artifact_id ? " active" : ""), `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.tool_name || "tool")} · ${esc(a.artifact_id)}</span><span>${Number(a.lines || 0)}L</span>`);
+  b.type = "button"; b.onclick = () => loadSlice(a.artifact_id, 0); al.appendChild(b);
+ }
+}
+function updateStatusBar(st = null) {
+ const m = metrics();
+ $("stTurn").textContent = st || S.turnSnap?.status || (S.terminal ? "idle" : "running");
+ $("stSeq").textContent = `seq #${S.cursor}`; $("stTok").textContent = `${m.inTok} in / ${m.outTok} out`;
+ $("stRed").textContent = String(m.redacted); $("stCmp").textContent = `${m.compacted} tok`;
+ $("stLse").textContent = m.lease; $("stWrn").textContent = String(m.warnings.length);
+}
+async function loadSlice(aid, off = 0) {
+ if (!S.sid || !aid) return;
+ S.aid = aid; S.offset = Math.max(0, Number(off) || 0); renderDrawer();
+ try {
+  const sl = await api(`/v1/sessions/${enc(S.sid)}/artifacts/${enc(aid)}?offset=${S.offset}&limit=${S.limit}`);
+  $("sliceBox").style.display = "flex";
+  const s = sl.returned_lines > 0 ? sl.offset_line + 1 : sl.offset_line;
+  $("sliceMeta").textContent = `${s}..${sl.offset_line + sl.returned_lines} / ${sl.total_lines}L`;
+  $("inOffset").value = String(sl.offset_line); $("slicePre").textContent = sl.content || "";
+  S.hasMore = Boolean(sl.has_more); $("btnPrev").disabled = sl.offset_line <= 0; $("btnNext").disabled = !S.hasMore;
+ } catch (e) { $("sliceBox").style.display = "flex"; $("sliceMeta").textContent = "error"; $("slicePre").textContent = e.message; }
+}
+$("btnConn").onclick = () => $("connBar").classList.toggle("open");
+$("btnLang").onclick = () => { S.lang = S.lang === "zh" ? "en" : "zh"; ls("oh_lang", S.lang); applyUiText(); };
+$("btnTheme").onclick = () => { S.theme = S.theme === "light" ? "dark" : "light"; ls("oh_theme", S.theme); applyUiText(); };
+$("btnSaveConn").onclick = async () => {
+ S.apiUrl = ($("inApi").value.trim() || defOrigin).replace(/\/+$/, "");
+ S.token = $("inTok").value.trim(); S.provider = $("inProv").value.trim();
+ S.model = $("inMod").value.trim(); S.llmUrl = $("inLlmUrl").value.trim();
+ ls("oh_api_url", S.apiUrl); ls("oh_token", S.token); ls("oh_provider", S.provider); ls("oh_model", S.model); ls("oh_llm_base_url", S.llmUrl);
+ $("connBar").classList.remove("open"); await syncHealthAndPresets(); await refreshSessions();
+};
+$("btnRefSess").onclick = refreshSessions;
+$("btnNewSess").onclick = () => {
+ stopStream(); resetTurn(); S.sid = S.tid = S.aid = null; S.terminal = true; S.artifacts = [];
+ $("sliceBox").style.display = "none"; $("btnCancel").style.display = "none";
+ renderSessions(); renderEmpty(); renderDrawer(); updateStatusBar("idle");
+};
+$("btnSend").onclick = submitTurn;
+$("btnCancel").onclick = () => { if (S.tid) api(`/v1/turns/${enc(S.tid)}/cancel`, "POST", {}).catch(e => addEvt("b-err", "cancel_error", e.message)); };
+$("inPrompt").onkeydown = ev => { if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); submitTurn(); } };
+$("btnPrev").onclick = () => loadSlice(S.aid, Math.max(0, S.offset - S.limit));
+$("btnNext").onclick = () => { if (S.hasMore) loadSlice(S.aid, S.offset + S.limit); };
+$("btnGo").onclick = () => loadSlice(S.aid, Number($("inOffset").value) || 0);
+$("inApi").value = S.apiUrl; $("inTok").value = S.token;
+$("inProv").value = S.provider; $("inMod").value = S.model; $("inLlmUrl").value = S.llmUrl;
+applyUiText(); selectPreset(S.presets[1] || S.presets[0], false); syncHealthAndPresets(); refreshSessions();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,461 @@
+"""Unit and live E2E integration tests for the zero-dependency Python SDK.
+
+Runs both fast offline contract unit tests and a real end-to-end integration
+suite launching `./target/release/openharness serve` against an ephemeral local
+Mock LLM TCP server (`create_session` -> write tool approval pause -> SDK
+`on_approval` auto-resume -> oversized output ContextPack folding -> paginated
+`read_artifact` slice verification).
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+
+SDK_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SDK_DIR.parents[1]
+if str(SDK_DIR) not in sys.path:
+    sys.path.insert(0, str(SDK_DIR))
+
+from openharness import (  # noqa: E402
+    BUILTIN_PRESETS,
+    OpenHarnessClient,
+    OpenHarnessError,
+    parse_sse_lines,
+    resolve_preset,
+)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _resolve_openharness_bin() -> Path:
+    env_bin = os.environ.get("OPENHARNESS_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    release_bin = REPO_ROOT / "target" / "release" / "openharness"
+    if release_bin.is_file():
+        return release_bin
+    debug_bin = REPO_ROOT / "target" / "debug" / "openharness"
+    if debug_bin.is_file():
+        return debug_bin
+    raise FileNotFoundError(
+        f"openharness binary not found at {release_bin}; run `cargo build --release --bin openharness` first"
+    )
+
+
+class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _ScriptedMockLLMHandler(http.server.BaseHTTPRequestHandler):
+    """Deterministic OpenAI-compatible mock LLM driving approval + output folding."""
+
+    lock = threading.Lock()
+    call_count_by_prompt: dict[str, int] = {}
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw_body = self.rfile.read(length).decode("utf-8")
+        req_json = json.loads(raw_body)
+        messages: list[dict[str, Any]] = req_json.get("messages", [])
+        user_prompt = next(
+            (str(m.get("content", "")) for m in messages if m.get("role") == "user"),
+            "default",
+        )
+
+        with self.lock:
+            step = self.call_count_by_prompt.get(user_prompt, 0) + 1
+            self.call_count_by_prompt[user_prompt] = step
+
+        if "DENY_FLOW" in user_prompt:
+            payload = self._deny_flow_step(step)
+        else:
+            payload = self._approval_and_fold_step(step)
+
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    @staticmethod
+    def _approval_and_fold_step(step: int) -> dict[str, Any]:
+        if step == 1:
+            return {
+                "id": "chatcmpl-e2e-1",
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_write_patch",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write",
+                                        "arguments": json.dumps(
+                                            {
+                                                "file_path": "PATCHED.txt",
+                                                "content": "approved-and-written-by-sdk\n",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 35, "completion_tokens": 16},
+            }
+        if step == 2:
+            return {
+                "id": "chatcmpl-e2e-2",
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_read_huge_log",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": json.dumps(
+                                            {"file_path": "incident.log"}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 48, "completion_tokens": 14},
+            }
+        return {
+            "id": "chatcmpl-e2e-3",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Applied PATCHED.txt after approval and folded incident.log.",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 72, "completion_tokens": 15},
+        }
+
+    @staticmethod
+    def _deny_flow_step(step: int) -> dict[str, Any]:
+        if step == 1:
+            return {
+                "id": "chatcmpl-deny-1",
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_write_blocked",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write",
+                                        "arguments": json.dumps(
+                                            {
+                                                "file_path": "SHOULD_NOT_EXIST.txt",
+                                                "content": "blocked\n",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+            }
+        return {
+            "id": "chatcmpl-deny-2",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Write was denied by operator policy; left workspace untouched.",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 12},
+        }
+
+
+class OpenHarnessSdkUnitTests(unittest.TestCase):
+    """Fast pure-stdlib contract tests requiring no subprocesses."""
+
+    def test_preset_aliases_and_unknown_error(self) -> None:
+        doctor = resolve_preset("repo_doctor")
+        self.assertIsNotNone(doctor)
+        assert doctor is not None
+        self.assertEqual(doctor["id"], "repo-doctor")
+        self.assertEqual(doctor["permission_ruleset"], "readonly")
+
+        guarded = resolve_preset("guarded-bugfix")
+        assert guarded is not None
+        self.assertEqual(guarded["id"], "guarded-fix")
+        self.assertEqual(guarded["permission_ruleset"], "plan_only")
+
+        triage = resolve_preset("incident_log_triage")
+        assert triage is not None
+        self.assertEqual(triage["id"], "log-triage")
+        self.assertEqual(triage["fold_max_bytes"], 8192)
+
+        self.assertIsNone(resolve_preset(None))
+        with self.assertRaises(ValueError):
+            resolve_preset("nonexistent-preset")
+
+    def test_sse_parser_handles_pings_and_frames(self) -> None:
+        raw_stream = [
+            b": ping\n",
+            b"\n",
+            b"id: 1\r\n",
+            b"event: turn/started\r\n",
+            b'data: {"sequence":1,"method":"turn/started","params":{"max_steps":24}}\r\n',
+            b"\r\n",
+            b"id: 2\n",
+            b"event: turn/completed\n",
+            b'data: {"sequence":2,"method":"turn/completed","params":{"status":"completed"}}\n',
+            b"\n",
+        ]
+        events = list(parse_sse_lines(raw_stream))
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["sequence"], 1)
+        self.assertEqual(events[0]["method"], "turn/started")
+        self.assertEqual(events[1]["sequence"], 2)
+        self.assertEqual(events[1]["params"]["status"], "completed")
+
+    def test_auth_headers_constructed_cleanly(self) -> None:
+        client = OpenHarnessClient("http://127.0.0.1:8787/", auth_token="sec_123")
+        self.assertEqual(client.base_url, "http://127.0.0.1:8787")
+        headers = client._headers({"Last-Event-ID": "4"})
+        self.assertEqual(headers["Authorization"], "Bearer sec_123")
+        self.assertEqual(headers["X-OpenHarness-Token"], "sec_123")
+        self.assertEqual(headers["Last-Event-ID"], "4")
+
+
+class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
+    """Real subprocess E2E integration tests against `openharness serve`."""
+
+    mock_server: _ThreadingTCPServer
+    mock_port: int
+    tmpdir: str
+    sidecar_port: int
+    sidecar_proc: subprocess.Popen[bytes]
+    auth_token = "sdk-e2e-token"
+    base_url: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _ScriptedMockLLMHandler.call_count_by_prompt.clear()
+        cls.mock_server = _ThreadingTCPServer(("127.0.0.1", 0), _ScriptedMockLLMHandler)
+        cls.mock_port = int(cls.mock_server.server_address[1])
+        threading.Thread(target=cls.mock_server.serve_forever, daemon=True).start()
+
+        cls.tmpdir = tempfile.mkdtemp(prefix="openharness-sdk-e2e-")
+        incident_log = Path(cls.tmpdir) / "incident.log"
+        with incident_log.open("w", encoding="utf-8") as fh:
+            for idx in range(1, 241):
+                fh.write(
+                    f"2026-12-24T12:00:{idx % 60:02d}Z ERROR worker-{idx:04d} trace=chk_{idx:04d} connection reset by upstream\n"
+                )
+
+        bin_path = _resolve_openharness_bin()
+        cls.sidecar_port = _find_free_port()
+        cls.base_url = f"http://127.0.0.1:{cls.sidecar_port}"
+        cls.sidecar_proc = subprocess.Popen(
+            [
+                str(bin_path),
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(cls.sidecar_port),
+                "--workspace",
+                cls.tmpdir,
+                "--permission",
+                "plan_only",
+                "--auth-token",
+                cls.auth_token,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        probe = OpenHarnessClient(cls.base_url, auth_token=cls.auth_token, timeout=5.0)
+        ready = False
+        for _ in range(100):
+            if cls.sidecar_proc.poll() is not None:
+                break
+            try:
+                if probe.health().get("ok"):
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.05)
+        if not ready:
+            cls._cleanup_processes()
+            raise RuntimeError("openharness serve failed to become healthy within 5s")
+
+    @classmethod
+    def _cleanup_processes(cls) -> None:
+        proc = getattr(cls, "sidecar_proc", None)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        srv = getattr(cls, "mock_server", None)
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        tmp = getattr(cls, "tmpdir", None)
+        if tmp and os.path.exists(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._cleanup_processes()
+
+    def test_unauthorized_request_raises_structured_error(self) -> None:
+        unauth_client = OpenHarnessClient(self.base_url)
+        # /healthz stays open for liveness checks even when auth is enabled
+        health = unauth_client.health()
+        self.assertTrue(health["ok"])
+        self.assertTrue(health["auth_required"])
+
+        with self.assertRaises(OpenHarnessError) as ctx:
+            unauth_client.list_sessions()
+        self.assertEqual(ctx.exception.status_code, 401)
+        self.assertEqual(ctx.exception.code, "unauthorized")
+
+    def test_full_e2e_approval_resume_and_folded_artifact_pagination(self) -> None:
+        client = OpenHarnessClient(self.base_url, auth_token=self.auth_token)
+
+        presets = client.list_presets()
+        self.assertGreaterEqual(len(presets), len(BUILTIN_PRESETS))
+
+        seen_approvals: list[dict[str, Any]] = []
+        seen_methods: list[str] = []
+
+        def on_approval(req: dict[str, Any]) -> bool:
+            seen_approvals.append(req)
+            return req["tool_name"] == "write" and req["pattern"] == "PATCHED.txt"
+
+        turn = client.run_with_approval(
+            "Write PATCHED.txt and inspect incident.log",
+            preset="guarded-fix",
+            on_approval=on_approval,
+            on_event=lambda evt: seen_methods.append(evt["method"]),
+            provider="openai",
+            model="mock-e2e-model",
+            base_url=f"http://127.0.0.1:{self.mock_port}",
+            wire_api="chat_completions",
+            fold_max_lines=60,
+            fold_max_bytes=2048,
+            max_steps=6,
+        )
+
+        # 1) Turn completed and approval callback executed for write
+        self.assertEqual(turn["status"], "completed")
+        self.assertIn("PATCHED.txt", turn["answer"])
+        self.assertEqual(len(seen_approvals), 1)
+        self.assertEqual(seen_approvals[0]["tool_name"], "write")
+        self.assertIn("turn/approval_requested", seen_methods)
+        self.assertIn("turn/approval_resolved", seen_methods)
+        self.assertIn("tool/output_folded", seen_methods)
+
+        # 2) Patched file exists on disk
+        patched_file = Path(self.tmpdir) / "PATCHED.txt"
+        self.assertTrue(patched_file.is_file())
+        self.assertEqual(
+            patched_file.read_text(encoding="utf-8"), "approved-and-written-by-sdk\n"
+        )
+
+        # 3) Folded artifact recorded and paginated slices readable via SDK
+        self.assertEqual(len(turn["folded_artifacts"]), 1)
+        artifact = turn["folded_artifacts"][0]
+        total_lines = int(artifact["lines"])
+        self.assertGreaterEqual(total_lines, 240)
+        artifact_id = artifact["artifact_id"]
+        session_id = turn["session_id"]
+
+        page1 = client.read_artifact(session_id, artifact_id, offset=0, limit=80)
+        self.assertEqual(page1["total_lines"], total_lines)
+        self.assertEqual(page1["offset_line"], 0)
+        self.assertEqual(page1["returned_lines"], 80)
+        self.assertTrue(page1["has_more"])
+        self.assertIn("1: ", page1["content"])
+        self.assertIn("worker-0001", page1["content"])
+
+        tail_offset = total_lines - 40
+        page_tail = client.read_artifact(
+            session_id, artifact_id, offset=tail_offset, limit=100
+        )
+        self.assertEqual(page_tail["offset_line"], tail_offset)
+        self.assertEqual(page_tail["returned_lines"], 40)
+        self.assertFalse(page_tail["has_more"])
+        self.assertIn("worker-0240", page_tail["content"])
+
+        # 4) SSE cursor resume returns strictly sequence > cursor with zero replay
+        resumed = list(
+            client.stream_events(turn["turn_id"], cursor=3, follow=False)
+        )
+        self.assertTrue(len(resumed) > 0)
+        self.assertTrue(all(evt["sequence"] > 3 for evt in resumed))
+
+    def test_approval_denial_blocks_file_mutation(self) -> None:
+        client = OpenHarnessClient(self.base_url, auth_token=self.auth_token)
+        turn = client.run_with_approval(
+            "DENY_FLOW: attempt to write SHOULD_NOT_EXIST.txt",
+            preset="guarded-fix",
+            on_approval=lambda _req: (False, "mutations locked during freeze"),
+            provider="openai",
+            model="mock-e2e-model",
+            base_url=f"http://127.0.0.1:{self.mock_port}",
+            wire_api="chat_completions",
+            max_steps=4,
+        )
+        self.assertEqual(turn["status"], "completed")
+        self.assertFalse((Path(self.tmpdir) / "SHOULD_NOT_EXIST.txt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
