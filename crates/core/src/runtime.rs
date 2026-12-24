@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ContextPackBuildOptions, ContextPackBuilder, ContextPackInput,
+    compaction::{CompactionContext, ContextBudgetConfig, MicroCompactor},
     folding::{ToolOutputFoldConfig, enforce_tool_pair_integrity, fold_tool_output},
     guard::{
         CloseoutStatus, ExecutionGuard, ExecutionGuardConfig, GuardMetricsSnapshot, GuardWarning,
@@ -177,6 +178,8 @@ pub struct TurnConfig {
     pub fold: ToolOutputFoldConfig,
     #[serde(default)]
     pub context_token_budget: Option<u64>,
+    #[serde(default)]
+    pub compaction: Option<ContextBudgetConfig>,
     #[serde(default = "default_permission_ruleset")]
     pub permission_ruleset: PermissionRuleset,
 }
@@ -204,6 +207,7 @@ impl TurnConfig {
             guard: ExecutionGuardConfig::default(),
             fold: ToolOutputFoldConfig::default(),
             context_token_budget: None,
+            compaction: None,
             permission_ruleset: PermissionRuleset::PlanOnly,
         }
     }
@@ -244,6 +248,8 @@ pub struct TurnOutcome {
     pub warnings: Vec<GuardWarning>,
     pub folded_artifacts: Vec<SessionArtifactRecord>,
     pub guard_metrics: GuardMetricsSnapshot,
+    #[serde(default)]
+    pub compactions: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -326,10 +332,17 @@ pub fn run_agent_turn(
 
     let mut total_usage = Usage::default();
     let mut total_tool_calls = 0_u64;
+    let mut compactions = 0_u64;
     let mut folded_artifacts: Vec<SessionArtifactRecord> = Vec::new();
     let mut steering_messages: Vec<String> = Vec::new();
     let mut final_answer = String::new();
     let mut steps_completed = 0_u64;
+
+    let active_compaction_budget = config.compaction.clone().or_else(|| {
+        config
+            .context_token_budget
+            .map(ContextBudgetConfig::from_input_limit)
+    });
 
     for step in 1..=max_steps {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -356,6 +369,7 @@ pub fn run_agent_turn(
                 warnings: guard.warnings().to_vec(),
                 folded_artifacts,
                 guard_metrics: guard.metrics(),
+                compactions,
                 error: None,
             });
         }
@@ -375,7 +389,11 @@ pub fn run_agent_turn(
             steering_messages.clear();
         }
         let pack_options = ContextPackBuildOptions {
-            token_budget: config.context_token_budget,
+            token_budget: if active_compaction_budget.is_some() {
+                None
+            } else {
+                config.context_token_budget
+            },
             trace_only: false,
             tool_context_preview_bytes: config.fold.max_bytes as u64,
             tool_context_preview_lines: config.fold.max_lines as u64,
@@ -388,7 +406,45 @@ pub fn run_agent_turn(
             tools: step_tools.clone(),
             ..ContextPackInput::default()
         });
-        let projected_messages = enforce_tool_pair_integrity(pack.messages);
+        let projected_messages = if let Some(budget_cfg) = active_compaction_budget.as_ref() {
+            let closeout_spec =
+                (!guard.closeout_spec().is_empty()).then(|| guard.closeout_spec().clone());
+            let closeout_check = closeout_spec
+                .as_ref()
+                .map(|_| guard.inspect_closeout(&config.workspace));
+            let compaction_ctx = CompactionContext {
+                system_prompt: config.system_prompt.clone(),
+                tools: step_tools.clone(),
+                user_constraints: Vec::new(),
+                closeout_spec,
+                closeout_check,
+                succeeded_commands: guard.succeeded_commands().clone(),
+                folded_artifacts: folded_artifacts.clone(),
+                guard_warnings: guard.warnings().to_vec(),
+                workspace: Some(config.workspace.clone()),
+            };
+            let projection =
+                MicroCompactor::new(budget_cfg.clone()).compact(&pack.messages, &compaction_ctx);
+            if projection.compacted {
+                compactions += 1;
+                emit(
+                    "context/compacted",
+                    json!({
+                        "step": step,
+                        "original_tokens": projection.original_tokens,
+                        "projected_tokens": projection.projected_tokens,
+                        "effective_input_budget": projection.effective_input_budget,
+                        "compacted_units": projection.compacted_unit_count,
+                        "tail_units": projection.tail_unit_count,
+                        "anchor_count": projection.anchors.len(),
+                        "budget_exceeded": projection.budget_exceeded,
+                    }),
+                );
+            }
+            projection.messages
+        } else {
+            enforce_tool_pair_integrity(pack.messages)
+        };
 
         let step_response = match driver.step(
             config.system_prompt.as_deref(),
@@ -421,6 +477,7 @@ pub fn run_agent_turn(
                     warnings: guard.warnings().to_vec(),
                     folded_artifacts,
                     guard_metrics: guard.metrics(),
+                    compactions,
                     error: Some(err),
                 });
             }
@@ -511,6 +568,7 @@ pub fn run_agent_turn(
                     warnings: guard.warnings().to_vec(),
                     folded_artifacts,
                     guard_metrics: guard.metrics(),
+                    compactions,
                     error: None,
                 });
             }
@@ -542,6 +600,7 @@ pub fn run_agent_turn(
                 warnings: guard.warnings().to_vec(),
                 folded_artifacts,
                 guard_metrics: guard.metrics(),
+                compactions,
                 error: None,
             });
         }
@@ -573,6 +632,7 @@ pub fn run_agent_turn(
                     warnings: guard.warnings().to_vec(),
                     folded_artifacts,
                     guard_metrics: guard.metrics(),
+                    compactions,
                     error: None,
                 });
             }
@@ -726,6 +786,7 @@ pub fn run_agent_turn(
                                 warnings: guard.warnings().to_vec(),
                                 folded_artifacts,
                                 guard_metrics: guard.metrics(),
+                                compactions,
                                 error: None,
                             });
                         }
@@ -872,6 +933,7 @@ pub fn run_agent_turn(
         warnings: guard.warnings().to_vec(),
         folded_artifacts,
         guard_metrics: guard.metrics(),
+        compactions,
         error: None,
     })
 }

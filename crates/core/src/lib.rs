@@ -1,9 +1,11 @@
 //! Core runtime kernel for OpenHarness: `ContextPack`, `ExecutionGuard`, permissions, and `AgentRuntime`.
 
+pub mod compaction;
 pub mod folding;
 pub mod guard;
 pub mod runtime;
 
+pub use compaction::*;
 pub use folding::*;
 pub use guard::*;
 pub use runtime::*;

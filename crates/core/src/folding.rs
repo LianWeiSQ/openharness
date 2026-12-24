@@ -1,11 +1,22 @@
 //! Deterministic large tool-output folding and `tool_call` / `tool_result` pair integrity.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use openharness_protocol::{ChatMessage, Role};
 use openharness_session::{FileSessionStore, SessionArtifactRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Extracted durable artifact metadata from a folded tool result message.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FoldedArtifactRef {
+    pub artifact_id: String,
+    pub tool_name: String,
+    pub original_bytes: usize,
+    pub original_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+}
 
 pub const DEFAULT_FOLD_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_FOLD_MAX_LINES: usize = 200;
@@ -161,12 +172,94 @@ fn clip_line(line: &str, max_chars: usize) -> String {
     format!("{prefix}{marker}")
 }
 
+/// Extracts durable folded artifact metadata from a `Role::Tool` message (either from structured
+/// metadata written by `AgentRuntime` or from the deterministic `[TOOL OUTPUT FOLDED | ...]` header).
+#[must_use]
+pub fn extract_folded_artifact_ref(message: &ChatMessage) -> Option<FoldedArtifactRef> {
+    if let Some(artifact_id) = message
+        .metadata
+        .get("artifact_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+    {
+        let tool_name = message
+            .name
+            .clone()
+            .or_else(|| {
+                message
+                    .metadata
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "tool".to_string());
+        let original_bytes = message
+            .metadata
+            .get("original_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let original_lines = message
+            .metadata
+            .get("original_lines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let artifact_path = message
+            .metadata
+            .get("artifact_path")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        return Some(FoldedArtifactRef {
+            artifact_id: artifact_id.to_string(),
+            tool_name,
+            original_bytes,
+            original_lines,
+            artifact_path,
+        });
+    }
+
+    let first_line = message.content.lines().next()?.trim();
+    let header = first_line
+        .strip_prefix("[TOOL OUTPUT FOLDED |")?
+        .strip_suffix(']')?;
+    let mut fields = BTreeMap::new();
+    for segment in header.split('|') {
+        if let Some((key, value)) = segment.split_once('=') {
+            fields.insert(key.trim(), value.trim());
+        }
+    }
+    let artifact_id = (*fields.get("artifact_id")?).trim();
+    if artifact_id.is_empty() {
+        return None;
+    }
+    let tool_name = fields
+        .get("tool")
+        .copied()
+        .or(message.name.as_deref())
+        .unwrap_or("tool")
+        .to_string();
+    let original_bytes = fields
+        .get("total_bytes")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let original_lines = fields
+        .get("total_lines")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    Some(FoldedArtifactRef {
+        artifact_id: artifact_id.to_string(),
+        tool_name,
+        original_bytes,
+        original_lines,
+        artifact_path: None,
+    })
+}
+
 /// Ensures that the projected message sequence sent to a model never contains orphaned
 /// `Role::Tool` results or dangling assistant `tool_calls` without matching results.
 #[must_use]
 pub fn enforce_tool_pair_integrity(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut declared_calls = BTreeSet::new();
-    let mut answered_calls = BTreeSet::new();
+    let mut valid_ids = BTreeSet::new();
 
     for message in &messages {
         if message.role == Role::Assistant {
@@ -175,24 +268,20 @@ pub fn enforce_tool_pair_integrity(messages: Vec<ChatMessage>) -> Vec<ChatMessag
             }
         } else if message.role == Role::Tool
             && let Some(call_id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty())
+            && declared_calls.contains(call_id)
         {
-            answered_calls.insert(call_id.to_string());
+            valid_ids.insert(call_id.to_string());
         }
     }
 
-    let valid_ids: BTreeSet<String> = declared_calls
-        .intersection(&answered_calls)
-        .cloned()
-        .collect();
-
+    let mut emitted_tool_ids = BTreeSet::new();
     let mut result = Vec::with_capacity(messages.len());
     for mut message in messages {
         match message.role {
             Role::Tool => {
-                let keep = message
-                    .tool_call_id
-                    .as_deref()
-                    .is_some_and(|id| valid_ids.contains(id));
+                let keep = message.tool_call_id.as_deref().is_some_and(|id| {
+                    valid_ids.contains(id) && emitted_tool_ids.insert(id.to_string())
+                });
                 if keep {
                     result.push(message);
                 }
@@ -204,10 +293,13 @@ pub fn enforce_tool_pair_integrity(messages: Vec<ChatMessage>) -> Vec<ChatMessag
                     .and_then(Value::as_array)
                     .cloned()
                 {
+                    let mut seen_in_msg = BTreeSet::new();
                     let filtered: Vec<Value> = raw_calls
                         .into_iter()
                         .filter(|call| {
-                            call_id_from_value(call).is_some_and(|id| valid_ids.contains(id))
+                            call_id_from_value(call).is_some_and(|id| {
+                                valid_ids.contains(id) && seen_in_msg.insert(id.to_string())
+                            })
                         })
                         .collect();
                     if filtered.is_empty() {
