@@ -573,6 +573,112 @@ fn secret_redactor_scrubs_real_format_fake_secrets_with_zero_false_positives_on_
 }
 
 #[test]
+fn secret_redactor_preserves_unicode_neighbors_and_counts_complete_tokens_once() {
+    let redactor = SecretRedactor::new();
+    let cases = [
+        (
+            "汉",
+            "sk-live-secret1234567890abcdef",
+            "汉",
+            PLACEHOLDER_API_KEY,
+        ),
+        (
+            "密钥",
+            "sk-ant-api03-1234567890abcdef_xyz-123456",
+            "请检查",
+            PLACEHOLDER_API_KEY,
+        ),
+        (
+            "令牌",
+            "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+            "完成",
+            PLACEHOLDER_GITHUB_TOKEN,
+        ),
+        ("账号", "AKIAIOSFODNN7EXAMPLE", "异常", PLACEHOLDER_AWS_KEY),
+        (
+            "é",
+            "sk-proj-1234567890abcdef1234567890abcdef",
+            "ü",
+            PLACEHOLDER_API_KEY,
+        ),
+        (
+            "éBearer ",
+            "sk-proj-1234567890abcdef1234567890abcdef",
+            "ü",
+            PLACEHOLDER_API_KEY,
+        ),
+        (
+            "あ",
+            "sk-a3T4k8jV6ci9Zo8Q02K1--9qD15-",
+            "カ",
+            PLACEHOLDER_API_KEY,
+        ),
+        (
+            "【",
+            "sk-svcacct-0123456789abcdef--tail-",
+            "】",
+            PLACEHOLDER_API_KEY,
+        ),
+        (
+            "🚨",
+            "github_pat_0123456789___abcdef012345",
+            "。",
+            PLACEHOLDER_GITHUB_TOKEN,
+        ),
+        (
+            "鍵",
+            "AIza0123456789abcdef0123456789abcdef12-",
+            "é",
+            PLACEHOLDER_API_KEY,
+        ),
+        ("", "xoxb-0123456789abcdef-", "", PLACEHOLDER_API_KEY),
+        (
+            "令牌Authorization: Bearer ",
+            "0123456789abcdef",
+            "ü",
+            PLACEHOLDER_BEARER_TOKEN,
+        ),
+        (
+            "密钥AWS_SECRET_ACCESS_KEY=",
+            "0123456789abcdef0123456789abcdef01234567",
+            "今",
+            PLACEHOLDER_AWS_KEY,
+        ),
+    ];
+    let mut input = String::new();
+    let mut expected = String::new();
+    for (left, token, right, replacement) in cases {
+        let raw = format!("{left}{token}{right}");
+        let clean = format!("{left}{replacement}{right}");
+        let report = redactor.redact(&raw);
+        assert_eq!(report.redacted, clean);
+        assert_eq!(report.count, 1);
+        input.push_str(&raw);
+        expected.push_str(&clean);
+    }
+    let combined = redactor.redact(&input);
+    assert_eq!(combined.redacted, expected);
+    assert_eq!(combined.count, cases.len());
+    let again = redactor.redact(&combined.redacted);
+    assert_eq!(again.count, 0);
+    assert_eq!(again.redacted, expected);
+}
+
+#[test]
+fn secret_redactor_keeps_commit_hashes_and_ordinary_ascii_identifiers_intact() {
+    let text = concat!(
+        "提交f7129ccb8172ac462954bbbe062b370c54d99b80完成 ",
+        "sk-my-local-helper-function-name ask-live-secret1234567890abcdef ",
+        "my_ghp_1234567890abcdefghijklmnopqrstuvwxyz AKIAIOSFODNN7EXAMPLE_more ",
+        "appAKIAIOSFODNN7EXAMPLE my_sk_proj_1234567890abcdef ",
+        "AIza0123456789abcdef0123456789abcdef123extra"
+    );
+    let clean = SecretRedactor::new().redact(text);
+    assert_eq!(clean.count, 0);
+    assert_eq!(clean.redacted, text);
+}
+
+#[test]
 fn toolkit_and_mcp_outputs_automatically_redact_leaked_secrets_including_persisted_truncation()
 -> Result<(), Box<dyn Error>> {
     let root = unique_temp_dir("oh-redaction-pipeline")?;

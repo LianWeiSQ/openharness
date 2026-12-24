@@ -61,9 +61,12 @@ impl SecretRedactor {
         });
 
         // 4. GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_).
-        (current, total) = apply_capture_replacement(&current, total, github_token_regex(), |c| {
-            format!("{}{PLACEHOLDER_GITHUB_TOKEN}", &c[1])
-        });
+        (current, total) = apply_whole_match_replacement(
+            &current,
+            total,
+            github_token_regex(),
+            PLACEHOLDER_GITHUB_TOKEN,
+        );
 
         // 5. AWS access key IDs and explicit AWS secret access key assignments.
         (current, total) =
@@ -74,10 +77,12 @@ impl SecretRedactor {
             });
 
         // 6. Explicit provider API key prefixes (Anthropic, OpenAI scoped, Stripe, Gemini, Slack, HF).
-        (current, total) =
-            apply_capture_replacement(&current, total, provider_api_key_regex(), |c| {
-                format!("{}{PLACEHOLDER_API_KEY}", &c[1])
-            });
+        (current, total) = apply_whole_match_replacement(
+            &current,
+            total,
+            provider_api_key_regex(),
+            PLACEHOLDER_API_KEY,
+        );
 
         // 7. Generic high-entropy `sk-...` API keys (guarded against low-entropy/kebab identifiers).
         (current, total) = apply_generic_sk_redaction(&current, total);
@@ -171,12 +176,11 @@ where
 fn apply_generic_sk_redaction(input: &str, mut total: usize) -> (String, usize) {
     let mut replaced = 0usize;
     let output = generic_sk_regex().replace_all(input, |captures: &Captures<'_>| {
-        let prefix = &captures[1];
-        let token = &captures[2];
+        let token = &captures[0];
         let payload = token.strip_prefix("sk-").unwrap_or_default();
         if looks_like_high_entropy_key(payload) {
             replaced += 1;
-            format!("{prefix}{PLACEHOLDER_API_KEY}")
+            PLACEHOLDER_API_KEY.to_owned()
         } else {
             captures[0].to_string()
         }
@@ -257,42 +261,53 @@ fn url_credential_regex() -> &'static Regex {
 fn bearer_token_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(authorization["']?\s*[:=]\s*["']?\s*bearer\s+)([A-Za-z0-9._~+/=-]{8,})"#)
+        Regex::new(r#"(?-u:\b)((?i-u:authorization)["']?\s*[:=]\s*["']?\s*(?i-u:bearer)\s+)([A-Za-z0-9._~+/=-]{8,})"#)
             .expect("valid bearer token regex")
     })
 }
 
+// Secret formats use ASCII token alphabets. Keep Unicode enabled for surrounding
+// text, but test boundaries against ASCII word characters, including at CJK edges.
 fn github_token_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"(^|[^A-Za-z0-9_])((?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}))\b",
-        )
-        .expect("valid GitHub token regex")
+        Regex::new(r"(?-u:\b)(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})(?-u:\b)")
+            .expect("valid GitHub token regex")
     })
 }
 
 fn aws_key_id_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b").expect("valid AWS key ID regex")
+        Regex::new(r"(?-u:\b)(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?-u:\b)")
+            .expect("valid AWS key ID regex")
     })
 }
 
 fn aws_secret_assignment_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(aws_secret_access_key\s*[:=]\s*["']?)([A-Za-z0-9/+=]{40})(["']?)"#)
-            .expect("valid AWS secret assignment regex")
+        Regex::new(
+            r#"(?-u:\b)((?i-u:aws_secret_access_key)\s*[:=]\s*["']?)([A-Za-z0-9/+=]{40})(["']?)"#,
+        )
+        .expect("valid AWS secret assignment regex")
     })
 }
 
 fn provider_api_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"(^|[^A-Za-z0-9_-])((?:sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj|svcacct|admin|live|test)-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{16,}|hf_[A-Za-z0-9]{24,}))\b",
-        )
+        // Greedy variable-length tokens consume the entire ASCII run, including
+        // trailing hyphens. A final word boundary would back up to an inner '-'.
+        // A fixed-width Gemini key may end in either a word byte or a hyphen.
+        Regex::new(concat!(
+            r"(?-u:\b)(?:",
+            r"sk-(?:ant|proj|svcacct|admin|live|test)-[A-Za-z0-9_-]{16,}",
+            r"|xox[baprs]-[A-Za-z0-9-]{16,}",
+            r"|(?:sk_(?:live|test)_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{24,})(?-u:\b)",
+            r"|AIza[0-9A-Za-z_-]{34}(?-u:\w\b|-\B)",
+            r")",
+        ))
         .expect("valid provider API key regex")
     })
 }
@@ -300,7 +315,6 @@ fn provider_api_key_regex() -> &'static Regex {
 fn generic_sk_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,})\b")
-            .expect("valid generic sk key regex")
+        Regex::new(r"(?-u:\b)sk-[A-Za-z0-9_-]{20,}").expect("valid generic sk key regex")
     })
 }

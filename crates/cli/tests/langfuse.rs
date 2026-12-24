@@ -191,12 +191,13 @@ fn capture(listener: &TcpListener) -> TestResult<(TcpStream, String)> {
 
 #[test]
 fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion() -> TestResult {
+    const EXPERIENCE_KEY: &str = "sk-live-secret1234567890abcdef";
     let work = Workspace::new(
         "preset='guarded-fix'\n[telemetry]\nflush_interval_ms=60_000\nmax_queue_size=32\n",
     )?;
     fs::create_dir(work.0.join(".openharness"))?;
     fs::write(work.0.join(".openharness/experiences.jsonl"),
-        json!({"exp_id":"real-hit","trigger_keywords":["inspect"],"strategy":format!("Read the log {API}")}).to_string())?;
+        json!({"exp_id":"real-hit","trigger_keywords":["inspect"],"strategy":format!("Read the log 汉{EXPERIENCE_KEY}汉")}).to_string())?;
     fs::write(
         work.0.join("large.log"),
         format!("{API} {GITHUB}\n").repeat(200),
@@ -209,7 +210,7 @@ fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion(
             {"type":"function","id":"missing","function":{"name":"read","arguments":json!({"file_path":"missing.txt"}).to_string()}},
             {"type":"function","id":"w","function":{"name":"write","arguments":json!({"file_path":"out.txt","content":"test"}).to_string()}}
         ]}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
-        answer(&format!("done {GITHUB} {SECRET}")),
+        answer(&format!("done 令牌{GITHUB}完成 {SECRET}")),
     ])?;
     let server = Sidecar::serve(
         &work,
@@ -218,7 +219,7 @@ fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion(
     )?;
     server.call("/v1/sessions",json!({"session_id":"s","metadata":{"trace_id":"session-trace","recalled_experience_ids":["m2",GITHUB]}}))?;
     let pending=server.call("/v1/sessions/s/turns",json!({
-        "prompt":format!("inspect {API} {PUBLIC}"),"async":false,"turn_id":"t","max_steps":4,"fold_max_bytes":512,"repeat_call_threshold":2,
+        "prompt":format!("inspect é{API}ü {PUBLIC}"),"async":false,"turn_id":"t","max_steps":4,"fold_max_bytes":512,"repeat_call_threshold":2,
         "metadata":{"trace_id":"turn-trace"}
     }))?;
     assert_eq!(pending["status"], "awaiting_approval", "{pending}");
@@ -230,10 +231,11 @@ fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion(
         json!({"decision":"approve"}),
     )?;
     let (mut stream, raw) = capture(&listener)?;
-    for secret in [API, GITHUB, PUBLIC, SECRET] {
+    for secret in [API, GITHUB, PUBLIC, SECRET, EXPERIENCE_KEY] {
         assert!(!raw.contains(secret), "plaintext in ingestion body");
     }
-    assert!(raw.contains("[REDACTED:API_KEY]") && raw.contains("[REDACTED:GITHUB_TOKEN]"));
+    assert!(raw.contains("é[REDACTED:API_KEY]ü"));
+    assert!(raw.contains("令牌[REDACTED:GITHUB_TOKEN]完成"));
     let payload: Value = serde_json::from_str(&raw)?;
     let batch = payload["batch"].as_array().ok_or("batch")?;
     let successes = batch
@@ -325,6 +327,12 @@ fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion(
     assert!(!spans.iter().any(|s| s["metadata"]["call_id"] == "repeat"));
     let generations = by_type("generation-create");
     assert_eq!(generations.len(), 2);
+    assert!(
+        generations[0]["input"]["last_message"]
+            .as_str()
+            .ok_or("projected user message")?
+            .contains("Read the log 汉[REDACTED:API_KEY]汉")
+    );
     assert_eq!(generations[0]["usage"]["total"], 12);
     assert_eq!(
         generations[1]["usage"],

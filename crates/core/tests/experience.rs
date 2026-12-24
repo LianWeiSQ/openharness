@@ -46,6 +46,29 @@ fn deterministic_mixed_language_recall_is_thresholded_and_respects_status() {
 }
 
 #[test]
+fn scrub_decoded_experiences_before_indexing_and_recall() {
+    let item: ExperienceRecord = serde_json::from_str(
+        r#"{
+        "exp_id":"case", "trigger_keywords":["inspect"],
+        "scenario_summary":"账号AKIAIOSFODNN7EXAMPLE异常",
+        "pitfall":"令牌ghp_1234567890abcdefghijklmnopqrstuvwxyz完成",
+        "strategy":"\u6c49sk-live-secret1234567890abcdef\u6c49"
+    }"#,
+    )
+    .expect("record with escaped Han characters");
+    let bank = ExperienceBank::from_records(vec![item]);
+    let stored = bank.records().next().expect("catalog");
+    assert_eq!(stored.scenario_summary, "账号[REDACTED:AWS_KEY]异常");
+    assert_eq!(stored.pitfall, "令牌[REDACTED:GITHUB_TOKEN]完成");
+    assert_eq!(stored.strategy, "汉[REDACTED:API_KEY]汉");
+    let cfg = ExperienceConfig::default();
+    assert!(bank.search("secret1234567890abcdef", &cfg).is_empty());
+    let hits = bank.search("inspect", &cfg);
+    assert_eq!(hits[0].record, stored);
+    assert_eq!(hits[0].redacted_secrets_count, 3);
+}
+
+#[test]
 fn fingerprint_jaccard_cosine_and_inclusive_threshold() {
     let mut item = record("1", "retry");
     item.tool_error_fingerprint = Some("read ENOENT".into());
