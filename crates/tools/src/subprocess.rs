@@ -61,7 +61,7 @@ const DEFAULT_SENSITIVE_ENV_SUFFIXES: &[&str] = &[
     "_API_KEY",
     "_SECRET_KEY",
     "_ACCESS_KEY",
-    "_AUTH_TOKEN",
+    "_TOKEN",
     "_ACCESS_TOKEN",
     "_PRIVATE_KEY",
     "_SERVER_TOKEN",

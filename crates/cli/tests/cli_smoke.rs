@@ -541,3 +541,148 @@ enabled=false
     server.join().expect("provider");
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn cluster_init_generates_namespaced_minimal_rbac_and_hardened_pods() {
+    for name in ["gpu-doctor", "k8s-triage", "airgap-diag"] {
+        let root = temp_dir(name);
+        let workspace = root.to_str().expect("workspace");
+        let args = strings(&[
+            "init",
+            "--workspace",
+            workspace,
+            "--preset",
+            name,
+            "--namespace",
+            "prod-app",
+        ]);
+        let out = run_cli(&args);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let template = fs::read_to_string(root.join(".openharness.toml")).expect("template");
+        let policy =
+            openharness_tools::CommandPolicy::from_toml_str(&template).expect("valid policy");
+        assert_eq!(
+            policy,
+            openharness_tools::CommandPolicy::for_profile(name).expect("builtin")
+        );
+        let doc = run_cli(&strings(&[
+            "doctor",
+            "--workspace",
+            workspace,
+            "--format",
+            "json",
+        ]));
+        assert_eq!(doc.exit_code, 0, "{}", doc.stderr);
+        let report: Value = serde_json::from_str(&doc.stdout).expect("doctor");
+        assert_eq!(report["command_policy"]["profile"], name);
+        assert_eq!(report["command_policy"]["strict_disable_shell"], true);
+        let dir = root.join("deploy/k8s");
+        if name == "airgap-diag" {
+            assert!(!dir.exists());
+        } else {
+            let role = fs::read_to_string(dir.join(format!("openharness-{name}-rbac.yaml")))
+                .expect("role");
+            for term in [
+                "kind: ServiceAccount",
+                "kind: Role\n",
+                "kind: RoleBinding",
+                "namespace: prod-app",
+                "pods/log",
+            ] {
+                assert!(role.contains(term));
+            }
+            for term in ["secrets", "pods/exec", "delete", "create", "apply"] {
+                assert!(!role.contains(term));
+            }
+            assert_eq!(role.contains("kind: ClusterRole\n"), name == "gpu-doctor");
+            let pod =
+                fs::read_to_string(dir.join(format!("openharness-{name}-pod.yaml"))).expect("pod");
+            for term in [
+                "serviceAccountName: openharness-triage",
+                "runAsUser: 10001",
+                "runAsNonRoot: true",
+                "readOnlyRootFilesystem: true",
+                "allowPrivilegeEscalation: false",
+                "secretKeyRef:",
+                "RuntimeDefault",
+                "drop: [\"ALL\"]",
+                "readOnly: true",
+            ] {
+                assert!(pod.contains(term));
+            }
+        }
+        assert_ne!(run_cli(&args).exit_code, 0);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+#[test]
+fn init_rejects_yaml_namespace_injection() {
+    let root = temp_dir("namespace");
+    let out = run_cli(&strings(&[
+        "init",
+        "--workspace",
+        root.to_str().expect("utf8"),
+        "--preset",
+        "k8s-triage",
+        "--namespace",
+        "prod-app\nkind: Other",
+    ]));
+    assert_ne!(out.exit_code, 0);
+    assert!(!root.join(".openharness.toml").exists());
+    fs::remove_dir_all(root).expect("cleanup");
+}
+#[test]
+fn doctor_verifies_bundle_from_flag_or_workspace_and_rejects_tamper() {
+    let root = temp_dir("bundle");
+    let dir = root.join("assets");
+    fs::create_dir_all(&dir).expect("assets");
+    let policy = "preset='k8s-triage'";
+    let files = json!([{"path":"policy.toml","role":"policy","bytes":policy.len(),"sha256":"4f0e0c60eda358710bc66a3180962d8e596758b82980baabe21b56cc0bd79eea"}]);
+    let manifest = json!({"schema_version":"openharness.bundle.v1","files":files,"bundle_id":"demo","version":"1","created_at_ms":1,"issuer":"password=IssuerTest123","domain":"cluster_ops","bundle_sha256":openharness_protocol::canonical_json_fingerprint(&files)});
+    fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+    fs::write(dir.join("policy.toml"), policy).expect("policy");
+    let mut args = strings(&[
+        "doctor",
+        "--workspace",
+        root.to_str().expect("utf8"),
+        "--format",
+        "json",
+        "--bundle",
+        dir.to_str().expect("bundle"),
+    ]);
+    for _ in 0..2 {
+        let out = run_cli(&args);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).expect("json");
+        assert_eq!(report["bundle"]["verified"], true);
+        assert_eq!(report["command_policy"]["profile"], "k8s-triage");
+        assert!(!out.stdout.contains("IssuerTest123"));
+        args.truncate(5);
+        fs::write(root.join(".openharness.toml"), "[bundle]\ndir='assets'").expect("config");
+    }
+    fs::write(dir.join("policy.toml"), "password=InvalidTest123").expect("tamper");
+    let out = run_cli(&args);
+    assert_ne!(out.exit_code, 0);
+    assert!(!out.stderr.contains("InvalidTest123"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+#[test]
+fn doctor_accepts_legacy_aliases_and_toml_policy_but_no_shell_override() {
+    let root = temp_dir("legacy");
+    let args = strings(&[
+        "doctor",
+        "--workspace",
+        root.to_str().expect("utf8"),
+        "--format",
+        "json",
+    ]);
+    let config = root.join(".openharness.toml");
+    let text = "preset='gpu-doctor'\nfallback_model='model1'\ncontext_token_budget=12_345\ntelemetry_enabled=false\nstore_path='demo'\n[command_policy]\nstrict_disable_shell=true\n[[command_policy.rules]]\nid='inspect'\ntier='allow_read'\nprogram='df'\nmax_args=2\npositional_regex=['^\\.$']\nmax_positional=1";
+    fs::write(&config, text).expect("config");
+    let out = run_cli(&args);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("inspect"));
+    fs::write(config, text.replace("shell=true", "shell=false")).expect("downgrade");
+    assert_ne!(run_cli(&args).exit_code, 0);
+    fs::remove_dir_all(root).expect("cleanup");
+}

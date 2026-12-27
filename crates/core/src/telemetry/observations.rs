@@ -82,6 +82,7 @@ impl TurnTrace<'_> {
 
     pub(crate) fn observe(&self, method: &str, params: &Value) {
         let name = match method {
+            "policy/command_blocked" => method,
             "guard/warning" => params["code"].as_str().unwrap_or("guard/warning"),
             "turn/approval_resolved" => "approval_decision",
             _ => return,
@@ -95,7 +96,7 @@ impl TurnTrace<'_> {
                 "startTime": iso(now_ms()),
                 "name": name,
                 "metadata": params,
-                "level": if method == "guard/warning" { "WARNING" } else { "DEFAULT" },
+                "level": if matches!(method,"guard/warning"|"policy/command_blocked") { "WARNING" } else { "DEFAULT" },
             }),
         );
     }

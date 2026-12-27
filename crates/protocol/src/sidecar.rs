@@ -43,6 +43,14 @@ pub struct ApprovalRequestRecord {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_summary: Option<String>,
 }
 
 /// Stable machine-readable reason a turn stopped or yielded for approval.
@@ -71,6 +79,7 @@ pub struct RecalledExperience {
 #[serde(default)]
 pub struct KernelProtection {
     pub lease_fencing_token: u64,
+    pub policy_blocked_commands: u64,
     pub effect_receipt_hits: u64,
     pub redacted_secrets_count: u64,
     pub compaction_runs: u64,

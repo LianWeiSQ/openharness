@@ -9,6 +9,7 @@ use std::{
 use openharness_protocol::{
     PermissionAction, PermissionManager, PermissionRuleset, canonical_json_fingerprint, pattern_for,
 };
+use openharness_tools::{CLUSTER_EXEC_TOOL_ID, CommandPolicy, CommandPolicyDecision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -184,7 +185,16 @@ pub enum ToolActionKind {
 pub fn classify_tool_action(tool_name: &str, input: &Value) -> ToolActionKind {
     match tool_name {
         "read" | "read_artifact" | "grep" | "glob" | "ls" | "code_search" | "todoread"
-        | "memory_read" | "web_fetch" => ToolActionKind::Inspection,
+        | "memory_read" | "web_fetch" | "log_window" => ToolActionKind::Inspection,
+        CLUSTER_EXEC_TOOL_ID
+            if matches!(
+                input["args"].get(0).and_then(Value::as_str),
+                Some("rollout" | "cordon")
+            ) =>
+        {
+            ToolActionKind::Mutation
+        }
+        CLUSTER_EXEC_TOOL_ID => ToolActionKind::Inspection,
         "write" | "edit" | "memory_write" => ToolActionKind::Mutation,
         "bash" => classify_bash_command(
             input
@@ -282,12 +292,28 @@ pub struct GuardWarning {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ApprovalRiskMetadata {
+    pub risk_tier: String,
+    pub policy_rule_id: String,
+    pub command_preview: String,
+    pub risk_summary: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallGuardDecision {
     Allow,
     Ask {
         tool: String,
         pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk: Option<ApprovalRiskMetadata>,
+    },
+    PolicyDenied {
+        tool: String,
+        code: String,
+        reason: String,
+        rule_id: Option<String>,
     },
     Deny {
         tool: String,
@@ -342,6 +368,7 @@ pub struct GuardMetricsSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct ExecutionGuard {
+    pub command_policy: Option<CommandPolicy>,
     config: ExecutionGuardConfig,
     budget: StepBudget,
     permissions: PermissionManager,
@@ -370,6 +397,7 @@ impl ExecutionGuard {
             config,
             budget,
             permissions,
+            command_policy: None,
             tool_call_count: 0,
             patch_seen: false,
             inspection_streak: 0,
@@ -435,6 +463,62 @@ impl ExecutionGuard {
 
     /// Evaluates permissions (`allow`/`ask`/`deny`) and consecutive repeated-call doom loop guard.
     pub fn before_tool_call(&mut self, tool_name: &str, input: &Value) -> ToolCallGuardDecision {
+        let policy = self.command_policy.as_ref();
+        if policy.is_some_and(|p| p.is_tool_disabled(tool_name)) {
+            return ToolCallGuardDecision::PolicyDenied {
+                tool: tool_name.into(),
+                code: "tool_disabled_by_command_policy".into(),
+                reason: format!("Tool {tool_name} is disabled by command policy"),
+                rule_id: None,
+            };
+        }
+        if tool_name == CLUSTER_EXEC_TOOL_ID {
+            let Some(policy) = policy else {
+                return ToolCallGuardDecision::PolicyDenied {
+                    tool: tool_name.into(),
+                    code: "command_policy_disabled".into(),
+                    reason: "No active command policy".into(),
+                    rule_id: None,
+                };
+            };
+            let decision = policy.evaluate_input(input, "");
+            if let CommandPolicyDecision::Deny {
+                code,
+                reason,
+                rule_id,
+            } = decision
+            {
+                return ToolCallGuardDecision::PolicyDenied {
+                    tool: tool_name.into(),
+                    code: code.into(),
+                    reason,
+                    rule_id,
+                };
+            }
+            if self.permissions.decide_call(tool_name, input) == PermissionAction::Deny {
+                return ToolCallGuardDecision::Deny {
+                    tool: tool_name.into(),
+                    reason: "Cluster execution denied by permissions".into(),
+                };
+            }
+            if let CommandPolicyDecision::AskRemediate {
+                normalized,
+                risk_summary,
+            } = decision
+            {
+                return ToolCallGuardDecision::Ask {
+                    tool: tool_name.into(),
+                    pattern: normalized.display_command.clone(),
+                    risk: Some(ApprovalRiskMetadata {
+                        risk_tier: "remediate".into(),
+                        policy_rule_id: normalized.rule_id,
+                        command_preview: normalized.display_command,
+                        risk_summary,
+                    }),
+                };
+            }
+            return self.check_repeat_loop(tool_name, input);
+        }
         let pattern = pattern_for(input);
         match self.permissions.decide_call(tool_name, input) {
             PermissionAction::Deny => {
@@ -447,6 +531,7 @@ impl ExecutionGuard {
                 return ToolCallGuardDecision::Ask {
                     tool: tool_name.to_string(),
                     pattern,
+                    risk: None,
                 };
             }
             PermissionAction::Allow => {}
@@ -509,7 +594,17 @@ impl ExecutionGuard {
         let mut all_inspection = true;
 
         for (tool_name, input, succeeded) in executed {
-            let kind = classify_tool_action(tool_name, input);
+            let kind = if tool_name == CLUSTER_EXEC_TOOL_ID
+                && let Some(policy) = &self.command_policy
+            {
+                match policy.evaluate_input(input, "") {
+                    CommandPolicyDecision::AllowRead { .. } => ToolActionKind::Inspection,
+                    CommandPolicyDecision::AskRemediate { .. } => ToolActionKind::Mutation,
+                    CommandPolicyDecision::Deny { .. } => ToolActionKind::Other,
+                }
+            } else {
+                classify_tool_action(tool_name, input)
+            };
             if *succeeded && matches!(tool_name.as_str(), "write" | "edit") {
                 self.succeeded_commands.clear();
             }

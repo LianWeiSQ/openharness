@@ -18,11 +18,15 @@ pub struct ScenarioPreset {
     pub context_token_budget: u64,
     pub fold_max_bytes: usize,
     pub fold_max_lines: usize,
+    pub command_policy_profile: Option<&'static str>,
+    pub strict_disable_shell: bool,
     pub repeat_call_threshold: usize,
 }
 
 pub const PRESETS: &[ScenarioPreset] = &[
     ScenarioPreset {
+        command_policy_profile: None,
+        strict_disable_shell: false,
         name: "repo-doctor",
         description: "Inspect repository structure and risks with read-only tools.",
         permission_ruleset: "readonly",
@@ -34,6 +38,8 @@ pub const PRESETS: &[ScenarioPreset] = &[
         repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
     },
     ScenarioPreset {
+        command_policy_profile: None,
+        strict_disable_shell: false,
         name: "guarded-fix",
         description: "Ask before edits or commands and check required deliverables.",
         permission_ruleset: "plan_only",
@@ -45,6 +51,8 @@ pub const PRESETS: &[ScenarioPreset] = &[
         repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
     },
     ScenarioPreset {
+        command_policy_profile: None,
+        strict_disable_shell: false,
         name: "log-triage",
         description: "Investigate large logs with early folding and a short context window.",
         permission_ruleset: "readonly",
@@ -55,12 +63,52 @@ pub const PRESETS: &[ScenarioPreset] = &[
         fold_max_lines: 120,
         repeat_call_threshold: 2,
     },
+    ScenarioPreset {
+        name: "k8s-triage",
+        description: "Investigate Kubernetes workloads and request approval for targeted repairs.",
+        permission_ruleset: "plan_only",
+        complexity: TaskComplexity::Engineering,
+        max_steps: 16,
+        context_token_budget: 16384,
+        fold_max_bytes: 8192,
+        fold_max_lines: 120,
+        repeat_call_threshold: 2,
+        command_policy_profile: Some("k8s-triage"),
+        strict_disable_shell: true,
+    },
+    ScenarioPreset {
+        name: "gpu-doctor",
+        description: "Diagnose GPU and node faults and request approval for isolation.",
+        permission_ruleset: "plan_only",
+        complexity: TaskComplexity::Engineering,
+        max_steps: 16,
+        context_token_budget: 16384,
+        fold_max_bytes: 8192,
+        fold_max_lines: 120,
+        repeat_call_threshold: 2,
+        command_policy_profile: Some("gpu-doctor"),
+        strict_disable_shell: true,
+    },
+    ScenarioPreset {
+        name: "airgap-diag",
+        description: "Inspect local logs and disk capacity offline.",
+        permission_ruleset: "readonly",
+        complexity: TaskComplexity::Inspection,
+        max_steps: 14,
+        context_token_budget: 12000,
+        fold_max_bytes: 8192,
+        fold_max_lines: 120,
+        repeat_call_threshold: 2,
+        command_policy_profile: Some("airgap-diag"),
+        strict_disable_shell: true,
+    },
 ];
 
 pub fn scenario_preset(name: &str) -> Result<&'static ScenarioPreset, String> {
-    PRESETS.iter().find(|p| p.name == name).ok_or_else(|| {
-        format!("unknown preset `{name}` (expected repo-doctor, guarded-fix or log-triage)")
-    })
+    PRESETS
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| format!("unknown preset `{name}` (see built-in scenario presets)"))
 }
 
 pub fn parse_ruleset(raw: &str) -> Option<PermissionRuleset> {
@@ -76,6 +124,9 @@ pub fn parse_ruleset(raw: &str) -> Option<PermissionRuleset> {
 impl TurnConfig {
     pub fn apply_preset(&mut self, name: &str) -> Result<(), String> {
         let preset = scenario_preset(name)?;
+        self.command_policy = preset
+            .command_policy_profile
+            .and_then(openharness_tools::CommandPolicy::for_profile);
         self.preset = Some(preset.name.into());
         self.permission_ruleset =
             parse_ruleset(preset.permission_ruleset).expect("built-in ruleset");
@@ -108,8 +159,29 @@ impl TurnConfig {
                 PermissionRuleset::PlanOnly | PermissionRuleset::Readonly
             )
         {
-            for tool in ["read_artifact", "code_search", "memory_read"] {
+            for tool in ["read_artifact", "code_search", "memory_read", "log_window"] {
                 manager.add_rule(permission_rule(tool, PermissionAction::Allow, None));
+            }
+        }
+        if let Some(policy) = self.command_policy.as_ref().filter(|p| p.enabled) {
+            if self.preset.as_deref() == Some("airgap-diag")
+                && self.permission_ruleset == PermissionRuleset::Readonly
+            {
+                manager.add_rule(permission_rule(
+                    "cluster_exec",
+                    PermissionAction::Allow,
+                    None,
+                ));
+            }
+            for tool in policy
+                .disabled_tools
+                .iter()
+                .map(String::as_str)
+                .chain(["bash"])
+            {
+                if policy.is_tool_disabled(tool) {
+                    manager.add_rule(permission_rule(tool, PermissionAction::Deny, None));
+                }
             }
         }
         manager

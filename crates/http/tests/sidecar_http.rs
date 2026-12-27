@@ -573,7 +573,10 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     );
     let presets = get_json(&addr, "/v1/presets");
     let presets = presets["presets"].as_array().expect("list");
-    assert_eq!(presets.len(), 3);
+    assert_eq!(presets.len(), 6);
+    assert_eq!(presets[3]["name"], "k8s-triage");
+    assert_eq!(presets[4]["name"], "gpu-doctor");
+    assert_eq!(presets[5]["name"], "airgap-diag");
     assert_eq!(presets[0]["name"], "repo-doctor");
     assert_eq!(presets[0]["max_steps"], 12);
     assert_eq!(presets[1]["name"], "guarded-fix");
