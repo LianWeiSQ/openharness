@@ -19,7 +19,7 @@
  * ```
  */
 
-export type PresetId = "repo-doctor" | "guarded-fix" | "log-triage" | (string & {});
+export type PresetId = "repo-doctor" | "guarded-fix" | "log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag" | (string & {});
 export type PermissionRuleset = "plan_only" | "readonly" | "full" | "none";
 export type TaskComplexity = "quick" | "inspection" | "engineering" | "multi_file" | "benchmark";
 export type ExperiencePlacement = "user_tail_guarded" | "system_head";
@@ -58,8 +58,24 @@ export interface RecalledExperience {
   [key: string]: unknown;
 }
 
+export interface PolicySummary {
+  enabled: boolean;
+  host_locked?: boolean;
+  profile?: string | null;
+  strict_disable_shell?: boolean;
+  disabled_tools?: string[];
+  default_action?: string | null;
+  allow_read_rules?: string[];
+  ask_remediate_rules?: string[];
+  denied_resources?: string[];
+  bundle?: { bundle_id: string; version: string; bundle_sha256: string } | null;
+}
+
 export interface ScenarioPreset {
   id: string;
+  name?: string;
+  command_policy_profile?: string | null;
+  strict_disable_shell?: boolean;
   title: string;
   description: string;
   permission_ruleset: PermissionRuleset;
@@ -89,6 +105,10 @@ export interface PermissionRuleSpec {
 }
 
 export interface ApprovalRequestRecord {
+  risk_tier?: string;
+  policy_rule_id?: string;
+  command_preview?: string;
+  risk_summary?: string;
   request_id: string;
   session_id: string;
   turn_id: string;
@@ -149,6 +169,7 @@ export interface GuardMetricsSnapshot {
 }
 
 export interface KernelProtectionSnapshot {
+  policy_blocked_commands?: number;
   lease_fencing_token: number;
   effect_receipt_hits: number;
   redacted_secrets_count: number;
@@ -199,6 +220,8 @@ export interface SidecarEvent<TParams = Record<string, unknown>> {
 }
 
 export interface CreateSessionOptions {
+  command_policy_profile?: string;
+  allowed_namespaces?: string[];
   session_id?: string;
   title?: string;
   workspace?: string;
@@ -213,6 +236,8 @@ export interface CreateSessionOptions {
 }
 
 export interface StartTurnOptions {
+  command_policy_profile?: string;
+  allowed_namespaces?: string[];
   preset?: PresetId;
   async?: boolean;
   provider?: string;
@@ -310,6 +335,42 @@ export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
     fold_max_lines: 120,
     context_token_budget: 12000,
   },
+  "k8s-triage": {
+    id: "k8s-triage",
+    title: "K8s Triage",
+    description: "Inspect workloads and events. Targeted repairs require approval.",
+    permission_ruleset: "plan_only",
+    complexity: "engineering",
+    fold_max_bytes: 8192,
+    fold_max_lines: 120,
+    context_token_budget: 16384,
+    command_policy_profile: "k8s-triage",
+    strict_disable_shell: true,
+  },
+  "gpu-doctor": {
+    id: "gpu-doctor",
+    title: "GPU Doctor",
+    description: "Diagnose GPU and node faults. Node isolation requires approval.",
+    permission_ruleset: "plan_only",
+    complexity: "engineering",
+    fold_max_bytes: 8192,
+    fold_max_lines: 120,
+    context_token_budget: 16384,
+    command_policy_profile: "gpu-doctor",
+    strict_disable_shell: true,
+  },
+  "airgap-diag": {
+    id: "airgap-diag",
+    title: "Airgap Diagnostics",
+    description: "Inspect local logs and disk capacity offline.",
+    permission_ruleset: "readonly",
+    complexity: "inspection",
+    fold_max_bytes: 8192,
+    fold_max_lines: 120,
+    context_token_budget: 12000,
+    command_policy_profile: "airgap-diag",
+    strict_disable_shell: true,
+  },
 };
 
 const PRESET_ALIASES: Record<string, string> = {
@@ -324,6 +385,12 @@ const PRESET_ALIASES: Record<string, string> = {
   log_triage: "log-triage",
   "incident-log-triage": "log-triage",
   incident_log_triage: "log-triage",
+  "k8s-triage": "k8s-triage",
+  k8s_triage: "k8s-triage",
+  "gpu-doctor": "gpu-doctor",
+  gpu_doctor: "gpu-doctor",
+  "airgap-diag": "airgap-diag",
+  airgap_diag: "airgap-diag",
 };
 
 export function resolvePreset(name?: string | null): ScenarioPreset | null {
@@ -461,11 +528,25 @@ export class OpenHarnessClient {
         "/v1/presets",
       );
       const list = Array.isArray(data) ? data : data.presets;
-      if (Array.isArray(list) && list.length > 0) return list;
+      if (Array.isArray(list) && list.length > 0) {
+        return list.map((p) => {
+          const id = p.id ?? p.name;
+          return { ...p, id, title: p.title ?? BUILTIN_PRESETS[id]?.title ?? id };
+        });
+      }
     } catch (err) {
       if (!(err instanceof OpenHarnessError && err.statusCode === 404)) throw err;
     }
     return Object.values(BUILTIN_PRESETS).map((p) => ({ ...p }));
+  }
+
+  async getPolicy(): Promise<PolicySummary> {
+    try {
+      return await this.requestJson<PolicySummary>("GET", "/v1/policy");
+    } catch (err) {
+      if (err instanceof OpenHarnessError && err.statusCode === 404) return { enabled: false };
+      throw err;
+    }
   }
 
   async listExperiences(): Promise<ExperienceRecord[]> {
@@ -720,16 +801,23 @@ export class OpenHarnessClient {
       signal,
       onApproval,
       onEvent,
-      preset = "guarded-fix",
+      preset: requestedPreset,
       ...turnOpts
     } = options;
     const resolvedTraceId = turnOpts.trace_id ?? traceId;
 
+    let preset = requestedPreset;
+    if (preset === undefined && !sessionId && turnOpts.command_policy_profile === undefined
+        && turnOpts.allowed_namespaces === undefined && !(await this.getPolicy()).host_locked) {
+      preset = "guarded-fix";
+    }
     let activeSessionId = sessionId;
     if (!activeSessionId) {
       const created = await this.createSession({
         title: title ?? prompt.slice(0, 60),
         preset,
+        command_policy_profile: turnOpts.command_policy_profile,
+        allowed_namespaces: turnOpts.allowed_namespaces,
         permission_ruleset: turnOpts.permission_ruleset,
         complexity: turnOpts.complexity,
         experience: turnOpts.experience,
@@ -775,6 +863,7 @@ export class OpenHarnessClient {
   }
 
   // Snake-case convenience aliases matching Python SDK method names
+  get_policy = this.getPolicy.bind(this);
   list_experiences = this.listExperiences.bind(this);
   create_session = this.createSession.bind(this);
   start_turn = this.startTurn.bind(this);

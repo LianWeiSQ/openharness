@@ -25,7 +25,7 @@ Asset resolution order:
 1. `OPENHARNESS_STUDIO_HTML` environment variable (explicit file path override)
 2. `<workspace>/crates/http/assets/studio.html` (resolved inside `WorkspaceBoundary`)
 3. `<executable_dir>/crates/http/assets/studio.html`
-4. Built-in minimal HTML status page linking to `/healthz` and `/v1/presets` when running standalone without the asset file
+4. Studio HTML embedded in the executable when no external file is available
 
 ---
 
@@ -71,7 +71,7 @@ Session and turn requests can set `trace_id` (or `metadata.trace_id`), `recalled
 
 ### `GET /v1/presets`
 
-Returns the built-in scenario presets and their default guard, folding, and context budget parameters:
+Returns six presets. Each entry includes the guard, folding and context defaults. Cluster presets set `command_policy_profile` to the preset name and `strict_disable_shell` to `true`. The other presets return `null` and `false` respectively. Older servers may omit both fields.
 
 ```json
 {
@@ -85,7 +85,9 @@ Returns the built-in scenario presets and their default guard, folding, and cont
       "context_token_budget": 16384,
       "fold_max_bytes": 16384,
       "fold_max_lines": 200,
-      "repeat_call_threshold": 3
+      "repeat_call_threshold": 3,
+      "command_policy_profile": null,
+      "strict_disable_shell": false
     },
     {
       "name": "guarded-fix",
@@ -96,7 +98,9 @@ Returns the built-in scenario presets and their default guard, folding, and cont
       "context_token_budget": 32000,
       "fold_max_bytes": 16384,
       "fold_max_lines": 200,
-      "repeat_call_threshold": 3
+      "repeat_call_threshold": 3,
+      "command_policy_profile": null,
+      "strict_disable_shell": false
     },
     {
       "name": "log-triage",
@@ -107,11 +111,86 @@ Returns the built-in scenario presets and their default guard, folding, and cont
       "context_token_budget": 8192,
       "fold_max_bytes": 8192,
       "fold_max_lines": 120,
-      "repeat_call_threshold": 2
+      "repeat_call_threshold": 2,
+      "command_policy_profile": null,
+      "strict_disable_shell": false
+    },
+    {
+      "name": "k8s-triage",
+      "description": "Investigate Kubernetes workloads and request approval for targeted repairs.",
+      "permission_ruleset": "plan_only",
+      "complexity": "engineering",
+      "max_steps": 16,
+      "context_token_budget": 16384,
+      "fold_max_bytes": 8192,
+      "fold_max_lines": 120,
+      "repeat_call_threshold": 2,
+      "command_policy_profile": "k8s-triage",
+      "strict_disable_shell": true
+    },
+    {
+      "name": "gpu-doctor",
+      "description": "Diagnose GPU and node faults and request approval for isolation.",
+      "permission_ruleset": "plan_only",
+      "complexity": "engineering",
+      "max_steps": 16,
+      "context_token_budget": 16384,
+      "fold_max_bytes": 8192,
+      "fold_max_lines": 120,
+      "repeat_call_threshold": 2,
+      "command_policy_profile": "gpu-doctor",
+      "strict_disable_shell": true
+    },
+    {
+      "name": "airgap-diag",
+      "description": "Inspect local logs and disk capacity offline.",
+      "permission_ruleset": "readonly",
+      "complexity": "inspection",
+      "max_steps": 14,
+      "context_token_budget": 12000,
+      "fold_max_bytes": 8192,
+      "fold_max_lines": 120,
+      "repeat_call_threshold": 2,
+      "command_policy_profile": "airgap-diag",
+      "strict_disable_shell": true
     }
   ]
 }
 ```
+
+---
+
+### `GET /v1/policy`
+
+This read-only route uses the same authentication as other `/v1/*` routes and describes the host configuration. Session and turn restrictions do not change the response. The response excludes provider settings, credentials, command patterns, experience content and file paths.
+
+| Field | Meaning |
+| --- | --- |
+| `enabled`, `host_locked` | Both are true when the host has an active command policy from `.openharness.toml`, `--bundle` or a cluster `--preset`. |
+| `profile`, `strict_disable_shell`, `disabled_tools` | Profile name, shell restriction and disabled tools. The profile is null when disabled. |
+| `default_action`, `denied_resources` | Active policies default to `deny`. The resource list includes mandatory denials. |
+| `allow_read_rules`, `ask_remediate_rules` | Arrays of rule IDs, such as `k8s_read_get` and `k8s_rollout_restart`. |
+| `bundle` | Null or a verified asset summary with `bundle_id`, `version` and `bundle_sha256`. |
+
+Python `get_policy()` and TypeScript `getPolicy()` (alias `get_policy()`) return `{"enabled": false}` for a 404 from an older server. Authentication and other errors propagate. Check for a locked profile before relying on host-level enforcement.
+
+With no explicit preset or policy options, `run_with_approval` and `runWithApproval` use `guarded-fix` for a new unrestricted session. They inherit a locked host or resumed session's defaults. Python callers can explicitly pass `preset=None` to inherit the server defaults.
+
+#### Session and turn policy fields
+
+Both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns` accept these fields. For example, create a session with the following defaults.
+
+```json
+{
+  "preset": "k8s-triage",
+  "command_policy_profile": "k8s-triage",
+  "allowed_namespaces": ["prod-app", "staging-app"]
+}
+```
+
+A turn can then send `{"prompt":"Inspect pod status","allowed_namespaces":["prod-app"]}`. Omit the namespace list to inherit the current scope. Supply a nonempty list of literal names to narrow it. Each name must pass the host and session restrictions. Individual command rules can impose additional restrictions.
+
+Either selector can activate a cluster profile. If supplied together they must agree. A locked host or session rejects changes to the active profile, direct policy overrides, shell re-enablement, and widening or clearing the namespace list. Such requests return HTTP 403 with `{"code":"policy_override_forbidden","error":"The request conflicts with the host or session command policy."}`. A namespace list without any policy returns HTTP 400. The ordinary `permission_ruleset` can be `full`, but disabled tools stay blocked and remediation still requires a separate approval.
 
 ---
 
@@ -257,6 +336,7 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
     "kernel_protection": {
       "lease_fencing_token": 1,
       "effect_receipt_hits": 0,
+      "policy_blocked_commands": 0,
       "redacted_secrets_count": 0,
       "compaction_runs": 0,
       "compacted_tokens_saved": 0,
@@ -286,7 +366,7 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 - `prompt` (required non-empty string)
 - `turn_id` (optional caller-assigned turn identifier)
 - `async` (bool, default `true`)
-- `preset` (`"repo-doctor"` | `"guarded-fix"` | `"log-triage"` — explicit fields in the request override preset defaults)
+- `preset` (a name from `GET /v1/presets`), `command_policy_profile` and `allowed_namespaces` follow the [session and turn policy rules](#session-and-turn-policy-fields).
 - `provider`, `model`, `base_url`, `api_key`, `wire_api` (`"chat_completions"` | `"responses"`). Custom per-request `base_url` overrides do not inherit ambient server API keys unless `api_key` is explicitly provided; per-request `api_key` values are never persisted to disk.
 - `fallback_models` (aliases `fallback_model`, `fallback_endpoints`): ordered failover chain accepting model name strings (inheriting the primary endpoint) or full endpoint objects:
   ```json
@@ -348,6 +428,7 @@ Returns the current durable `TurnStateSnapshot` (`200 OK`), including machine-re
   "kernel_protection": {
     "lease_fencing_token": 1,
     "effect_receipt_hits": 0,
+    "policy_blocked_commands": 0,
     "redacted_secrets_count": 2,
     "compaction_runs": 1,
     "compacted_tokens_saved": 1120,
@@ -427,7 +508,11 @@ Event `method` catalog:
 - Agent output: `item/agentMessage/delta`
 - Tool execution: `item/toolCall/started`, `item/toolCall/completed`, `item/toolCall/failed`
 - Context folding, compaction & experience recall: `tool/output_folded`, `context/compacted`, `experience/recalled`
-- Guardrails & approvals: `guard/warning`, `turn/approval_requested`, `turn/approval_resolved`
+- Guardrails and approvals include `guard/warning`, `policy/command_blocked`, `turn/approval_requested` and `turn/approval_resolved`.
+
+A blocked command produces `policy/command_blocked` before a subprocess starts. Its `params` include `step`, `call_id`, `tool`, `code`, `reason`, optional `rule_id` and the cumulative `kernel_protection.policy_blocked_commands` counter. Use the counter from the event or snapshot when resuming a stream to avoid double counting.
+
+For a recovery action, `turn/approval_requested` and the corresponding `pending_approvals` record include `risk_tier` (`remediate`), `policy_rule_id`, `command_preview` and `risk_summary`. These fields are optional on other approvals. Review the target and risk before replying. The decision payload stays the same.
 
 ---
 

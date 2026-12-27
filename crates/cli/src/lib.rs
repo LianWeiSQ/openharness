@@ -195,6 +195,7 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     };
     let mut cfg = SidecarConfig::new(&workspace);
     cfg.bundle_manifest_sha256 = settings.cluster.digest();
+    cfg.bundle_identity = settings.cluster.manifest.map(|m| (m.bundle_id, m.version));
     cfg.command_policy = settings.cluster.policy;
     cfg.experience_bank = settings.cluster.bank;
     cfg.provider = settings.provider;

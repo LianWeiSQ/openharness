@@ -76,6 +76,42 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
         "fold_max_lines": 120,
         "context_token_budget": 12000,
     },
+    "k8s-triage": {
+        "id": "k8s-triage",
+        "title": "K8s Triage",
+        "description": "Inspect workloads and events. Targeted repairs require approval.",
+        "permission_ruleset": "plan_only",
+        "complexity": "engineering",
+        "fold_max_bytes": 8192,
+        "fold_max_lines": 120,
+        "context_token_budget": 16384,
+        "command_policy_profile": "k8s-triage",
+        "strict_disable_shell": True,
+    },
+    "gpu-doctor": {
+        "id": "gpu-doctor",
+        "title": "GPU Doctor",
+        "description": "Diagnose GPU and node faults. Node isolation requires approval.",
+        "permission_ruleset": "plan_only",
+        "complexity": "engineering",
+        "fold_max_bytes": 8192,
+        "fold_max_lines": 120,
+        "context_token_budget": 16384,
+        "command_policy_profile": "gpu-doctor",
+        "strict_disable_shell": True,
+    },
+    "airgap-diag": {
+        "id": "airgap-diag",
+        "title": "Airgap Diagnostics",
+        "description": "Inspect local logs and disk capacity offline.",
+        "permission_ruleset": "readonly",
+        "complexity": "inspection",
+        "fold_max_bytes": 8192,
+        "fold_max_lines": 120,
+        "context_token_budget": 12000,
+        "command_policy_profile": "airgap-diag",
+        "strict_disable_shell": True,
+    },
 }
 
 _PRESET_ALIASES: dict[str, str] = {
@@ -90,6 +126,12 @@ _PRESET_ALIASES: dict[str, str] = {
     "log_triage": "log-triage",
     "incident-log-triage": "log-triage",
     "incident_log_triage": "log-triage",
+    "k8s-triage": "k8s-triage",
+    "k8s_triage": "k8s-triage",
+    "gpu-doctor": "gpu-doctor",
+    "gpu_doctor": "gpu-doctor",
+    "airgap-diag": "airgap-diag",
+    "airgap_diag": "airgap-diag",
 }
 
 
@@ -292,6 +334,15 @@ class OpenHarnessClient:
                 raise
         return [dict(v) for v in BUILTIN_PRESETS.values()]
 
+    def get_policy(self) -> dict[str, Any]:
+        """Return the host policy summary, or disabled for pre-policy sidecars."""
+        try:
+            return self._request_json("GET", "/v1/policy")
+        except OpenHarnessError as exc:
+            if exc.status_code == 404:
+                return {"enabled": False}
+            raise
+
     def list_experiences(self) -> list[dict[str, Any]]:
         """Lists ExperienceBank entries from `GET /v1/experiences`.
 
@@ -322,6 +373,8 @@ class OpenHarnessClient:
         max_steps: int | None = None,
         required_files: list[str] | None = None,
         preset: str | None = None,
+        command_policy_profile: str | None = None,
+        allowed_namespaces: list[str] | None = None,
         session_id: str | None = None,
         experience: dict[str, Any] | None = None,
         trace_id: str | None = None,
@@ -353,6 +406,10 @@ class OpenHarnessClient:
             body["experience"] = norm_exp
         if trace_id is not None:
             body["trace_id"] = trace_id
+        if command_policy_profile is not None:
+            body["command_policy_profile"] = command_policy_profile
+        if allowed_namespaces is not None:
+            body["allowed_namespaces"] = allowed_namespaces
         body.update(extra)
         return self._request_json("POST", "/v1/sessions", payload=body)
 
@@ -372,6 +429,8 @@ class OpenHarnessClient:
         prompt: str,
         *,
         preset: str | None = None,
+        command_policy_profile: str | None = None,
+        allowed_namespaces: list[str] | None = None,
         async_mode: bool = True,
         experience: dict[str, Any] | None = None,
         trace_id: str | None = None,
@@ -397,6 +456,10 @@ class OpenHarnessClient:
             body["experience"] = norm_exp
         if trace_id is not None:
             body["trace_id"] = trace_id
+        if command_policy_profile is not None:
+            body["command_policy_profile"] = command_policy_profile
+        if allowed_namespaces is not None:
+            body["allowed_namespaces"] = allowed_namespaces
         for key, value in options.items():
             if value is not None:
                 body[key] = value
@@ -528,7 +591,9 @@ class OpenHarnessClient:
         self,
         prompt: str,
         *,
-        preset: str | None = "guarded-fix",
+        preset: str | None = "",
+        command_policy_profile: str | None = None,
+        allowed_namespaces: list[str] | None = None,
         session_id: str | None = None,
         title: str | None = None,
         experience: dict[str, Any] | None = None,
@@ -545,11 +610,23 @@ class OpenHarnessClient:
         - `{"approved": bool, "reason": optional_str}` dict
         When `on_approval` is omitted, any tool hitting `ask` is denied fail-closed.
         """
+        # An omitted preset selects guarded-fix on a new unrestricted session.
+        # Explicit None keeps inheriting server defaults without a policy probe.
+        if (
+            preset == ""
+            and not session_id
+            and command_policy_profile is None
+            and allowed_namespaces is None
+            and not self.get_policy().get("host_locked")
+        ):
+            preset = "guarded-fix"
         active_session_id = session_id
         if not active_session_id:
             session = self.create_session(
                 title=title or prompt[:60],
                 preset=preset,
+                command_policy_profile=command_policy_profile,
+                allowed_namespaces=allowed_namespaces,
                 permission_ruleset=turn_options.get("permission_ruleset"),
                 complexity=turn_options.get("complexity"),
                 experience=experience,
@@ -561,6 +638,8 @@ class OpenHarnessClient:
             active_session_id,
             prompt,
             preset=preset,
+            command_policy_profile=command_policy_profile,
+            allowed_namespaces=allowed_namespaces,
             async_mode=True,
             experience=experience,
             trace_id=trace_id,

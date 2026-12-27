@@ -8,6 +8,7 @@ use openharness_core::{
 };
 use openharness_protocol::{PermissionAction, PermissionManager, permission_rule};
 use openharness_session::Session;
+use openharness_tools::{CommandPolicy, PolicyNarrowingOverride};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,6 +24,8 @@ struct Rule {
 #[derive(Deserialize, Serialize)]
 struct Options {
     preset: Option<String>,
+    command_policy_profile: Option<String>,
+    allowed_namespaces: Option<Vec<String>>,
     trace_id: Option<String>,
     recalled_experience_ids: Option<Vec<String>>,
     // Keep a sparse patch in session metadata so turn overrides are per field.
@@ -129,7 +132,121 @@ impl Options {
     }
 }
 
-pub(super) fn session_defaults(body: &Value) -> Result<BTreeMap<String, Value>, String> {
+pub(super) enum OptionsError {
+    Invalid(String),
+    PolicyOverride,
+}
+
+impl From<String> for OptionsError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl OptionsError {
+    pub(super) fn response(self) -> (u16, Value) {
+        match self {
+            Self::Invalid(message) => crate::invalid_request(message),
+            Self::PolicyOverride => (
+                403,
+                json!({
+                    "code": "policy_override_forbidden",
+                    "error": "The request conflicts with the host or session command policy."
+                }),
+            ),
+        }
+    }
+}
+
+// Validate each layer before merging sparse options. In particular a turn cannot
+// erase a session restriction with null or widen it back to the host default.
+fn policy_layer(
+    mut active: Option<CommandPolicy>,
+    patch: &Value,
+) -> Result<Option<CommandPolicy>, OptionsError> {
+    use OptionsError::PolicyOverride;
+    let profile = patch.get("command_policy_profile");
+    let preset = patch.get("preset");
+    if let Some(policy) = &active {
+        let current = policy.profile.as_deref().unwrap_or("custom");
+        if profile.is_some_and(|p| p.as_str() != Some(current))
+            || preset.is_some_and(|p| {
+                p.as_str() != Some(current)
+                    || scenario_preset(current)
+                        .ok()
+                        .and_then(|p| p.command_policy_profile)
+                        .is_none()
+            })
+        {
+            return Err(PolicyOverride);
+        }
+    } else if let Some(name) = profile {
+        let selected = name
+            .as_str()
+            .and_then(CommandPolicy::for_profile)
+            .ok_or_else(|| OptionsError::Invalid("unknown command_policy_profile".into()))?;
+        if preset.is_some_and(|p| p != name) {
+            return Err(PolicyOverride);
+        }
+        active = Some(selected);
+    } else {
+        active = preset
+            .and_then(Value::as_str)
+            .and_then(CommandPolicy::for_profile);
+    }
+
+    // Only the two selectors and literal namespace subsets are client-controlled.
+    if active.is_some()
+        && [
+            "command_policy",
+            "command_policy_enabled",
+            "strict_disable_shell",
+            "disabled_tools",
+            "allowed_namespace_regex",
+            "denied_resources",
+            "denied_programs",
+            "default_action",
+            "rules",
+            "bundle",
+        ]
+        .iter()
+        .any(|key| patch.get(*key).is_some() || patch["metadata"].get(*key).is_some())
+    {
+        return Err(PolicyOverride);
+    }
+    if let Some(namespaces) = patch.get("allowed_namespaces") {
+        let policy = active.ok_or_else(|| {
+            OptionsError::Invalid("allowed_namespaces requires a command policy".into())
+        })?;
+        let names: Vec<String> =
+            serde_json::from_value(namespaces.clone()).map_err(|_| PolicyOverride)?;
+        if names.iter().any(|n| {
+            n.len() > 63
+                || n.starts_with('-')
+                || n.ends_with('-')
+                || !n
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }) {
+            return Err(PolicyOverride);
+        }
+        active = Some(
+            policy
+                .merge_tighter(&PolicyNarrowingOverride {
+                    allowed_namespaces: Some(names),
+                    ..Default::default()
+                })
+                .map_err(|_| PolicyOverride)?,
+        );
+    }
+    Ok(active)
+}
+
+pub(super) fn session_defaults(
+    config: &SidecarConfig,
+    body: &Value,
+) -> Result<BTreeMap<String, Value>, OptionsError> {
+    policy_layer(config.command_policy.clone(), body)?;
     let options = Options::parse(body, &BTreeMap::new())?;
     let redactor = openharness_tools::SecretRedactor::new();
     let mut metadata: BTreeMap<String, Value> =
@@ -146,9 +263,16 @@ pub(super) fn prepare_turn(
     config: &SidecarConfig,
     session: &Session,
     turn_id: &str,
-    prompt: &str,
     body: &Value,
-) -> Result<(TurnConfig, PermissionManager, HttpModelDriver), String> {
+) -> Result<(TurnConfig, PermissionManager, HttpModelDriver), OptionsError> {
+    let inherited = policy_layer(config.command_policy.clone(), &json!(session.metadata))?;
+    let policy = policy_layer(inherited, body)?;
+    let prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OptionsError::Invalid("missing required field `prompt`".into()))?;
     let options = Options::parse(body, &session.metadata)?;
     let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
     let mut experience = json!(config.experience);
@@ -161,12 +285,17 @@ pub(super) fn prepare_turn(
     turn.trace_id = options.trace_id;
     turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();
     turn.permission_ruleset = config.permission_ruleset.clone();
-    if let Some(name) = options.preset.as_ref().or(config.preset.as_ref()) {
+    let profile = options
+        .command_policy_profile
+        .as_ref()
+        .filter(|name| scenario_preset(name).is_ok_and(|p| p.command_policy_profile.is_some()));
+    if let Some(name) = profile
+        .or(options.preset.as_ref())
+        .or(config.preset.as_ref())
+    {
         turn.apply_preset(name)?;
     }
-    if let Some(policy) = &config.command_policy {
-        turn.command_policy = Some(policy.clone());
-    }
+    turn.command_policy = policy;
     turn.bundle_manifest_sha256
         .clone_from(&config.bundle_manifest_sha256);
     if let Some(ruleset) = options
