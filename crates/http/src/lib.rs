@@ -1,7 +1,7 @@
 //! Lean HTTP/SSE Agent Runtime Sidecar for OpenHarness.
 //!
 //! Exposes a zero-framework-bloat HTTP + SSE API over `std::net::TcpListener`:
-//! - `GET /`, `GET /studio`, `GET /v1/presets`, `GET /v1/experiences`
+//! - `GET /`, `GET /studio`, `GET /v1/presets`, `GET /v1/policy`, `GET /v1/experiences`
 //! - `GET  /healthz` (alias `/api/health`)
 //! - `POST /v1/sessions`
 //! - `GET  /v1/sessions`
@@ -47,7 +47,9 @@ use openharness_session::{
     JsonlWal, LeaseError, NewExecution, RecoveryDisposition, RecoveryPolicy, Session,
     SessionArtifactRecord, SessionLease, SessionStatus,
 };
-use openharness_tools::{SecretRedactor, Toolkit, WorkspaceBoundary, mcp::McpConfig};
+use openharness_tools::{
+    CommandPolicy, CommandTier, SecretRedactor, Toolkit, WorkspaceBoundary, mcp::McpConfig,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,7 +57,9 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 
 #[derive(Clone, Debug)]
 pub struct SidecarConfig {
-    pub command_policy: Option<openharness_tools::CommandPolicy>,
+    pub command_policy: Option<CommandPolicy>,
+    /// ID and version only. The sidecar never needs the issuer or file inventory.
+    pub bundle_identity: Option<(String, String)>,
     pub bundle_manifest_sha256: Option<String>,
     pub experience_bank: Option<Arc<ExperienceBank>>,
     pub host: String,
@@ -92,6 +96,7 @@ impl SidecarConfig {
             experience_store: DEFAULT_EXPERIENCE_STORE.into(),
             preset: None,
             command_policy: None,
+            bundle_identity: None,
             bundle_manifest_sha256: None,
             experience_bank: None,
             context_token_budget: None,
@@ -184,7 +189,12 @@ impl SharedState {
         })
     }
 
-    fn new(config: SidecarConfig) -> Result<Arc<Self>, String> {
+    fn new(mut config: SidecarConfig) -> Result<Arc<Self>, String> {
+        config.command_policy = CommandPolicy::for_configuration(
+            config.preset.as_deref(),
+            config.command_policy.take(),
+        )?
+        .filter(|p| p.enabled);
         config.experience.validate()?;
         fs::create_dir_all(&config.workspace)
             .map_err(|err| format!("failed to ensure workspace dir: {err}"))?;
@@ -677,6 +687,7 @@ fn dispatch_json_route(state: &Arc<SharedState>, req: &HttpRequest) -> (u16, Val
                 }),
             )
         }
+        ("GET", "/v1/policy") => (200, policy_summary(&state.config)),
         ("GET", "/v1/presets") => (200, json!({"presets": PRESETS})),
         ("POST", "/v1/sessions") => handle_create_session(state, &body_json),
         ("GET", "/v1/sessions") => handle_list_sessions(state),
@@ -739,6 +750,46 @@ fn parse_turn_events_path(path: &str) -> Option<String> {
     (!turn_id.is_empty() && !turn_id.contains('/')).then(|| turn_id.to_string())
 }
 
+// Project public fields explicitly. Rules can contain private patterns and descriptions.
+fn policy_summary(config: &SidecarConfig) -> Value {
+    let active = config.command_policy.as_ref();
+    let mut summary = json!({
+        "enabled": active.is_some(), "host_locked": active.is_some(),
+        "profile": null, "strict_disable_shell": false, "disabled_tools": [],
+        "default_action": null, "allow_read_rules": [], "ask_remediate_rules": [],
+        "denied_resources": [], "bundle": null,
+    });
+    if let Some(policy) = active {
+        let ids = |tier| {
+            policy
+                .rules
+                .iter()
+                .filter(|r| r.tier == tier)
+                .map(|r| &r.id)
+                .collect::<Vec<_>>()
+        };
+        let mut disabled = policy.disabled_tools.clone();
+        if policy.strict_disable_shell {
+            disabled.insert("bash".into());
+        }
+        let mut denied = CommandPolicy::default().denied_resources;
+        denied.extend(policy.denied_resources.iter().cloned());
+        summary["profile"] = json!(policy.profile.as_deref().unwrap_or("custom"));
+        summary["strict_disable_shell"] = json!(policy.strict_disable_shell);
+        summary["disabled_tools"] = json!(disabled);
+        summary["default_action"] = json!(policy.default_action);
+        summary["allow_read_rules"] = json!(ids(CommandTier::AllowRead));
+        summary["ask_remediate_rules"] = json!(ids(CommandTier::AskRemediate));
+        summary["denied_resources"] = json!(denied);
+    }
+    if let (Some((id, version)), Some(digest)) =
+        (&config.bundle_identity, &config.bundle_manifest_sha256)
+    {
+        summary["bundle"] = json!({"bundle_id":id,"version":version,"bundle_sha256":digest});
+    }
+    SecretRedactor::new().redact_value(&summary).0
+}
+
 fn invalid_request(error: impl ToString) -> (u16, Value) {
     (
         400,
@@ -767,9 +818,9 @@ fn handle_create_session(state: &Arc<SharedState>, body: &Value) -> (u16, Value)
         Err(err) => return invalid_request(err),
     };
     let mut session = Session::new(&session_id, &workspace);
-    session.metadata = match options::session_defaults(body) {
+    session.metadata = match options::session_defaults(&state.config, body) {
         Ok(metadata) => metadata,
-        Err(e) => return invalid_request(e),
+        Err(e) => return e.response(),
     };
     match state
         .store
@@ -890,18 +941,6 @@ fn handle_submit_turn(
     body: &Value,
     query: &BTreeMap<String, String>,
 ) -> (u16, Value) {
-    let Some(prompt) = body
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return (
-            400,
-            json!({"error": "missing required field `prompt`", "code": "invalid_request"}),
-        );
-    };
-
     let turn_id = body
         .get("turn_id")
         .and_then(Value::as_str)
@@ -961,9 +1000,9 @@ fn handle_submit_turn(
         );
     };
     let (mut turn_cfg, permissions, driver) =
-        match options::prepare_turn(&state.config, &session, &turn_id, prompt, body) {
+        match options::prepare_turn(&state.config, &session, &turn_id, body) {
             Ok(turn) => turn,
-            Err(e) => return invalid_request(e),
+            Err(e) => return e.response(),
         };
 
     let now = now_ms();
@@ -972,7 +1011,7 @@ fn handle_submit_turn(
     }
     // The queued snapshot and lifecycle record precede the worker. Scrub both
     // at admission, while core independently accounts for the prompt once.
-    let safe_prompt = SecretRedactor::new().redact(prompt);
+    let safe_prompt = SecretRedactor::new().redact(&turn_cfg.prompt);
     let initial_snapshot = TurnStateSnapshot {
         turn_id: turn_id.clone(),
         session_id: session_id.to_string(),
@@ -1186,6 +1225,9 @@ fn execute_turn_worker(
                 && let Ok(protection) = serde_json::from_value(value.clone())
             {
                 entry.snapshot.apply_protection(protection);
+            }
+            if event.method == "policy/command_blocked" {
+                state_for_events.persist_turn_snapshot(&entry.snapshot);
             }
             if let Some(value) = event.params.get("usage")
                 && let Ok(usage) = serde_json::from_value(value.clone())
@@ -1520,6 +1562,7 @@ fn write_json_response(stream: &mut TcpStream, status: u16, payload: &Value) {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         _ => "Internal Server Error",

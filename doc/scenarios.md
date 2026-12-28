@@ -1,12 +1,15 @@
 # Scenario Playbooks: CLI, Web Studio & 5-Line Embed SDKs
 
-OpenHarness ships three ready-to-run engineering playbooks across its CLI (`openharness`), single-file interactive Web Console (`crates/http/assets/studio.html`), and zero-dependency Python / TypeScript client SDKs (`sdk/python/openharness.py`, `sdk/ts/openharness.ts`).
+OpenHarness provides six scenario presets across its CLI (`openharness`), single-file interactive Web Console (`crates/http/assets/studio.html`), and zero-dependency Python / TypeScript client SDKs (`sdk/python/openharness.py`, `sdk/ts/openharness.ts`).
 
 | Preset ID | Scenario | Permissions | Complexity Budget | Output Folding | Key Guardrails |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `repo-doctor` | Repository security & health check | `readonly` | `inspection` (8 steps) | 16 KiB / 200 lines | Workspace path boundary, automatic secret redaction |
+| `repo-doctor` | Repository security & health check | `readonly` | `inspection` (12 steps) | 16 KiB / 200 lines | Workspace path boundary, automatic secret redaction |
 | `guarded-fix` | Controlled bugfix with inline approval | `plan_only` | `engineering` (24 steps) | 16 KiB / 200 lines | Auto-allow reads, pause writes/commands for approval, `required_commands` closeout |
-| `log-triage` | Multi-thousand-line error log triage | `readonly` | `engineering` (24 steps) | 8 KiB / 120 lines | Compact folding + `12000` token budget + paginated artifact slices |
+| `log-triage` | Multi-thousand-line error log triage | `readonly` | `inspection` (12 steps) | 8 KiB / 120 lines | Compact folding, `8192` token budget and paginated artifact slices |
+| `k8s-triage` | Kubernetes workload diagnosis | `plan_only` | `engineering` (16 steps) | 8 KiB / 120 lines | Namespaced inspections and approval for targeted recovery |
+| `gpu-doctor` | GPU and node diagnosis | `plan_only` | `engineering` (16 steps) | 8 KiB / 120 lines | Restricted GPU queries and approval for node isolation |
+| `airgap-diag` | Local logs and disk usage | `readonly` | `inspection` (14 steps) | 8 KiB / 120 lines | Disables shell, web fetch and file edits |
 
 ---
 
@@ -184,6 +187,76 @@ for (const art of turn.folded_artifacts) {
 ```
 
 ---
+
+## Cluster diagnostics
+
+### Kubernetes workload triage
+
+Start in a fresh workspace. This creates a local policy template and deployment examples without applying anything to a cluster.
+
+```bash
+openharness init --preset k8s-triage --namespace prod-app
+openharness doctor --format json
+openharness serve --host 127.0.0.1 --port 8787
+```
+
+Review `.openharness.toml` and `deploy/k8s/openharness-k8s-triage-{rbac,pod}.yaml`. The RBAC file creates a ServiceAccount, Role and RoleBinding. It excludes `secrets` and `pods/exec`. Remove the workload `patch` rule for read-only deployments. The Pod runs as a non-root user with `readOnlyRootFilesystem: true`. Supply a trusted image with the allowed tools, the `openharness-config` ConfigMap and the `openharness-gateway` Secret. The sample session volume uses `emptyDir`. Use persistent storage if receipts must survive Pod replacement.
+
+`--namespace` sets the namespace in the deployment examples. To bind the host to that namespace, set `allowed_namespace_regex = "^prod-app$"` in the generated `[command_policy]` table and check the individual rule patterns. The built-in read rules accept `default` and names matching the `prod-` or `staging-` patterns. Rollout recovery requires a matching production or staging namespace.
+
+In Studio, check the policy badge and ask for events and logs for a specific workload in `prod-app`. The model uses structured `cluster_exec` arguments such as `{"program":"kubectl","args":["get","pods","-n","prod-app"]}`. Read operations fetch current state. A rollout restart or undo pauses for approval. Inspect the rule, argument preview and risk summary before deciding. The policy counter tracks blocked commands even with `full` permissions.
+
+Approved remediation uses a receipt keyed by session, turn and normalized command hash. A committed result is reused within the same turn. If a crash leaves only a claim, `AmbiguousInFlight` requires checking the cluster before deciding whether to issue a new command. A new turn has a new receipt scope.
+
+### GPU diagnostics
+
+Use `openharness init --preset gpu-doctor --namespace prod-app` in a separate workspace. Ask for GPU inventory, topology, kernel messages and disk pressure. The GPU profile permits selected `nvidia-smi`, `dmesg` and `df` queries. The deployment adds cluster-wide node reads. Node patch permission for `cordon` is commented out. Approval cannot grant missing Kubernetes privileges.
+
+### Offline diagnostics
+
+Use `openharness init --preset airgap-diag` for a workspace with local incident logs. Ask for a trace ID or severity window with `log_window` and check disk capacity using `df`. The preset generates no Kubernetes resources. Configure a local model endpoint and restrict network access in the deployment for an isolated environment.
+
+### Policy-aware SDK calls
+
+Python and TypeScript both accept underscore aliases for the three new preset names. The host, session and turn restrictions are cumulative. See the [Sidecar policy contract](sidecar-api.md#get-v1policy) for the HTTP 403 response.
+
+```python
+from openharness import OpenHarnessClient
+
+client = OpenHarnessClient("http://127.0.0.1:8787")
+policy = client.get_policy()
+if not policy.get("host_locked") or policy.get("profile") != "k8s-triage":
+    raise RuntimeError("Expected a locked Kubernetes sidecar")
+turn = client.run_with_approval(
+    "Inspect events in prod-app and summarize the first failure.",
+    command_policy_profile="k8s-triage", allowed_namespaces=["prod-app"],
+)
+print(turn["kernel_protection"]["policy_blocked_commands"])
+```
+
+```ts
+import { OpenHarnessClient } from "./sdk/ts/openharness";
+
+const client = new OpenHarnessClient("http://127.0.0.1:8787");
+const policy = await client.getPolicy();
+if (!policy.host_locked || policy.profile !== "k8s-triage") {
+  throw new Error("Expected a locked Kubernetes sidecar");
+}
+const turn = await client.runWithApproval("Inspect events in prod-app.", {
+  command_policy_profile: "k8s-triage", allowed_namespaces: ["prod-app"],
+});
+console.log(turn.kernel_protection?.policy_blocked_commands);
+```
+
+These examples omit the approval callback, so a requested mutation is denied.
+
+### Verified assets in `.openharness`
+
+Pass `--bundle .openharness/assets` to `doctor`, `serve` or `run`, or set `dir = ".openharness/assets"` under `[bundle]` in the workspace TOML. The directory contains `manifest.json` and the listed data files. The supported roles are `policy` for `policy.toml`, `experiences` for `experiences.jsonl`, and `rbac` for YAML files. RBAC files are verified only. No deployment is performed.
+
+The manifest uses `schema_version = "openharness.bundle.v1"`, `bundle_id`, `version`, `domain`, `issuer`, `created_at_ms`, `files` and `bundle_sha256`. Optional fields include `preset` and `gate_summary`. Each file entry records a relative `path`, `role`, byte count `bytes` and lowercase hex `sha256`. Compute `bundle_sha256` over the compact UTF-8 JSON encoding of the `files` array with sorted object keys and original array order.
+
+Loading rejects path escapes, executable content or permissions, mismatched sizes or hashes, and invalid policies. Experience records are redacted before use. The v1 digest checks the file inventory and contents. It does not authenticate the issuer or cover other manifest metadata. Distribute the complete bundle through a trusted channel and verify any publisher signature separately.
 
 ## 4. Experience Recall Ablation & Langfuse Trace Provenance (`[experience]`)
 

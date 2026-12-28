@@ -574,6 +574,18 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     let presets = get_json(&addr, "/v1/presets");
     let presets = presets["presets"].as_array().expect("list");
     assert_eq!(presets.len(), 6);
+    for (index, preset) in presets.iter().enumerate() {
+        assert_eq!(preset["strict_disable_shell"], index >= 3);
+        if index >= 3 {
+            assert_eq!(preset["command_policy_profile"], preset["name"]);
+        } else {
+            assert!(preset["command_policy_profile"].is_null());
+        }
+    }
+    let off = get_json(&addr, "/v1/policy");
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["host_locked"], false);
+    assert!(off["bundle"].is_null());
     assert_eq!(presets[3]["name"], "k8s-triage");
     assert_eq!(presets[4]["name"], "gpu-doctor");
     assert_eq!(presets[5]["name"], "airgap-diag");
@@ -1710,4 +1722,323 @@ fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_acces
     assert_eq!(get_json(&addr, "/v1/experiences")["active_count"], 1);
     drop(handle);
     fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn policy_summary_is_authenticated_and_projects_only_public_fields() {
+    let root = temp_dir("policy");
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    cfg.auth_token = Some("local-fixture".into());
+    cfg.bundle_identity = Some(("password=HiddenFixture789".into(), "v1".into()));
+    cfg.bundle_manifest_sha256 = Some("b".repeat(64));
+    let mut policy = openharness_tools::CommandPolicy::k8s_triage_default();
+    policy.rules[0].description = Some("private-description".into());
+    cfg.command_policy = Some(policy);
+    let handle = SidecarServer::spawn(cfg).expect("sidecar");
+    let addr = handle.addr().to_string();
+    assert_eq!(http_request(&addr, "GET", "/v1/policy", &[], None).0, 401);
+    let (status, raw) = http_request(
+        &addr,
+        "GET",
+        "/v1/policy",
+        &[("Authorization", "Bearer local-fixture")],
+        None,
+    );
+    assert_eq!(status, 200);
+    for private in [
+        "local-fixture",
+        "HiddenFixture789",
+        "private-description",
+        "allowed_namespace_regex",
+        "positional_regex",
+    ] {
+        assert!(!raw.contains(private), "{raw}");
+    }
+    let summary: Value = serde_json::from_str(&raw).expect("summary");
+    assert_eq!(summary["profile"], "k8s-triage");
+    assert_eq!(summary["host_locked"], true);
+    assert_eq!(summary["enabled"], true);
+    assert_eq!(summary["strict_disable_shell"], true);
+    assert_eq!(summary["disabled_tools"], json!(["bash"]));
+    assert_eq!(summary["default_action"], "deny");
+    for (field, item) in [
+        ("allow_read_rules", "k8s_read_get"),
+        ("ask_remediate_rules", "k8s_rollout_restart"),
+        ("denied_resources", "secrets"),
+    ] {
+        assert!(
+            summary[field]
+                .as_array()
+                .expect("array")
+                .contains(&json!(item)),
+            "{summary}"
+        );
+    }
+    assert_eq!(summary["bundle"]["version"], "v1");
+    assert_eq!(summary["bundle"]["bundle_sha256"], "b".repeat(64));
+    assert_eq!(summary["bundle"].as_object().expect("bundle").len(), 3);
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn rt14_host_and_session_locks_only_accept_narrower_overrides() {
+    let root = temp_dir("locked");
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    cfg.preset = Some("k8s-triage".into());
+    let handle = SidecarServer::spawn(cfg).expect("sidecar");
+    let addr = handle.addr().to_string();
+    assert_eq!(get_json(&addr, "/v1/policy")["host_locked"], true);
+    let created = post(
+        &addr,
+        "/v1/sessions",
+        json!({
+            "session_id":"test","preset":"k8s-triage","command_policy_profile":"k8s-triage",
+            "allowed_namespaces":["prod-app","staging-app"],"permission_ruleset":"full"
+        }),
+        201,
+    );
+    assert!(created.to_string().contains("prod-app"));
+    for mut patch in [
+        json!({"command_policy":false}),
+        json!({"command_policy":null}),
+        json!({"command_policy":{"enabled":false}}),
+        json!({"strict_disable_shell":false}),
+        json!({"metadata":{"command_policy":false}}),
+        json!({"disabled_tools":[]}),
+        json!({"command_policy_profile":null}),
+        json!({"command_policy_profile":"gpu-doctor"}),
+        json!({"command_policy_profile":"none"}),
+        json!({"preset":"guarded-fix"}),
+        json!({"preset":"airgap-diag"}),
+        json!({"preset":null}),
+        json!({"allowed_namespaces":["prod-app","kube-system"]}),
+        json!({"allowed_namespaces":null}),
+        json!({"allowed_namespaces":[]}),
+        json!({"allowed_namespaces":[".*"]}),
+        json!({"allowed_namespace_regex":".*"}),
+    ] {
+        patch["prompt"] = json!("diagnose");
+        patch["permission_ruleset"] = json!("full");
+        for path in ["/v1/sessions", "/v1/sessions/test/turns"] {
+            let err = post(&addr, path, patch.clone(), 403);
+            assert_eq!(err["code"], "policy_override_forbidden");
+            assert!(err["error"].is_string());
+        }
+    }
+    for patch in [
+        json!({"preset":"guarded-fix","permission_ruleset":"full"}),
+        json!({"allowed_namespaces":["kube-system"]}),
+    ] {
+        let err = post(&addr, "/v1/sessions/test/turns", patch, 403);
+        assert_eq!(err["code"], "policy_override_forbidden");
+    }
+    post(&addr, "/v1/sessions/test/turns", json!({}), 400);
+    let wider = json!({"allowed_namespaces":["prod-other"],"prompt":"diagnose"});
+    post(&addr, "/v1/sessions/test/turns", wider.clone(), 403);
+    // A different session can still use the host's full namespace range.
+    post(&addr, "/v1/sessions", wider, 201);
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn rt14_session_profile_locks_an_initially_unrestricted_host() {
+    let root = temp_dir("opt-in");
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"command_policy_profile":"unknown"}),
+        400,
+    );
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"allowed_namespaces":["prod-app"]}),
+        400,
+    );
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"test","command_policy_profile":"airgap-diag"}),
+        201,
+    );
+    let path = "/v1/sessions/test/turns";
+    post(
+        &addr,
+        path,
+        json!({"prompt":"inspect","preset":"repo-doctor"}),
+        403,
+    );
+    post(
+        &addr,
+        path,
+        json!({"prompt":"inspect","command_policy_profile":null}),
+        403,
+    );
+    let (url, mock) = spawn_mock_openai(vec![
+        calls(vec![tool(
+            "attempt",
+            "write",
+            json!({"file_path":"forbidden","content":"changed"}),
+        )]),
+        answer("inspected"),
+    ]);
+    let turn = post(
+        &addr,
+        path,
+        json!({"prompt":"inspect","async":false,
+            "provider":"openai","base_url":url,"wire_api":"chat_completions",
+            "permission_ruleset":"full","permission_rules":[{"tool":"write","action":"allow"}]
+        }),
+        200,
+    );
+    assert_eq!(turn["preset"], "airgap-diag");
+    assert_eq!(turn["kernel_protection"]["policy_blocked_commands"], 1);
+    assert!(!root.join("forbidden").exists());
+    mock.join().expect("mock");
+    assert_eq!(get_json(&addr, "/v1/policy")["enabled"], false);
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn rt14_rt18_full_still_blocks_shell_and_pauses_remediation() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    // Keep the fake executable and PATH out of every other test process.
+    let Ok(dir) = std::env::var("OH_HTTP_TEST_KUBE_DIR") else {
+        let root = temp_dir("remediation");
+        let stub = root.join("kubectl");
+        fs::write(&stub, "#!/bin/sh\necho \"$*\" >> invocations\n").expect("stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "rt14_rt18_full_still_blocks_shell_and_pauses_remediation",
+            ])
+            .env("PATH", &root)
+            .env("OH_HTTP_TEST_KUBE_DIR", &root)
+            .status()
+            .expect("isolated test");
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(root.join("invocations")).expect("one invocation"),
+            "rollout restart deployment/orders -n prod-app\n"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+        return;
+    };
+    let root = PathBuf::from(dir);
+    let sequence = |id| {
+        calls(vec![
+            tool(
+                "shell",
+                "bash",
+                json!({"command":"echo unexpected > shell-ran"}),
+            ),
+            tool(
+                "outside",
+                "cluster_exec",
+                json!({"program":"kubectl","args":["get","pods","-n","prod-other"]}),
+            ),
+            tool(
+                id,
+                "cluster_exec",
+                json!({"program":"kubectl","args":["rollout","restart","deployment/orders","-n","prod-app"]}),
+            ),
+        ])
+    };
+    let (url, mock) = spawn_mock_openai(vec![
+        sequence("first"),
+        answer("denied"),
+        sequence("second"),
+        answer("approved"),
+    ]);
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    cfg.preset = Some("k8s-triage".into());
+    let handle = SidecarServer::spawn(cfg).expect("sidecar");
+    let addr = handle.addr().to_string();
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"session_id":"test","provider":"openai","base_url":url,
+        "wire_api":"chat_completions","allowed_namespaces":["prod-app","prod-other"]}),
+        201,
+    );
+    for decision in ["deny", "approve"] {
+        let pending = post(
+            &addr,
+            "/v1/sessions/test/turns",
+            json!({
+                "prompt":"diagnose","async":false,"permission_ruleset":"full",
+                "allowed_namespaces":["prod-app"],"command_policy_profile":"k8s-triage"
+            }),
+            200,
+        );
+        assert_eq!(pending["status"], "awaiting_approval", "{pending}");
+        let turn = pending["turn_id"].as_str().expect("turn");
+        let req = &pending["pending_approvals"][0];
+        assert_eq!(req["tool_name"], "cluster_exec");
+        assert_eq!(req["risk_tier"], "remediate");
+        assert_eq!(req["policy_rule_id"], "k8s_rollout_restart");
+        assert_eq!(
+            req["command_preview"],
+            "kubectl rollout restart deployment/orders -n prod-app"
+        );
+        assert!(!req["risk_summary"].as_str().expect("risk").is_empty());
+        assert_eq!(pending["kernel_protection"]["policy_blocked_commands"], 2);
+        let (status, raw) = http_request(
+            &addr,
+            "GET",
+            &format!("/v1/turns/{turn}/events?follow=false"),
+            &[],
+            None,
+        );
+        assert_eq!(status, 200);
+        let events: Vec<Value> = raw
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|line| serde_json::from_str(line).expect("event"))
+            .collect();
+        let blocked: Vec<_> = events
+            .iter()
+            .filter(|e| e["method"] == "policy/command_blocked")
+            .collect();
+        assert_eq!(blocked.len(), 2);
+        for (i, event) in blocked.iter().enumerate() {
+            let params = &event["params"];
+            assert!(params["reason"].is_string() && params["code"].is_string());
+            assert_eq!(
+                params["kernel_protection"]["policy_blocked_commands"],
+                i + 1
+            );
+        }
+        let approval = events
+            .iter()
+            .find(|e| e["method"] == "turn/approval_requested")
+            .expect("approval");
+        assert_eq!(&approval["params"], req);
+        assert!(!root.join("invocations").exists());
+        let path = format!(
+            "/v1/turns/{turn}/approvals/{}",
+            req["request_id"].as_str().expect("request")
+        );
+        post(&addr, &path, json!({"decision":decision}), 200);
+        post(&addr, &path, json!({"decision":"approve"}), 409);
+        assert_terminal_views(&addr, turn, "completed", "completed");
+        assert!(!root.join("shell-ran").exists());
+        assert_eq!(root.join("invocations").exists(), decision == "approve");
+        assert_eq!(
+            get_json(&addr, &format!("/v1/turns/{turn}"))["kernel_protection"]["policy_blocked_commands"],
+            2
+        );
+    }
+    mock.join().expect("mock");
+    drop(handle);
 }

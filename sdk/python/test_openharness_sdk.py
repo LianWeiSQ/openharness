@@ -9,6 +9,8 @@ Mock LLM TCP server (`create_session` -> write tool approval pause -> SDK
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
 import http.server
 import json
 import os
@@ -22,7 +24,8 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Any
+from typing import Any, Iterator
+from unittest.mock import patch
 
 SDK_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SDK_DIR.parents[1]
@@ -88,7 +91,15 @@ class _ScriptedMockLLMHandler(http.server.BaseHTTPRequestHandler):
             step = self.call_count_by_prompt.get(user_prompt, 0) + 1
             self.call_count_by_prompt[user_prompt] = step
 
-        if "DENY_FLOW" in user_prompt:
+        if "POLICY_FLOW" in user_prompt:
+            payload = self._deny_flow_step(step)
+            if step == 1:
+                message = payload["choices"][0]["message"]
+                message["tool_calls"][0]["function"] = {
+                    "name": "bash",
+                    "arguments": json.dumps({"command": "echo unexpected > shell-ran"}),
+                }
+        elif "DENY_FLOW" in user_prompt:
             payload = self._deny_flow_step(step)
         else:
             payload = self._approval_and_fold_step(step)
@@ -240,6 +251,60 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
         self.assertIsNone(resolve_preset(None))
         with self.assertRaises(ValueError):
             resolve_preset("nonexistent-preset")
+
+    def test_cluster_profiles_and_policy_fallback(self) -> None:
+        self.assertEqual(len(BUILTIN_PRESETS), 6)
+        for name in ("k8s-triage", "gpu-doctor", "airgap-diag"):
+            preset = resolve_preset(name.replace("-", "_"))
+            self.assertEqual(preset, resolve_preset(name))
+            self.assertEqual(preset["command_policy_profile"], name)
+            self.assertTrue(preset["strict_disable_shell"])
+        client = OpenHarnessClient("http://127.0.0.1")
+        with patch.object(client, "_request_json") as request:
+            request.side_effect = OpenHarnessError("old server", status_code=404)
+            self.assertEqual(client.get_policy(), {"enabled": False})
+            request.assert_called_once_with("GET", "/v1/policy")
+            request.side_effect = OpenHarnessError("forbidden", status_code=403)
+            with self.assertRaises(OpenHarnessError):
+                client.get_policy()
+
+    def test_default_preset_respects_host_locks_and_explicit_inheritance(self) -> None:
+        client = OpenHarnessClient("http://127.0.0.1")
+        for locked, options, expected in (
+            (True, {}, None),
+            (False, {}, "guarded-fix"),
+            (False, {"preset": None}, None),
+        ):
+            with self.subTest(locked=locked, options=options), patch.object(
+                client, "get_policy", return_value={"host_locked": locked}
+            ), patch.object(client, "_request_json") as request, patch.object(
+                client, "stream_events", return_value=iter(())
+            ):
+                request.side_effect = [{"session_id": "s"}, {"turn_id": "t"}, {"status": "completed"}]
+                client.run_with_approval("diagnose", **options)
+                for call in request.call_args_list[:2]:
+                    self.assertEqual(call.kwargs["payload"].get("preset"), expected)
+
+    def test_cluster_options_pass_through_both_requests(self) -> None:
+        client = OpenHarnessClient("http://127.0.0.1")
+        with patch.object(client, "_request_json") as request, patch.object(
+            client, "stream_events", return_value=iter(())
+        ):
+            request.side_effect = [{"session_id": "s"}, {"turn_id": "t"}, {"status": "completed"}]
+            client.run_with_approval(
+                "diagnose", command_policy_profile="k8s-triage",
+                allowed_namespaces=["prod-app"], max_steps=3,
+            )
+            for call in request.call_args_list[:2]:
+                body = call.kwargs["payload"]
+                self.assertEqual(body["command_policy_profile"], "k8s-triage")
+                self.assertEqual(body["allowed_namespaces"], ["prod-app"])
+                self.assertNotIn("preset", body)
+            self.assertEqual(request.call_args_list[1].kwargs["payload"]["max_steps"], 3)
+            request.side_effect = [{}]
+            client.create_session(allowed_namespaces=[], extra_flag=True)
+            self.assertEqual(request.call_args.kwargs["payload"],
+                             {"allowed_namespaces": [], "extra_flag": True})
 
     def test_sse_parser_handles_pings_and_frames(self) -> None:
         raw_stream = [
@@ -497,6 +562,113 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._cleanup_processes()
+
+    @contextmanager
+    def _cluster_client(self, workspace: Path, *args: str) -> Iterator[OpenHarnessClient]:
+        port = _find_free_port()
+        client = OpenHarnessClient(f"http://127.0.0.1:{port}", auth_token=self.auth_token, timeout=5)
+        with subprocess.Popen(
+            [str(_resolve_openharness_bin()), "serve", "--host", "127.0.0.1",
+             "--port", str(port), "--workspace", str(workspace),
+             "--auth-token", self.auth_token, *args],
+            stdout=subprocess.DEVNULL,
+        ) as proc:
+            try:
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        self.fail("cluster sidecar exited during startup")
+                    try:
+                        if client.health().get("ok"):
+                            break
+                    except (OSError, OpenHarnessError):
+                        pass
+                    time.sleep(0.05)
+                else:
+                    self.fail("cluster sidecar did not become healthy")
+                yield client
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+    def test_cluster_policy_enforced_through_live_sdk_and_sse(self) -> None:
+        client = OpenHarnessClient(self.base_url, auth_token=self.auth_token)
+        self.assertFalse(client.get_policy()["enabled"])
+        with tempfile.TemporaryDirectory() as workspace, self._cluster_client(
+            Path(workspace), "--preset", "k8s-triage"
+        ) as client:
+            policy = client.get_policy()
+            self.assertTrue(policy["host_locked"])
+            self.assertTrue(policy["strict_disable_shell"])
+            self.assertEqual(policy["profile"], "k8s-triage")
+            self.assertIn("k8s_rollout_restart", policy["ask_remediate_rules"])
+            self.assertNotIn(self.auth_token, json.dumps(policy))
+            with self.assertRaises(OpenHarnessError) as err:
+                client.create_session(preset="guarded-fix")
+            self.assertEqual(err.exception.status_code, 403)
+            self.assertEqual(err.exception.code, "policy_override_forbidden")
+            session = client.create_session(preset="k8s_triage", allowed_namespaces=["prod-app"])
+            with self.assertRaises(OpenHarnessError) as err:
+                client.start_turn(session["session_id"], "inspect", allowed_namespaces=["prod-next"])
+            self.assertEqual(err.exception.status_code, 403)
+            self.assertEqual(err.exception.code, "policy_override_forbidden")
+            events: list[dict[str, Any]] = []
+            turn = client.run_with_approval(
+                "POLICY_FLOW diagnose", session_id=session["session_id"],
+                command_policy_profile="k8s-triage", allowed_namespaces=["prod-app"],
+                permission_ruleset="full", on_event=events.append, provider="openai",
+                model="mock-e2e-model", base_url=f"http://127.0.0.1:{self.mock_port}",
+                wire_api="chat_completions",
+            )
+            self.assertEqual(turn["status"], "completed")
+            self.assertEqual(turn["kernel_protection"]["policy_blocked_commands"], 1)
+            blocks = [e["params"] for e in events if e["method"] == "policy/command_blocked"]
+            self.assertEqual(len(blocks), 1)
+            self.assertEqual(blocks[0]["kernel_protection"]["policy_blocked_commands"], 1)
+            self.assertFalse((Path(workspace) / "shell-ran").exists())
+
+    def test_policy_from_workspace_and_verified_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            (root / ".openharness.toml").write_text(
+                'preset="gpu-doctor"\n[command_policy]\nallowed_namespace_regex="^prod-app$"\n',
+                encoding="utf-8",
+            )
+            with self._cluster_client(root) as client:
+                self.assertEqual(client.get_policy()["profile"], "gpu-doctor")
+                with self.assertRaises(OpenHarnessError) as err:
+                    client.create_session(allowed_namespaces=["prod-other"])
+                self.assertEqual(err.exception.code, "policy_override_forbidden")
+
+            bundle = root / ".openharness" / "assets"
+            bundle.mkdir(parents=True)
+            policy = b'preset="airgap-diag"'
+            (bundle / "policy.toml").write_bytes(policy)
+            files = [{"path": "policy.toml", "role": "policy", "bytes": len(policy),
+                      "sha256": hashlib.sha256(policy).hexdigest()}]
+            canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+            digest = hashlib.sha256(canonical).hexdigest()
+            manifest = {
+                "schema_version": "openharness.bundle.v1", "files": files,
+                "bundle_id": "sample", "version": "1", "created_at_ms": 1,
+                "issuer": "private-issuer", "domain": "cluster_ops", "bundle_sha256": digest,
+            }
+            (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self._cluster_client(root, "--bundle", str(bundle)) as client:
+                summary = client.get_policy()
+                self.assertTrue(summary["host_locked"])
+                self.assertEqual(summary["profile"], "airgap-diag")
+                self.assertEqual(summary["bundle"], {
+                    "bundle_id": "sample", "version": "1", "bundle_sha256": digest,
+                })
+                self.assertNotIn("private-issuer", json.dumps(summary))
+                with self.assertRaises(OpenHarnessError) as err:
+                    client.create_session(command_policy=False)
+                self.assertEqual(err.exception.status_code, 403)
+                self.assertEqual(err.exception.code, "policy_override_forbidden")
 
     def test_unauthorized_request_raises_structured_error(self) -> None:
         unauth_client = OpenHarnessClient(self.base_url)
