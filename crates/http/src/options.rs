@@ -164,6 +164,11 @@ pub(super) fn prepare_turn(
     if let Some(name) = options.preset.as_ref().or(config.preset.as_ref()) {
         turn.apply_preset(name)?;
     }
+    if let Some(policy) = &config.command_policy {
+        turn.command_policy = Some(policy.clone());
+    }
+    turn.bundle_manifest_sha256
+        .clone_from(&config.bundle_manifest_sha256);
     if let Some(ruleset) = options
         .permission_ruleset
         .as_deref()

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 const MAX_SYMLINK_HOPS: usize = 40;
 
 const DEFAULT_SENSITIVE_FILENAMES: &[&str] = &[
+    "kubeconfig",
     ".env",
     "auth.json",
     "id_rsa",
@@ -25,9 +26,10 @@ const DEFAULT_SENSITIVE_FILENAMES: &[&str] = &[
     ".pypirc",
 ];
 
-const DEFAULT_SENSITIVE_EXTENSIONS: &[&str] = &[".pem", ".key", ".p12", ".pfx"];
+const DEFAULT_SENSITIVE_EXTENSIONS: &[&str] = &[".kubeconfig", ".pem", ".key", ".p12", ".pfx"];
 
-const DEFAULT_SENSITIVE_RELATIVE_PATHS: &[&str] = &[".git/credentials"];
+const DEFAULT_SENSITIVE_RELATIVE_PATHS: &[&str] =
+    &[".git/credentials", ".kube/config", "serviceaccount/token"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

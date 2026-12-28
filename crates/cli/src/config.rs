@@ -1,21 +1,24 @@
-//! A deliberately small TOML subset for the workspace settings emitted by init.
+//! Workspace TOML defaults, verified assets and explicit CLI overrides.
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
+use openharness_core::{BundleManifestV1, ExperienceBank, VerifiedAssetBundle};
 use openharness_core::{
     DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, TelemetryConfig, scenario_preset,
 };
 use openharness_provider::ProviderRequestConfig;
+use openharness_tools::CommandPolicy;
 use openharness_tools::mcp::{McpConfig, load_mcp_config};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{CliOutput, default_workspace, flag_value, has_help, repeated_flag_values};
 
 const FILE: &str = ".openharness.toml";
-const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--preset repo-doctor|guarded-fix|log-triage] [--force]\n";
+const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--preset repo-doctor|guarded-fix|log-triage|k8s-triage|gpu-doctor|airgap-diag] [--namespace <ns>] [--force]\n";
 
 pub(super) fn init(args: &[String]) -> CliOutput {
     if has_help(args) {
@@ -29,7 +32,7 @@ pub(super) fn init(args: &[String]) -> CliOutput {
         Ok(preset) => preset,
         Err(e) => return CliOutput::err(2, format!("{e}\n")),
     };
-    let template = format!(
+    let mut template = format!(
         r#"# OpenHarness workspace defaults / 工作区默认设置
 # CLI flags override this file. / 命令行参数可覆盖此文件。
 # repo-doctor (只读体检) | guarded-fix (审批修复) | log-triage (日志排障)
@@ -67,29 +70,29 @@ preset = "{name}"
     );
     let path = workspace.join(FILE);
     let force = args.iter().any(|arg| arg == "--force");
-    let result = fs::create_dir_all(&workspace).and_then(|_| {
-        // Even with --force, replace a symlink itself instead of writing through it.
-        let target = if force {
-            workspace.join(format!("{FILE}.{}.tmp", std::process::id()))
-        } else {
-            path.clone()
-        };
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)?;
-        let result = file.write_all(template.as_bytes()).and_then(|_| {
-            if force {
-                fs::rename(&target, &path)
-            } else {
-                Ok(())
-            }
-        });
-        if result.is_err() {
-            let _ = fs::remove_file(target);
+    let result = (|| -> std::io::Result<()> {
+        fs::create_dir_all(&workspace)?;
+        let namespace = flag_value(args, "--namespace").unwrap_or_else(|| "default".into());
+        let mut files = crate::rbac::manifests(&workspace, &name, &namespace)?;
+        if let Some(policy) = CommandPolicy::for_profile(&name) {
+            let table = toml::to_string(&PolicyTemplate {
+                command_policy: policy,
+            })
+            .map_err(std::io::Error::other)?;
+            template.push_str(&table);
         }
-        result
-    });
+        files.push((path.clone(), template));
+        if !force && files.iter().any(|(p, _)| p.symlink_metadata().is_ok()) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        for (path, text) in files {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_file(&path, &text, force)?;
+        }
+        Ok(())
+    })();
     match result {
         Ok(()) => CliOutput::ok(format!("Created {} ({name})\n", path.display())),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => CliOutput::err(
@@ -103,12 +106,16 @@ preset = "{name}"
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct WorkspaceDefaults {
+    command_policy: Option<CommandPolicy>,
+    bundle: Option<BundleSettings>,
     preset: Option<String>,
     model: Option<String>,
+    #[serde(alias = "fallback_model", deserialize_with = "model_list")]
     fallback_models: Vec<String>,
     #[serde(alias = "context_token_budget")]
     context_budget: Option<u64>,
     experience: ExperienceConfig,
+    #[serde(alias = "store_path", alias = "store")]
     experience_store: Option<PathBuf>,
     telemetry_enabled: Option<bool>,
     langfuse_host: Option<String>,
@@ -154,109 +161,8 @@ pub(super) fn telemetry(workspace: &Path, args: &[String]) -> Result<TelemetryCo
     WorkspaceDefaults::load(workspace)?.telemetry(args)
 }
 
-// Values are quoted strings, arrays of quoted strings, booleans or numbers.
-// Respect '#' inside quotes and reject unsupported TOML rather than guessing defaults.
-fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
-    let mut settings = serde_json::Map::new();
-    let mut pending = String::new();
-    let mut section = "";
-    let mut experience = serde_json::Map::new();
-    let mut sections = std::collections::BTreeSet::new();
-    for (idx, line) in text.lines().enumerate() {
-        let invalid = || format!("invalid setting on line {}", idx + 1);
-        let mut quote = None;
-        let mut escaped = false;
-        let mut literal = String::new();
-        for ch in line.chars() {
-            match quote {
-                None if ch == '#' => break,
-                None if ch == '\'' => quote = Some(ch),
-                Some('\'') if ch == '\'' => {
-                    pending.push_str(
-                        &serde_json::Value::String(std::mem::take(&mut literal)).to_string(),
-                    );
-                    quote = None;
-                }
-                Some('\'') => literal.push(ch),
-                _ => {
-                    if ch == '"' && !escaped {
-                        quote = if quote.is_none() { Some(ch) } else { None };
-                    }
-                    escaped = ch == '\\' && !escaped;
-                    pending.push(ch);
-                }
-            }
-        }
-        if quote.is_some() {
-            return Err(invalid());
-        }
-        if pending.trim().is_empty() {
-            pending.clear();
-            continue;
-        }
-        if matches!(pending.trim(), "[telemetry]" | "[experience]") {
-            section = if pending.trim() == "[telemetry]" {
-                "telemetry"
-            } else {
-                "experience"
-            };
-            if !sections.insert(section) {
-                return Err(invalid());
-            }
-            pending.clear();
-            continue;
-        }
-        let (key, raw) = pending.split_once('=').ok_or_else(invalid)?;
-        let (target, key) = match (section, key.trim()) {
-            ("telemetry", "enabled") => (&mut settings, "telemetry_enabled"),
-            (
-                "telemetry",
-                "langfuse_host" | "flush_interval_ms" | "max_queue_size" | "telemetry_enabled",
-            )
-            | ("", _) => (&mut settings, key.trim()),
-            ("experience", "store_path" | "experience_store" | "store") => {
-                (&mut settings, "experience_store")
-            }
-            ("experience", _) => (&mut experience, key.trim()),
-            _ => return Err(invalid()),
-        };
-        let raw = raw.trim();
-        let mut value = if let Some(array) = raw.strip_prefix('[') {
-            let Some(items) = array.strip_suffix(']') else {
-                continue;
-            };
-            let items = items.trim_end().strip_suffix(',').unwrap_or(items);
-            serde_json::from_str(&format!("[{items}]"))
-        } else if raw.starts_with(|ch: char| ch.is_ascii_digit()) {
-            serde_json::from_str(&raw.replace('_', ""))
-        } else if raw.starts_with('"') || matches!(raw, "true" | "false") {
-            serde_json::from_str(raw)
-        } else {
-            return Err(invalid());
-        }
-        .map_err(|_| invalid())?;
-        let key = if key == "fallback_model" {
-            value = serde_json::json!([value]);
-            "fallback_models"
-        } else {
-            key
-        };
-        if target.insert(key.into(), value).is_some() {
-            return Err(invalid());
-        }
-        pending.clear();
-    }
-    if !pending.trim().is_empty() {
-        return Err("unterminated array".into());
-    }
-    if !experience.is_empty() {
-        settings.insert("experience".into(), experience.into());
-    }
-    serde_json::from_value(settings.into())
-        .map_err(|_| "unknown setting or invalid value type".to_owned())
-}
-
 pub(super) struct Settings {
+    pub cluster: ClusterSettings,
     pub preset: Option<String>,
     pub provider: ProviderRequestConfig,
     pub fallbacks: Vec<FallbackModel>,
@@ -271,7 +177,8 @@ impl Settings {
     pub fn load(workspace: &Path, args: &[String]) -> Result<Self, String> {
         let defaults = WorkspaceDefaults::load(workspace)?;
         let telemetry = defaults.telemetry(args)?;
-        let mut experience = defaults.experience;
+        let cluster = ClusterSettings::load(workspace, args, &defaults)?;
+        let mut experience = cluster.experience.clone().unwrap_or(defaults.experience);
         let experience_store = flag_value(args, "--experience-store")
             .map(PathBuf::from)
             .or(defaults.experience_store)
@@ -301,10 +208,7 @@ impl Settings {
                 serde_json::from_value(raw.into()).map_err(|_| "invalid --exp-placement")?;
         }
         experience.validate()?;
-        let preset = flag_value(args, "--preset").or(defaults.preset);
-        if let Some(name) = &preset {
-            scenario_preset(name)?;
-        }
+        let preset = cluster.preset.clone();
         let context_budget = flag_value(args, "--context-budget")
             .map(|raw| raw.parse::<u64>().map_err(|_| "invalid --context-budget"))
             .transpose()?
@@ -352,6 +256,7 @@ impl Settings {
             .transpose()?
             .unwrap_or_default();
         Ok(Self {
+            cluster,
             telemetry,
             experience,
             experience_store,
@@ -361,5 +266,190 @@ impl Settings {
             context_budget,
             mcp,
         })
+    }
+}
+
+fn write_file(path: &Path, text: &str, force: bool) -> std::io::Result<()> {
+    // Never follow an existing file symlink, including on --force.
+    let target = if force {
+        path.with_extension(format!("{}.tmp", std::process::id()))
+    } else {
+        path.to_path_buf()
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
+    let result = file.write_all(text.as_bytes()).and_then(|_| {
+        if force {
+            fs::rename(&target, path)
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
+}
+
+#[derive(Serialize)]
+struct PolicyTemplate {
+    command_policy: CommandPolicy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleSettings {
+    #[serde(alias = "path", alias = "bundle_dir")]
+    dir: PathBuf,
+}
+
+fn model_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Models {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Models::deserialize(deserializer)? {
+        Models::One(m) => vec![m],
+        Models::Many(ms) => ms,
+    })
+}
+
+fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
+    // Normalize the two historical sections. Never echo a TOML error's source
+    // line, which may contain a credential.
+    let mut table: toml::Table = toml::from_str(text).map_err(|_| "invalid TOML")?;
+    if let Some(telemetry) = table.remove("telemetry") {
+        for (key, value) in telemetry.as_table().ok_or("invalid telemetry section")? {
+            let key = match key.as_str() {
+                "enabled" => "telemetry_enabled",
+                "telemetry_enabled" | "langfuse_host" | "flush_interval_ms" | "max_queue_size" => {
+                    key
+                }
+                _ => return Err("invalid telemetry setting".into()),
+            };
+            if table.insert(key.into(), value.clone()).is_some() {
+                return Err("duplicate telemetry setting".into());
+            }
+        }
+    }
+    for key in ["store", "store_path", "experience_store"] {
+        if let Some(value) = table
+            .get_mut("experience")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|t| t.remove(key))
+            && table.insert("experience_store".into(), value).is_some()
+        {
+            return Err("duplicate experience store".into());
+        }
+    }
+    table
+        .try_into()
+        .map_err(|_| "unknown setting or invalid value type".into())
+}
+
+pub(super) struct ClusterSettings {
+    pub preset: Option<String>,
+    pub policy: Option<CommandPolicy>,
+    pub manifest: Option<BundleManifestV1>,
+    pub bank: Option<Arc<ExperienceBank>>,
+    experience: Option<ExperienceConfig>,
+}
+impl ClusterSettings {
+    pub fn doctor(workspace: &Path, args: &[String]) -> Result<Self, String> {
+        Self::load(workspace, args, &WorkspaceDefaults::load(workspace)?)
+    }
+    fn load(
+        workspace: &Path,
+        args: &[String],
+        defaults: &WorkspaceDefaults,
+    ) -> Result<Self, String> {
+        let dir = flag_value(args, "--bundle")
+            .map(PathBuf::from)
+            .or_else(|| defaults.bundle.as_ref().map(|b| workspace.join(&b.dir)));
+        let bundle = dir
+            .as_deref()
+            .map(VerifiedAssetBundle::load_and_verify)
+            .transpose()
+            .map_err(|e| {
+                format!(
+                    "bundle verification failed: {}",
+                    openharness_tools::redact_secrets(&e.to_string())
+                )
+            })?;
+        let locked = bundle.as_ref().and_then(|b| {
+            b.manifest.preset.clone().or_else(|| {
+                b.command_policy
+                    .as_ref()?
+                    .profile
+                    .clone()
+                    .filter(|p| CommandPolicy::for_profile(p).is_some())
+            })
+        });
+        let preset = flag_value(args, "--preset")
+            .or_else(|| locked.clone())
+            .or_else(|| defaults.preset.clone());
+        if locked.is_some() && preset != locked {
+            return Err("preset conflicts with verified bundle".into());
+        }
+        if let Some(name) = &preset {
+            scenario_preset(name)?;
+        }
+        let configured = bundle
+            .as_ref()
+            .and_then(|b| b.command_policy.clone())
+            .or_else(|| defaults.command_policy.clone());
+        let policy = CommandPolicy::for_configuration(preset.as_deref(), configured)?;
+        let experience = bundle.as_ref().and_then(|b| b.experience_config.clone());
+        let (manifest, bank) = match bundle {
+            Some(b) => (
+                Some(b.manifest),
+                Some(Arc::new(b.experience_bank.unwrap_or_default())),
+            ),
+            None => (None, None),
+        };
+        Ok(Self {
+            preset,
+            policy,
+            manifest,
+            bank,
+            experience,
+        })
+    }
+    pub fn digest(&self) -> Option<String> {
+        self.manifest.as_ref().map(|m| m.bundle_sha256.clone())
+    }
+    pub fn attach_summary(&self, payload: &mut serde_json::Value) {
+        use openharness_tools::CommandTier;
+        use serde_json::json;
+        payload["command_policy"] = match &self.policy {
+            Some(p) => {
+                let ids = |tier| {
+                    p.rules
+                        .iter()
+                        .filter(|r| r.tier == tier)
+                        .map(|r| r.id.as_str())
+                        .collect::<Vec<_>>()
+                };
+                json!({
+                    "enabled": p.enabled, "profile": p.profile,
+                    "strict_disable_shell": p.strict_disable_shell,
+                    "disabled_tools": p.disabled_tools, "default_action": p.default_action,
+                    "allow_read_rules": ids(CommandTier::AllowRead),
+                    "ask_remediate_rules": ids(CommandTier::AskRemediate),
+                })
+            }
+            None => json!({"enabled": false}),
+        };
+        payload["bundle"] = json!(self.manifest.as_ref().map(|m| json!({
+            "verified": true, "bundle_id": m.bundle_id, "version": m.version,
+            "bundle_sha256": m.bundle_sha256,
+        })));
+        *payload = openharness_tools::SecretRedactor::new()
+            .redact_value(payload)
+            .0;
     }
 }

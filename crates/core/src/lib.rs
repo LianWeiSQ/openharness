@@ -1,5 +1,7 @@
 //! Core runtime kernel for OpenHarness: `ContextPack`, `ExecutionGuard`, permissions, and `AgentRuntime`.
 
+pub mod bundle;
+pub use bundle::*;
 pub mod compaction;
 pub mod experience;
 pub mod folding;
@@ -1373,10 +1375,10 @@ impl ContextPackBuilder {
                 if item.kind != "tool_result"
                     || item.content.len() <= max_bytes
                         && item.content.lines().count() <= max_lines
-                        && item
-                            .content
-                            .lines()
-                            .all(|line| line.chars().count() <= max_line_chars)
+                        // Numbered log windows already fit the fold budget. Retain
+                        // the end of an anchor line even when it exceeds the preview width.
+                        && (item.metadata.get("name").and_then(Value::as_str)==Some(openharness_tools::LOG_WINDOW_TOOL_ID)
+                            || item.content.lines().all(|line| line.chars().count() <= max_line_chars))
                 {
                     return item;
                 }

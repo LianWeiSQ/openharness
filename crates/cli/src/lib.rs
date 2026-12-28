@@ -1,6 +1,7 @@
 //! Lean single-binary CLI (`openharness`) for the OpenHarness Agent Runtime & Sidecar.
 
 mod config;
+mod rbac;
 
 use std::{
     env,
@@ -107,9 +108,10 @@ Options:\n  \
   --port <port>           Bind port (default: 8787)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
-  --preset <name>         repo-doctor | guarded-fix | log-triage\n  \
+  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
+  --bundle <dir>          Verify and load a cluster asset bundle\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --experience-store <path>   Workspace JSONL experience bank\n  \
   --no-experience             Disable recall\n  \
@@ -130,9 +132,10 @@ fn run_help() -> String {
 Options:\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
-  --preset <name>         repo-doctor | guarded-fix | log-triage\n  \
+  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
+  --bundle <dir>          Verify and load a cluster asset bundle\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --experience-store <path>   Workspace JSONL experience bank\n  \
   --no-experience             Disable recall\n  \
@@ -163,6 +166,7 @@ fn doctor_help() -> String {
 Options:\n  \
   --format <text|json>    Output format (default: text)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --bundle <dir>          Verify and load a cluster asset bundle\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --mcp-config <path>     Optional MCP JSON config file to validate\n"
     )
@@ -190,6 +194,9 @@ fn cmd_serve(args: &[String]) -> CliOutput {
         Err(e) => return CliOutput::err(2, format!("{e}\n")),
     };
     let mut cfg = SidecarConfig::new(&workspace);
+    cfg.bundle_manifest_sha256 = settings.cluster.digest();
+    cfg.command_policy = settings.cluster.policy;
+    cfg.experience_bank = settings.cluster.bank;
     cfg.provider = settings.provider;
     cfg.fallback_models = settings.fallbacks;
     cfg.preset = settings.preset;
@@ -319,6 +326,9 @@ fn cmd_run(args: &[String]) -> CliOutput {
     {
         return CliOutput::err(2, format!("{e}\n"));
     }
+    turn_cfg.bundle_manifest_sha256 = settings.cluster.digest();
+    turn_cfg.command_policy = settings.cluster.policy;
+    turn_cfg.experience_bank = settings.cluster.bank;
     turn_cfg.provider_name = provider_cfg.provider.clone();
     turn_cfg.model_id = provider_cfg.model.clone();
     if let Some(ruleset) = ruleset {
@@ -408,11 +418,16 @@ fn cmd_run(args: &[String]) -> CliOutput {
 /// Zero-secret environment and configuration self-check (`openharness doctor`).
 #[must_use]
 pub fn build_doctor_payload(workspace: &Path, mcp_config_path: Option<&Path>) -> Value {
-    doctor_payload(
+    let mut payload = doctor_payload(
         workspace,
         mcp_config_path,
         &config::telemetry(workspace, &[]).unwrap_or_default(),
-    )
+    );
+    match config::ClusterSettings::doctor(workspace, &[]) {
+        Ok(cluster) => cluster.attach_summary(&mut payload),
+        Err(_) => payload["ok"] = json!(false),
+    }
+    payload
 }
 
 fn doctor_payload(
@@ -522,7 +537,11 @@ fn cmd_doctor(args: &[String]) -> CliOutput {
         Ok(cfg) => cfg,
         Err(e) => return CliOutput::err(2, format!("{e}\n")),
     };
-    let payload = doctor_payload(&workspace, mcp_path.as_deref(), &telemetry);
+    let mut payload = doctor_payload(&workspace, mcp_path.as_deref(), &telemetry);
+    match config::ClusterSettings::doctor(&workspace, args) {
+        Ok(cluster) => cluster.attach_summary(&mut payload),
+        Err(e) => return CliOutput::err(2, format!("{e}\n")),
+    }
 
     if format == "json" {
         let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
@@ -707,7 +726,9 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
         ("run" | "serve", "--no-experience" | "--no-exp-guardrail") => Some(false),
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
         ("init" | "run" | "serve" | "doctor" | "session", "--workspace")
-        | ("init" | "run" | "serve", "--preset")
+        | ("init" | "run" | "serve" | "doctor", "--preset")
+        | ("run" | "serve" | "doctor", "--bundle")
+        | ("init", "--namespace")
         | ("session" | "run" | "serve", "--session-root")
         | ("session" | "doctor" | "run", "--format")
         | ("doctor" | "run" | "serve", "--mcp-config" | "--langfuse-host")

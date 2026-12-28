@@ -148,6 +148,10 @@ where
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TurnConfig {
+    #[serde(default)]
+    pub command_policy: Option<openharness_tools::CommandPolicy>,
+    #[serde(default)]
+    pub bundle_manifest_sha256: Option<String>,
     pub workspace: PathBuf,
     pub session_id: String,
     pub turn_id: String,
@@ -214,6 +218,8 @@ impl TurnConfig {
             experience_bank: None,
             system_prompt: None,
             preset: None,
+            command_policy: None,
+            bundle_manifest_sha256: None,
             mcp: McpConfig::default(),
             provider_name: "openai".to_string(),
             model_id: "gpt-4o-mini".to_string(),
@@ -351,9 +357,13 @@ pub fn run_leased_turn_with_exporter(
         return Err("turn/session lease mismatch".into());
     }
     let redactor = SecretRedactor::new();
+    if let Some(policy) = &config.command_policy {
+        policy.validate()?;
+    }
     let prompt = redactor.redact(&config.prompt);
+    let system = config.system_prompt.as_deref().map(|s| redactor.redact(s));
     let mut protection = KernelProtection {
-        redacted_secrets_count: prompt.count as u64,
+        redacted_secrets_count: (prompt.count + system.as_ref().map_or(0, |s| s.count)) as u64,
         lease_fencing_token: lease.fencing_token_value(),
         ..Default::default()
     };
@@ -376,6 +386,7 @@ pub fn run_leased_turn_with_exporter(
     };
 
     let mut guard = ExecutionGuard::new(config.guard.clone(), permissions);
+    guard.command_policy.clone_from(&config.command_policy);
     let max_steps = guard.max_steps();
 
     session.status = SessionStatus::Running;
@@ -445,7 +456,10 @@ pub fn run_leased_turn_with_exporter(
                 .context_token_budget
                 .unwrap_or(crate::DEFAULT_MAX_INPUT_TOKENS),
         );
-        if config.preset.as_deref() == Some("log-triage") {
+        if matches!(
+            config.preset.as_deref(),
+            Some("log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag")
+        ) {
             budget.compaction_trigger_ratio = 0.75;
             budget.recent_verbatim_turns = 3;
         }
@@ -472,7 +486,7 @@ pub fn run_leased_turn_with_exporter(
 
         // Build deterministic ContextPack projection decoupled from durable session ledger.
         let mut build_messages = session.messages.clone();
-        let mut system_prompt = config.system_prompt.clone();
+        let mut system_prompt = system.as_ref().map(|s| s.redacted.clone());
         if recall.project(
             step,
             &mut build_messages[user_index as usize].content,
@@ -653,6 +667,29 @@ pub fn run_leased_turn_with_exporter(
                     tool_start = Some(now_ms());
                     tools.execute(call, step, &mut protection, &mut emit)?
                 }
+                ToolCallGuardDecision::PolicyDenied {
+                    tool,
+                    code,
+                    reason,
+                    rule_id,
+                } => {
+                    protection.policy_blocked_commands += 1;
+                    let reason = redactor.redact_str(&reason);
+                    let params = json!({
+                        "step": step, "call_id": call.call_id, "tool": tool, "name": tool,
+                        "code": code, "reason": reason, "error": reason,
+                        "rule_id": rule_id.as_deref().map(|id| redactor.redact_str(id)),
+                        "kernel_protection": protection,
+                    });
+                    emit("policy/command_blocked", params.clone());
+                    emit("item/toolCall/failed", params);
+                    ToolResult {
+                        call_id: call.call_id.clone(),
+                        output: String::new(),
+                        error: Some(reason),
+                        metadata: BTreeMap::from([("error_kind".into(), json!(code))]),
+                    }
+                }
                 ToolCallGuardDecision::Deny { reason, .. } => {
                     let reason = redactor.redact_str(&reason);
                     emit(
@@ -692,7 +729,11 @@ pub fn run_leased_turn_with_exporter(
                         )]),
                     }
                 }
-                ToolCallGuardDecision::Ask { tool, pattern } => {
+                ToolCallGuardDecision::Ask {
+                    tool,
+                    pattern,
+                    risk,
+                } => {
                     let request_id = format!("apr_{}_{}", config.turn_id, call.call_id);
                     let approval_req = ApprovalRequestRecord {
                         request_id: request_id.clone(),
@@ -706,6 +747,14 @@ pub fn run_leased_turn_with_exporter(
                         decision: None,
                         reason: None,
                         resolved_at_ms: None,
+                        risk_tier: risk.as_ref().map(|r| r.risk_tier.clone()),
+                        policy_rule_id: risk
+                            .as_ref()
+                            .map(|r| redactor.redact_str(&r.policy_rule_id)),
+                        command_preview: risk
+                            .as_ref()
+                            .map(|r| redactor.redact_str(&r.command_preview)),
+                        risk_summary: risk.as_ref().map(|r| redactor.redact_str(&r.risk_summary)),
                     };
                     save_status(session, SessionStatus::Paused)?;
                     emit("turn/approval_requested", json!(approval_req));
@@ -725,6 +774,9 @@ pub fn run_leased_turn_with_exporter(
                             match guard.check_repeat_loop(&call.name, &call.input) {
                                 ToolCallGuardDecision::Allow => {
                                     tool_start = Some(now_ms());
+                                    if risk.is_some() {
+                                        tools.approve_cluster_call(&call.call_id);
+                                    }
                                     tools.execute(call, step, &mut protection, &mut emit)?
                                 }
                                 ToolCallGuardDecision::BlockedRepeatLoop { message, .. } => {

@@ -1,10 +1,15 @@
 //! Deterministic, zero-heavy-dependency secret redactor for tool and MCP outputs.
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
+pub const PLACEHOLDER_DB_PASSWORD: &str = "[REDACTED:DB_PASSWORD]";
+pub const PLACEHOLDER_JWT: &str = "[REDACTED:JWT]";
+pub const PLACEHOLDER_K8S_TOKEN: &str = "[REDACTED:K8S_TOKEN]";
+pub const PLACEHOLDER_KUBECONFIG_CERT: &str = "[REDACTED:KUBECONFIG_CERT]";
+pub const PLACEHOLDER_CLOUD_SECRET: &str = "[REDACTED:CLOUD_SECRET]";
 pub const PLACEHOLDER_API_KEY: &str = "[REDACTED:API_KEY]";
 pub const PLACEHOLDER_GITHUB_TOKEN: &str = "[REDACTED:GITHUB_TOKEN]";
 pub const PLACEHOLDER_AWS_KEY: &str = "[REDACTED:AWS_KEY]";
@@ -49,18 +54,20 @@ impl SecretRedactor {
             PLACEHOLDER_PRIVATE_KEY,
         );
 
-        // 2. URL-embedded user:password@ credentials (preserves scheme & host).
+        (current, total) = assignment(&current, total, &CERT, PLACEHOLDER_KUBECONFIG_CERT);
+        // URL-embedded user:password@ credentials (preserves scheme & host).
         (current, total) =
             apply_capture_replacement(&current, total, url_credential_regex(), |c| {
                 format!("{}{PLACEHOLDER_URL_CREDENTIAL}{}", &c[1], &c[4])
             });
 
-        // 3. Authorization: Bearer <token> headers and key/value assignments.
+        // Authorization: Bearer <token> headers and key/value assignments.
         (current, total) = apply_capture_replacement(&current, total, bearer_token_regex(), |c| {
             format!("{}{PLACEHOLDER_BEARER_TOKEN}", &c[1])
         });
 
-        // 4. GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_).
+        (current, total) = redact_jwt(&current, total);
+        // GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_).
         (current, total) = apply_whole_match_replacement(
             &current,
             total,
@@ -68,7 +75,7 @@ impl SecretRedactor {
             PLACEHOLDER_GITHUB_TOKEN,
         );
 
-        // 5. AWS access key IDs and explicit AWS secret access key assignments.
+        // AWS access key IDs and explicit AWS secret access key assignments.
         (current, total) =
             apply_whole_match_replacement(&current, total, aws_key_id_regex(), PLACEHOLDER_AWS_KEY);
         (current, total) =
@@ -76,7 +83,7 @@ impl SecretRedactor {
                 format!("{}{PLACEHOLDER_AWS_KEY}{}", &c[1], &c[3])
             });
 
-        // 6. Explicit provider API key prefixes (Anthropic, OpenAI scoped, Stripe, Gemini, Slack, HF).
+        // Explicit provider API key prefixes (Anthropic, OpenAI scoped, Stripe, Gemini, Slack, HF).
         (current, total) = apply_whole_match_replacement(
             &current,
             total,
@@ -84,8 +91,15 @@ impl SecretRedactor {
             PLACEHOLDER_API_KEY,
         );
 
-        // 7. Generic high-entropy `sk-...` API keys (guarded against low-entropy/kebab identifiers).
+        // Generic high-entropy `sk-...` API keys (guarded against low-entropy/kebab identifiers).
         (current, total) = apply_generic_sk_redaction(&current, total);
+
+        (current, total) =
+            apply_whole_match_replacement(&current, total, &CLOUD_ID, PLACEHOLDER_CLOUD_SECRET);
+        (current, total) = assignment(&current, total, &CLOUD, PLACEHOLDER_CLOUD_SECRET);
+        (current, total) = assignment(&current, total, &KUBE, PLACEHOLDER_K8S_TOKEN);
+        (current, total) = assignment(&current, total, &YAML_TOKEN, PLACEHOLDER_K8S_TOKEN);
+        (current, total) = assignment(&current, total, &PASSWORD, PLACEHOLDER_DB_PASSWORD);
 
         RedactionReport {
             redacted: current,
@@ -119,7 +133,21 @@ impl SecretRedactor {
                 let mut count = 0usize;
                 let mut redacted = Map::with_capacity(object.len());
                 for (key, item) in object {
-                    let (next, item_count) = self.redact_value(item);
+                    // A parsed JSON object separates assignment names from their
+                    // values. Preserve that context for credential-bearing keys.
+                    let (next, item_count) = if let Value::String(text) = item
+                        && credential_field(key)
+                    {
+                        let prefix = format!("{key}: ");
+                        let report = self.redact(&format!("{prefix}{text}"));
+                        let value = report
+                            .redacted
+                            .strip_prefix(&prefix)
+                            .unwrap_or(&report.redacted);
+                        (Value::String(value.to_owned()), report.count)
+                    } else {
+                        self.redact_value(item)
+                    };
                     count += item_count;
                     redacted.insert(key.clone(), next);
                 }
@@ -244,7 +272,7 @@ fn truncated_pem_block_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n(?:\d{1,6}[|:]\s*)?(?:Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[A-Za-z0-9+/=_-]{16,}))+",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n(?:\d+(?:>>>|  \||[|:])\s*)?(?:Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[A-Za-z0-9+/=_-]{16,}))+",
         )
         .expect("valid truncated PEM private key regex")
     })
@@ -253,8 +281,10 @@ fn truncated_pem_block_regex() -> &'static Regex {
 fn url_credential_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^/\s:@"'<>\[\]]+):([^/\s@"'<>\[\]]+)(@)"#)
-            .expect("valid URL credential regex")
+        Regex::new(
+            r#"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^/\s:@"'<>\[\]?#]*):([^/\s@"'<>\[\]?#]+)(@)"#,
+        )
+        .expect("valid URL credential regex")
     })
 }
 
@@ -288,7 +318,7 @@ fn aws_secret_assignment_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?-u:\b)((?i-u:aws_secret_access_key)\s*[:=]\s*["']?)([A-Za-z0-9/+=]{40})(["']?)"#,
+            r#"(?-u:\b)((?i-u:aws_secret_access_key)["']?\s*[:=]\s*["']?)([A-Za-z0-9/+=]{40})(["']?)"#,
         )
         .expect("valid AWS secret assignment regex")
     })
@@ -317,4 +347,139 @@ fn generic_sk_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?-u:\b)sk-[A-Za-z0-9_-]{20,}").expect("valid generic sk key regex")
     })
+}
+
+fn credential_field(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "token",
+        "authorization",
+        "-data",
+        "key",
+        "id",
+        "secret",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+fn assignment_regex(key: &str, value: &str) -> Regex {
+    Regex::new(&format!(
+        r#"(?-u:\b)((?i-u:{key})["']?\s*[:=]\s*["']?)({value})(["']?)"#
+    ))
+    .expect("static credential pattern")
+}
+static CERT: LazyLock<Regex> = LazyLock::new(|| {
+    assignment_regex(
+        "client-key-data|client-certificate-data|certificate-authority-data",
+        "[A-Za-z0-9+/=_-]{32,}",
+    )
+});
+static CLOUD_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u:\b)(?:LTAI[0-9A-Za-z]{12,24}|AKID[0-9A-Za-z]{32})(?-u:\b)")
+        .expect("cloud key id")
+});
+static CLOUD: LazyLock<Regex> = LazyLock::new(|| {
+    assignment_regex(
+        "(?:(?:alibaba_?cloud|aliyun|oss|cos|obs|s3|tencent_?cloud|volc|cloud)_)?(?:access_?key_?(?:id|secret)|secret_?(?:access_?)?key|secret_?id|access_?key)",
+        "[A-Za-z0-9/+=_-]{16,}",
+    )
+});
+static KUBE: LazyLock<Regex> = LazyLock::new(|| {
+    assignment_regex(
+        "service_?account_?token|kube_?token|k8s_?token",
+        "[A-Za-z0-9._~+/=-]{16,}",
+    )
+});
+static YAML_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^([ \t]*(?:[0-9]+(?:>>>|  \||[|:])\s*)?token\s*:\s*["']?)([A-Za-z0-9._~+/=-]{20,})(["']?)[ \t]*\r?$"#).expect("yaml token")
+});
+static PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    assignment_regex(
+        "(?:[a-z0-9_.-]*_)?(?:password|passwd|pwd|passphrase)",
+        r"[A-Za-z0-9!#$%&*+\-./:?@^_~|=]{4,}",
+    )
+});
+
+fn assignment(
+    input: &str,
+    mut count: usize,
+    pattern: &Regex,
+    placeholder: &str,
+) -> (String, usize) {
+    let text = pattern.replace_all(input, |c: &Captures<'_>| {
+        let value = &c[2];
+        if (placeholder == PLACEHOLDER_DB_PASSWORD
+            && (matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "none" | "nil" | "empty" | "required" | "optional"
+            ) || value.bytes().all(|b| b == b'*')
+                || value
+                    .strip_prefix('$')
+                    .is_some_and(|v| v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))))
+            || (placeholder == PLACEHOLDER_CLOUD_SECRET
+                && value.contains('-')
+                && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+        {
+            return c[0].to_owned();
+        }
+        count += 1;
+        format!("{}{placeholder}{}", &c[1], &c[3])
+    });
+    (text.into_owned(), count)
+}
+
+// Only decode enough untrusted base64url to recognize a header or issuer.
+// This redactor makes no assertion about the token's authenticity.
+fn decode_base64url_prefix(segment: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut acc = 0u16;
+    let mut bits = 0;
+    for b in segment.bytes().take(16384) {
+        let digit = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | u16::from(digit);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn redact_jwt(input: &str, mut count: usize) -> (String, usize) {
+    static JWT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u:\b)(eyJ[A-Za-z0-9_-]{10,})\.(e[yYwW][A-Za-z0-9_-]{10,})\.[A-Za-z0-9_-]{14,}(?-u:[A-Za-z0-9_]\b|-\B)").expect("JWT pattern")
+    });
+    let text = JWT.replace_all(input, |c: &Captures<'_>| {
+        let valid = decode_base64url_prefix(&c[1])
+            .filter(|s| s.starts_with("{\""))
+            .and_then(|h| serde_json::from_str::<Value>(&h).ok())
+            .is_some_and(|h| ["alg", "typ", "kid"].iter().any(|key| h.get(key).is_some()));
+        if !valid {
+            return c[0].to_owned();
+        }
+        count += 1;
+        if decode_base64url_prefix(&c[2]).is_some_and(|p| {
+            p.contains("kubernetes.io/serviceaccount")
+                || p.contains("kubernetes/serviceaccount")
+                || p.contains("\"kubernetes.io\"")
+        }) {
+            PLACEHOLDER_K8S_TOKEN.into()
+        } else {
+            PLACEHOLDER_JWT.into()
+        }
+    });
+    (text.into_owned(), count)
 }

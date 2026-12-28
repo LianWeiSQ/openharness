@@ -55,6 +55,9 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 
 #[derive(Clone, Debug)]
 pub struct SidecarConfig {
+    pub command_policy: Option<openharness_tools::CommandPolicy>,
+    pub bundle_manifest_sha256: Option<String>,
+    pub experience_bank: Option<Arc<ExperienceBank>>,
     pub host: String,
     pub port: u16,
     pub workspace: PathBuf,
@@ -88,6 +91,9 @@ impl SidecarConfig {
             experience: ExperienceConfig::default(),
             experience_store: DEFAULT_EXPERIENCE_STORE.into(),
             preset: None,
+            command_policy: None,
+            bundle_manifest_sha256: None,
+            experience_bank: None,
             context_token_budget: None,
             fallback_models: Vec::new(),
             mcp: McpConfig::default(),
@@ -167,6 +173,9 @@ struct SharedState {
 
 impl SharedState {
     fn experience_bank(&self) -> &Arc<ExperienceBank> {
+        if let Some(bank) = &self.config.experience_bank {
+            return bank;
+        }
         self.experiences.get_or_init(|| {
             Arc::new(ExperienceBank::load(
                 &self.config.workspace,
