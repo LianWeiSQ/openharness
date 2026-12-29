@@ -9,7 +9,7 @@ use openharness_core::{BundleManifestV1, ExperienceBank, VerifiedAssetBundle};
 use openharness_core::{
     DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, TelemetryConfig, scenario_preset,
 };
-use openharness_provider::ProviderRequestConfig;
+use openharness_provider::{ProviderRequestConfig, normalize_thinking_option};
 use openharness_tools::CommandPolicy;
 use openharness_tools::mcp::{McpConfig, load_mcp_config};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::{CliOutput, default_workspace, flag_value, has_help, repeated_flag_values};
 
 const FILE: &str = ".openharness.toml";
-const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--preset repo-doctor|guarded-fix|log-triage|k8s-triage|gpu-doctor|airgap-diag] [--namespace <ns>] [--force]\n";
+const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--preset repo-doctor|guarded-fix|log-triage|k8s-triage|gpu-doctor|airgap-diag|coding-sandbox] [--namespace <ns>] [--force]\n";
 
 pub(super) fn init(args: &[String]) -> CliOutput {
     if has_help(args) {
@@ -36,10 +36,15 @@ pub(super) fn init(args: &[String]) -> CliOutput {
         r#"# OpenHarness workspace defaults / 工作区默认设置
 # CLI flags override this file. / 命令行参数可覆盖此文件。
 # repo-doctor (只读体检) | guarded-fix (审批修复) | log-triage (日志排障)
+# coding-sandbox requires external isolation. / 编码沙盒需要外部隔离。
 preset = "{name}"
 
 # Uncomment to override the environment model. / 取消注释可覆盖环境变量指定的模型。
 # model = "gpt-4o-mini"
+# thinking = "auto"
+# reasoning_effort = "medium"
+# temperature = 0.0
+# max_tokens = 16384
 # Keep API keys in the environment only. / 密钥请仅通过环境变量提供。
 # Fallback models on the same endpoint, in order. / 同一端点的备选模型，按顺序尝试。
 # fallback_models = ["backup-model"]
@@ -110,6 +115,11 @@ struct WorkspaceDefaults {
     bundle: Option<BundleSettings>,
     preset: Option<String>,
     model: Option<String>,
+    thinking: Option<toml::Value>,
+    reasoning_effort: Option<String>,
+    temperature: Option<f64>,
+    #[serde(alias = "max_output_tokens")]
+    max_tokens: Option<u64>,
     #[serde(alias = "fallback_model", deserialize_with = "model_list")]
     fallback_models: Vec<String>,
     #[serde(alias = "context_token_budget")]
@@ -173,6 +183,28 @@ pub(super) struct Settings {
     pub experience_store: PathBuf,
 }
 
+pub(super) fn parse_thinking(raw: &str) -> Result<Option<serde_json::Value>, String> {
+    let value = serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.into()));
+    normalize_thinking_option(&value)
+}
+
+pub(super) fn check_generation(
+    effort: Option<&str>,
+    temp: Option<f64>,
+    tokens: Option<u64>,
+) -> Result<(), String> {
+    if effort.is_some_and(|s| !matches!(s, "low" | "medium" | "high")) {
+        return Err("invalid --reasoning-effort (expected low, medium or high)".into());
+    }
+    if temp.is_some_and(|v| !(0.0..=2.0).contains(&v)) {
+        return Err("invalid --temperature (expected 0 to 2)".into());
+    }
+    if tokens == Some(0) {
+        return Err("invalid --max-tokens (expected a positive integer)".into());
+    }
+    Ok(())
+}
+
 impl Settings {
     pub fn load(workspace: &Path, args: &[String]) -> Result<Self, String> {
         let defaults = WorkspaceDefaults::load(workspace)?;
@@ -233,6 +265,31 @@ impl Settings {
         if let Some(wire) = flag_value(args, "--wire-api") {
             provider.wire_api = wire;
         }
+        provider.thinking = if let Some(raw) = flag_value(args, "--thinking") {
+            parse_thinking(&raw)?
+        } else if let Some(value) = defaults.thinking {
+            normalize_thinking_option(
+                &serde_json::to_value(value).map_err(|_| "invalid thinking value")?,
+            )?
+        } else {
+            None
+        };
+        provider.reasoning_effort =
+            flag_value(args, "--reasoning-effort").or(defaults.reasoning_effort);
+        provider.temperature = flag_value(args, "--temperature")
+            .map(|raw| raw.parse().map_err(|_| "invalid --temperature"))
+            .transpose()?
+            .or(defaults.temperature);
+        provider.max_output_tokens = flag_value(args, "--max-tokens")
+            .or_else(|| flag_value(args, "--max-output-tokens"))
+            .map(|raw| raw.parse().map_err(|_| "invalid --max-tokens"))
+            .transpose()?
+            .or(defaults.max_tokens);
+        check_generation(
+            provider.reasoning_effort.as_deref(),
+            provider.temperature,
+            provider.max_output_tokens,
+        )?;
         let mut names = repeated_flag_values(args, "--fallback-model");
         if names.is_empty() {
             names = defaults.fallback_models;

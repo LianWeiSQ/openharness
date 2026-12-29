@@ -265,6 +265,8 @@ fn openai_config(base_url: &str, model: &str) -> ProviderRequestConfig {
         timeout_ms: 5_000,
         max_output_tokens: None,
         temperature: None,
+        thinking: None,
+        reasoning_effort: None,
         stream: false,
     }
 }
@@ -279,6 +281,8 @@ fn anthropic_config(base_url: &str, model: &str) -> ProviderRequestConfig {
         timeout_ms: 5_000,
         max_output_tokens: Some(256),
         temperature: None,
+        thinking: None,
+        reasoning_effort: None,
         stream: false,
     }
 }
@@ -293,6 +297,8 @@ fn gemini_config(base_url: &str, model: &str) -> ProviderRequestConfig {
         timeout_ms: 5_000,
         max_output_tokens: None,
         temperature: None,
+        thinking: None,
+        reasoning_effort: None,
         stream: false,
     }
 }

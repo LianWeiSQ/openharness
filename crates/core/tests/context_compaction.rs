@@ -910,3 +910,256 @@ fn utf8_multilingual_compaction_and_context_pack_adapter_never_panic_on_char_bou
     }
     assert_eq!(distinct_budgets.len(), 7);
 }
+
+#[test]
+fn coding_budget_overrides_rederive_dependent_watermarks() {
+    let mut turn = TurnConfig::new(".", "session", "turn", "task");
+    turn.apply_preset("coding-sandbox").expect("preset");
+    turn.set_context_budget(None, None, None);
+    let budget = turn.compaction.as_ref().expect("preset budget");
+    assert_eq!(budget.high_watermark_tokens, Some(128_000));
+    assert_eq!(budget.low_watermark_tokens, Some(80_000));
+
+    turn.set_context_budget(None, Some(64_000), None);
+    let budget = turn.compaction.as_ref().expect("high override");
+    assert_eq!(budget.effective_high_watermark(), 64_000);
+    assert_eq!(budget.effective_low_watermark(), 40_000);
+    assert_eq!(budget.low_watermark_tokens, None);
+
+    turn.set_context_budget(None, None, Some(35_000));
+    let budget = turn.compaction.as_ref().expect("low override");
+    assert_eq!(budget.effective_high_watermark(), 64_000);
+    assert_eq!(budget.effective_low_watermark(), 35_000);
+
+    turn.apply_preset("coding-sandbox").expect("preset");
+    turn.set_context_budget(Some(32_000), None, None);
+    let budget = turn.compaction.as_ref().expect("limit override");
+    assert_eq!(budget.high_watermark_tokens, None);
+    assert_eq!(budget.low_watermark_tokens, None);
+    assert_eq!(budget.effective_high_watermark(), 32_000);
+    assert_eq!(budget.effective_low_watermark(), 20_000);
+}
+
+#[test]
+fn r6_hysteresis_freezes_the_summary_and_appends_until_the_next_crossing() {
+    let budget = ContextBudgetConfig::from_input_limit(2400).with_watermarks(2400, 1200);
+    assert_eq!(
+        ContextBudgetConfig::from_input_limit(128000).effective_low_watermark(),
+        80000
+    );
+    assert_eq!(
+        ContextBudgetConfig::from_input_limit(3500).effective_low_watermark(),
+        3500
+    );
+    let compactor = MicroCompactor::new(budget);
+    let mut state = openharness_core::CompactionHysteresisState::default();
+    let mut ledger = vec![ChatMessage::new(Role::User, "task")];
+    let mut previous = ledger.clone();
+    let mut crossings = Vec::new();
+    for step in 1..=15 {
+        let mut msg = ChatMessage::new(Role::Assistant, format!("{step} {}", "a".repeat(900)));
+        msg.metadata
+            .insert("reasoning_content".into(), json!("b".repeat(160)));
+        assert!(estimate_message_tokens(&msg) > 265);
+        let active = estimate_prompt_tokens(None, &previous, &[]) + estimate_message_tokens(&msg);
+        ledger.push(msg);
+        let projection = compactor.compact_with_hysteresis(
+            &ledger,
+            &CompactionContext::default(),
+            None,
+            &mut state,
+        );
+        assert_eq!(
+            projection.compacted,
+            active > 2400,
+            "step {step} with {active} tokens"
+        );
+        if projection.compacted {
+            crossings.push(step);
+            assert!(projection.projected_tokens <= 1200);
+            assert_eq!(
+                projection.messages[1],
+                state.frozen_summary.as_ref().expect("frozen").1
+            );
+        } else {
+            assert_eq!(
+                serde_json::to_vec(&projection.messages[..previous.len()]).expect("prefix"),
+                serde_json::to_vec(&previous).expect("previous")
+            );
+            assert_eq!(projection.projected_tokens, active);
+        }
+        previous = projection.messages;
+    }
+    assert_eq!(crossings.len(), 2, "crossings {crossings:?}");
+    assert!(crossings[1] - crossings[0] >= 5);
+    let reset = compactor.compact_with_hysteresis(
+        &ledger[..1],
+        &CompactionContext::default(),
+        None,
+        &mut state,
+    );
+    assert_eq!(reset.messages, ledger[..1]);
+    assert!(state.frozen_summary.is_none());
+}
+
+fn parallel_reads(ids: [&str; 3]) -> ProviderStepResponse {
+    step_with_calls(
+        "",
+        ids.into_iter()
+            .zip(["first", "second", "third"])
+            .map(|(id, file)| ToolCall {
+                name: "read".into(),
+                call_id: id.into(),
+                input: json!({"file_path":file}),
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn r9_parallel_order_ids_independent_folding_and_atomic_compaction() {
+    for (ids, expected) in [
+        (
+            ["call_z", "call_a", "call_m"],
+            ["call_z", "call_a", "call_m"],
+        ),
+        (
+            ["call_z", "", "call_z"],
+            ["call_z", "call_s1_1", "call_z__dup_2"],
+        ),
+    ] {
+        let root = temp_dir("parallel");
+        let store = FileSessionStore::new(root.join("sessions"));
+        for file in ["first", "second", "third"] {
+            fs::write(
+                root.join(file),
+                format!("{file}\n").repeat(if file == "second" { 1 } else { 350 }),
+            )
+            .expect("fixture");
+        }
+        let mut session = Session::new("batch", &root);
+        let cfg = TurnConfig::new(&root, "batch", "turn", "read three files");
+        let mut driver = ScriptedModelDriver::new(vec![parallel_reads(ids), final_step("ok")]);
+        let result = run_agent_turn(
+            &cfg,
+            &store,
+            &mut session,
+            PermissionManager::from_ruleset(PermissionRuleset::Full),
+            &Toolkit::with_builtins(),
+            &mut driver,
+            &mut AllowAllApprovalGate,
+            &Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .expect("batch");
+        assert_eq!((result.steps, result.tool_calls), (2, 3));
+        assert_eq!(result.folded_artifacts.len(), 2);
+        assert_ne!(
+            result.folded_artifacts[0].artifact_id,
+            result.folded_artifacts[1].artifact_id
+        );
+        assert_eq!(result.folded_artifacts[0].tool_call_id, expected[0]);
+        assert_eq!(result.folded_artifacts[1].tool_call_id, expected[2]);
+        for messages in [
+            &session.messages,
+            &driver.seen_messages[1],
+            &store.load_session("batch").expect("load").messages,
+        ] {
+            let order = messages
+                .iter()
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect::<Vec<_>>();
+            assert_eq!(order, expected);
+            let calls = messages[1].metadata["tool_calls"]
+                .as_array()
+                .expect("calls");
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|c| c["call_id"].as_str().expect("id"))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                validate_projection_invariants(messages)
+                    .expect("valid")
+                    .paired_tool_calls,
+                3
+            );
+        }
+        let compactor = MicroCompactor::new(
+            ContextBudgetConfig::from_input_limit(1200).with_watermarks(1200, 600),
+        );
+        let mut state = Default::default();
+        let mut ledger = session.messages.clone();
+        ledger.push(ChatMessage::new(Role::Assistant, "heavy".repeat(2000)));
+        let projected = compactor.compact_with_hysteresis(
+            &ledger,
+            &CompactionContext::default(),
+            None,
+            &mut state,
+        );
+        assert!(projected.compacted);
+        let report = validate_projection_invariants(&projected.messages).expect("atomic");
+        assert!(matches!(report.paired_tool_calls, 0 | 3));
+        fs::remove_dir_all(root).expect("clean up");
+    }
+}
+
+#[test]
+fn r9_cancel_mid_batch_then_resume_with_valid_pairs() {
+    let root = temp_dir("interrupt");
+    let store = FileSessionStore::new(root.join("sessions"));
+    fs::write(root.join("first"), "data\n".repeat(300)).expect("fixture");
+    let mut session = Session::new("cancel", &root);
+    let mut cfg = TurnConfig::new(&root, "cancel", "first_turn", "inspect");
+    let mut driver =
+        ScriptedModelDriver::new(vec![parallel_reads(["z", "a", "m"]), final_step("resumed")]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = run_agent_turn(
+        &cfg,
+        &store,
+        &mut session,
+        PermissionManager::from_ruleset(PermissionRuleset::Full),
+        &Toolkit::with_builtins(),
+        &mut driver,
+        &mut AllowAllApprovalGate,
+        &cancel,
+        &mut |event| {
+            if event.method == "tool/output_folded" {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect("interrupt");
+    assert_eq!(result.status, TurnStatus::Cancelled);
+    assert_eq!(result.tool_calls, 1);
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .count(),
+        1
+    );
+    cfg.turn_id = "resume".into();
+    cfg.prompt = "continue".into();
+    cancel.store(false, Ordering::SeqCst);
+    let mut session = store.load_session("cancel").expect("load");
+    let outcome = run_agent_turn(
+        &cfg,
+        &store,
+        &mut session,
+        cfg.permissions(),
+        &Toolkit::with_builtins(),
+        &mut driver,
+        &mut AllowAllApprovalGate,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("resume");
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    validate_projection_invariants(&driver.seen_messages[1])
+        .expect("valid pairs after cancellation");
+    fs::remove_dir_all(root).expect("clean up");
+}

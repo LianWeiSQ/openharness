@@ -1,7 +1,8 @@
 //! Shared scenario defaults. Explicit session and turn options are applied last.
 use crate::{
-    DEFAULT_FOLD_MAX_BYTES, DEFAULT_FOLD_MAX_LINES, DEFAULT_MAX_INPUT_TOKENS,
-    DEFAULT_REPEAT_CALL_THRESHOLD, TaskComplexity, TurnConfig,
+    ContextBudgetConfig, DEFAULT_FOLD_MAX_BYTES, DEFAULT_FOLD_MAX_LINES,
+    DEFAULT_INSPECTION_LOOP_THRESHOLD, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_REPEAT_CALL_THRESHOLD,
+    TaskComplexity, TurnConfig,
 };
 use openharness_protocol::{
     PermissionAction, PermissionManager, PermissionRuleset, permission_rule,
@@ -21,10 +22,22 @@ pub struct ScenarioPreset {
     pub command_policy_profile: Option<&'static str>,
     pub strict_disable_shell: bool,
     pub repeat_call_threshold: usize,
+    pub inspection_loop_threshold: usize,
+    pub max_output_tokens: Option<u64>,
+    pub compaction_low_watermark_tokens: Option<u64>,
+    pub default_system_prompt: Option<&'static str>,
+    pub check_git_hygiene: bool,
 }
+
+const CODING_SANDBOX_SYSTEM_PROMPT: &str = include_str!("../../tools/prompts/coding_sandbox.txt");
 
 pub const PRESETS: &[ScenarioPreset] = &[
     ScenarioPreset {
+        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        max_output_tokens: None,
+        compaction_low_watermark_tokens: None,
+        default_system_prompt: None,
+        check_git_hygiene: false,
         command_policy_profile: None,
         strict_disable_shell: false,
         name: "repo-doctor",
@@ -38,6 +51,11 @@ pub const PRESETS: &[ScenarioPreset] = &[
         repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
     },
     ScenarioPreset {
+        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        max_output_tokens: None,
+        compaction_low_watermark_tokens: None,
+        default_system_prompt: None,
+        check_git_hygiene: false,
         command_policy_profile: None,
         strict_disable_shell: false,
         name: "guarded-fix",
@@ -51,6 +69,11 @@ pub const PRESETS: &[ScenarioPreset] = &[
         repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
     },
     ScenarioPreset {
+        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        max_output_tokens: None,
+        compaction_low_watermark_tokens: None,
+        default_system_prompt: None,
+        check_git_hygiene: false,
         command_policy_profile: None,
         strict_disable_shell: false,
         name: "log-triage",
@@ -64,6 +87,11 @@ pub const PRESETS: &[ScenarioPreset] = &[
         repeat_call_threshold: 2,
     },
     ScenarioPreset {
+        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        max_output_tokens: None,
+        compaction_low_watermark_tokens: None,
+        default_system_prompt: None,
+        check_git_hygiene: false,
         name: "k8s-triage",
         description: "Investigate Kubernetes workloads and request approval for targeted repairs.",
         permission_ruleset: "plan_only",
@@ -77,6 +105,11 @@ pub const PRESETS: &[ScenarioPreset] = &[
         strict_disable_shell: true,
     },
     ScenarioPreset {
+        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        max_output_tokens: None,
+        compaction_low_watermark_tokens: None,
+        default_system_prompt: None,
+        check_git_hygiene: false,
         name: "gpu-doctor",
         description: "Diagnose GPU and node faults and request approval for isolation.",
         permission_ruleset: "plan_only",
@@ -90,6 +123,11 @@ pub const PRESETS: &[ScenarioPreset] = &[
         strict_disable_shell: true,
     },
     ScenarioPreset {
+        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
+        max_output_tokens: None,
+        compaction_low_watermark_tokens: None,
+        default_system_prompt: None,
+        check_git_hygiene: false,
         name: "airgap-diag",
         description: "Inspect local logs and disk capacity offline.",
         permission_ruleset: "readonly",
@@ -102,9 +140,31 @@ pub const PRESETS: &[ScenarioPreset] = &[
         command_policy_profile: Some("airgap-diag"),
         strict_disable_shell: true,
     },
+    ScenarioPreset {
+        name: "coding-sandbox",
+        description: "Long-horizon coding in an externally isolated sandbox with full workspace tools.",
+        permission_ruleset: "full",
+        complexity: TaskComplexity::MultiFile,
+        max_steps: 48,
+        context_token_budget: 128_000,
+        fold_max_bytes: DEFAULT_FOLD_MAX_BYTES,
+        fold_max_lines: DEFAULT_FOLD_MAX_LINES,
+        repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
+        inspection_loop_threshold: 8,
+        max_output_tokens: Some(16_384),
+        compaction_low_watermark_tokens: Some(80_000),
+        command_policy_profile: None,
+        strict_disable_shell: false,
+        default_system_prompt: Some(CODING_SANDBOX_SYSTEM_PROMPT),
+        check_git_hygiene: true,
+    },
 ];
 
 pub fn scenario_preset(name: &str) -> Result<&'static ScenarioPreset, String> {
+    let name = match name {
+        "coding_sandbox" | "swe-bench" | "swe_bench" => "coding-sandbox",
+        _ => name,
+    };
     PRESETS
         .iter()
         .find(|p| p.name == name)
@@ -136,6 +196,16 @@ impl TurnConfig {
         self.fold.max_bytes = preset.fold_max_bytes;
         self.fold.max_lines = preset.fold_max_lines;
         self.context_token_budget = Some(preset.context_token_budget);
+        self.guard.inspection_loop_threshold = preset.inspection_loop_threshold;
+        self.generation.max_output_tokens = preset.max_output_tokens;
+        self.compaction = preset.compaction_low_watermark_tokens.map(|low| {
+            ContextBudgetConfig::from_input_limit(preset.context_token_budget)
+                .with_watermarks(preset.context_token_budget, low)
+        });
+        if self.system_prompt.is_none() {
+            self.system_prompt = preset.default_system_prompt.map(str::to_owned);
+        }
+        self.handover_hygiene.check_git_hygiene = preset.check_git_hygiene;
         Ok(())
     }
 

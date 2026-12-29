@@ -253,7 +253,7 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
             resolve_preset("nonexistent-preset")
 
     def test_cluster_profiles_and_policy_fallback(self) -> None:
-        self.assertEqual(len(BUILTIN_PRESETS), 6)
+        self.assertEqual(len(BUILTIN_PRESETS), 7)
         for name in ("k8s-triage", "gpu-doctor", "airgap-diag"):
             preset = resolve_preset(name.replace("-", "_"))
             self.assertEqual(preset, resolve_preset(name))
@@ -305,6 +305,24 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
             client.create_session(allowed_namespaces=[], extra_flag=True)
             self.assertEqual(request.call_args.kwargs["payload"],
                              {"allowed_namespaces": [], "extra_flag": True})
+
+    def test_coding_generation_options_reach_session_and_turn(self) -> None:
+        client = OpenHarnessClient("http://127.0.0.1")
+        for name in ("coding_sandbox", "swe-bench", "swe_bench"):
+            self.assertEqual(resolve_preset(name), BUILTIN_PRESETS["coding-sandbox"])
+        with patch.object(client, "_request_json") as request, patch.object(
+            client, "stream_events", return_value=iter(())
+        ):
+            request.side_effect = [{"session_id": "s"}, {"turn_id": "t"}, {"status": "completed"}]
+            client.run_with_approval("fix", preset="swe-bench", thinking=False,
+                                     reasoning_effort="high", temperature=0, max_tokens=4096)
+            for call in request.call_args_list[:2]:
+                body = call.kwargs["payload"]
+                self.assertEqual(body["preset"], "coding-sandbox")
+                self.assertIs(body["thinking"], False)
+                self.assertEqual(body["reasoning_effort"], "high")
+                self.assertEqual(body["temperature"], 0)
+                self.assertEqual(body["max_output_tokens"], 4096)
 
     def test_sse_parser_handles_pings_and_frames(self) -> None:
         raw_stream = [

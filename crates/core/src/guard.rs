@@ -354,6 +354,8 @@ impl Default for ExecutionGuardConfig {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct GuardMetricsSnapshot {
+    #[serde(default)]
+    pub budget_exhausted: bool,
     pub complexity: TaskComplexity,
     pub max_steps: u64,
     pub explicit_max_steps: bool,
@@ -371,6 +373,7 @@ pub struct ExecutionGuard {
     pub command_policy: Option<CommandPolicy>,
     config: ExecutionGuardConfig,
     budget: StepBudget,
+    budget_exhausted: bool,
     permissions: PermissionManager,
     tool_call_count: u64,
     patch_seen: bool,
@@ -396,6 +399,7 @@ impl ExecutionGuard {
         Self {
             config,
             budget,
+            budget_exhausted: false,
             permissions,
             command_policy: None,
             tool_call_count: 0,
@@ -448,6 +452,7 @@ impl ExecutionGuard {
     #[must_use]
     pub fn metrics(&self) -> GuardMetricsSnapshot {
         GuardMetricsSnapshot {
+            budget_exhausted: self.budget_exhausted,
             complexity: self.budget.complexity,
             max_steps: self.budget.max_steps,
             explicit_max_steps: self.budget.explicit_override,
@@ -794,6 +799,87 @@ impl ExecutionGuard {
         let result = self.inspect_closeout(workspace);
         self.closeout_status = result.status;
         result
+    }
+
+    pub fn mark_budget_exhausted(&mut self) {
+        self.budget_exhausted = true;
+    }
+
+    fn record_warning(
+        &mut self,
+        code: &str,
+        message: &str,
+        steering: Option<&str>,
+        metrics: BTreeMap<String, Value>,
+    ) -> GuardWarning {
+        let warning = GuardWarning {
+            code: code.into(),
+            severity: "warning".into(),
+            message: message.into(),
+            steering_prompt: steering.map(str::to_owned),
+            metrics,
+        };
+        self.warnings.push(warning.clone());
+        warning
+    }
+
+    pub fn record_output_truncated_warning(
+        &mut self,
+        step: u64,
+        reason: &str,
+        consecutive: u8,
+        errors: usize,
+    ) -> GuardWarning {
+        self.record_warning(
+            "output_truncated",
+            "Provider output or tool arguments were incomplete. No tools ran.",
+            Some(concat!(
+                "[OUTPUT TRUNCATED] Your previous output hit the max_tokens limit ",
+                "(finish_reason=length) or contained incomplete tool arguments. ",
+                "Do not emit a huge single edit or long code block. Split your change into smaller ",
+                "incremental edits (one function or hunk at a time), keep reasoning concise, and verify."
+            )),
+            BTreeMap::from([
+                ("step_index".into(), json!(step)),
+                ("finish_reason".into(), json!(reason)),
+                ("consecutive_truncations".into(), json!(consecutive)),
+                ("tool_call_errors".into(), json!(errors)),
+            ]),
+        )
+    }
+
+    pub fn record_ignored_tool_calls(&mut self, step: u64, count: usize) -> GuardWarning {
+        self.record_warning(
+            "final_step_tool_calls_ignored",
+            "Ignored tool calls on the text-only final step.",
+            None,
+            BTreeMap::from([
+                ("step_index".into(), json!(step)),
+                ("ignored_tool_calls".into(), json!(count)),
+            ]),
+        )
+    }
+
+    pub fn record_handover_hygiene_warning(
+        &mut self,
+        step: u64,
+        temp: &[String],
+        tests: &[String],
+    ) -> GuardWarning {
+        self.record_warning(
+            "handover_hygiene_warning",
+            "Check temporary files and unrelated test changes before handover.",
+            Some(concat!(
+                "[HANDOVER HYGIENE CHECK] Review git status --short and git diff --stat. ",
+                "Clean up your temporary files and restore only your own unrequested test changes. ",
+                "Preserve pre-existing user changes, then summarize."
+            )),
+            BTreeMap::from([
+                ("step_index".into(), json!(step)),
+                ("untracked_temp_files".into(), json!(temp)),
+                ("modified_test_files".into(), json!(tests)),
+            ]),
+        )
     }
 
     pub fn record_closeout_incomplete_warning(

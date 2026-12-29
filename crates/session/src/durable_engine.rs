@@ -629,16 +629,32 @@ impl DurableExecutionStore {
         stop: Option<TurnStopReason>,
     ) -> SessionResult<DurableExecutionRecord> {
         use TurnStopReason as Stop;
-        let (status, phase) = match stop {
-            None => (ExecutionStatus::Running, ExecutionPhase::Tool),
-            Some(Stop::AwaitingApproval) => (ExecutionStatus::Waiting, ExecutionPhase::Approval),
-            Some(Stop::Completed) => (ExecutionStatus::Completed, ExecutionPhase::Finalize),
-            Some(Stop::StepBudgetExhausted | Stop::CloseoutArtifactsMissing) => {
-                (ExecutionStatus::Incomplete, ExecutionPhase::Finalize)
-            }
-            Some(Stop::Cancelled) => (ExecutionStatus::Cancelled, ExecutionPhase::Finalize),
-            Some(Stop::Failed) => (ExecutionStatus::Failed, ExecutionPhase::Finalize),
-            Some(Stop::Interrupted) => (ExecutionStatus::Interrupted, ExecutionPhase::Finalize),
+        let status = match stop {
+            None => ExecutionStatus::Running,
+            Some(Stop::AwaitingApproval) => ExecutionStatus::Waiting,
+            Some(Stop::Completed) => ExecutionStatus::Completed,
+            Some(
+                Stop::StepBudgetExhausted | Stop::CloseoutArtifactsMissing | Stop::OutputTruncated,
+            ) => ExecutionStatus::Incomplete,
+            Some(Stop::Cancelled) => ExecutionStatus::Cancelled,
+            Some(Stop::Failed) => ExecutionStatus::Failed,
+            Some(Stop::Interrupted) => ExecutionStatus::Interrupted,
+        };
+        self.transition_turn_outcome_fenced(lease, turn_id, status, stop)
+    }
+
+    /// A budget-limited text closeout may complete successfully.
+    pub fn transition_turn_outcome_fenced(
+        &self,
+        lease: &SessionLease,
+        turn_id: &str,
+        status: ExecutionStatus,
+        stop: Option<TurnStopReason>,
+    ) -> SessionResult<DurableExecutionRecord> {
+        let phase = match stop {
+            None => ExecutionPhase::Tool,
+            Some(TurnStopReason::AwaitingApproval) => ExecutionPhase::Approval,
+            Some(_) => ExecutionPhase::Finalize,
         };
         self.lease_manager().fenced_write(lease, |_| {
             self.transition_with_stop(&lease.session_id, turn_id, status, phase, None, stop)
@@ -677,6 +693,11 @@ impl DurableExecutionStore {
         }
         record.status = next;
         record.stop_reason = stop_reason;
+        if stop_reason == Some(TurnStopReason::StepBudgetExhausted) {
+            record
+                .metadata
+                .insert("guard_metrics".into(), json!({"budget_exhausted": true}));
+        }
         record.phase = phase;
         record.reason = reason.map(ToString::to_string);
         if next.is_terminal() {

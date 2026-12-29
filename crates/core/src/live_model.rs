@@ -1,5 +1,5 @@
-use crate::runtime::ModelDriver;
-use openharness_protocol::{ChatMessage, ToolSchema, Usage};
+use crate::runtime::{GenerationConfig, ModelDriver};
+use openharness_protocol::{ChatMessage, ToolCallPolicy, ToolSchema, Usage};
 use openharness_provider::{
     FailoverChain, NormalizedUsage, ProviderExecutionMetadata, ProviderRequestConfig,
     ProviderStepResponse, RetryPolicy,
@@ -79,6 +79,7 @@ pub fn apply_endpoint(
 
 pub struct HttpModelDriver {
     pub config: ProviderRequestConfig,
+    generation: GenerationConfig,
     fallbacks: Vec<FallbackModel>,
     last: Option<ProviderExecutionMetadata>,
 }
@@ -88,6 +89,7 @@ impl HttpModelDriver {
     pub fn new(config: ProviderRequestConfig) -> Self {
         Self {
             config,
+            generation: GenerationConfig::default(),
             fallbacks: Vec::new(),
             last: None,
         }
@@ -107,14 +109,40 @@ impl ModelDriver for HttpModelDriver {
         messages: &[ChatMessage],
         tools: &[ToolSchema],
     ) -> Result<ProviderStepResponse, String> {
+        self.step_with_policy(system_prompt, messages, tools, &ToolCallPolicy::default())
+    }
+
+    fn configure_generation(&mut self, generation: &GenerationConfig) {
+        self.generation.clone_from(generation);
+    }
+
+    fn step_with_policy(
+        &mut self,
+        system_prompt: Option<&str>,
+        messages: &[ChatMessage],
+        tools: &[ToolSchema],
+        policy: &ToolCallPolicy,
+    ) -> Result<ProviderStepResponse, String> {
         self.last = None;
+        let mut config = self.config.clone();
+        config.thinking = self.generation.thinking.clone().or(config.thinking);
+        config.reasoning_effort = self
+            .generation
+            .reasoning_effort
+            .clone()
+            .or(config.reasoning_effort);
+        config.temperature = self.generation.temperature.or(config.temperature);
+        config.max_output_tokens = self
+            .generation
+            .max_output_tokens
+            .or(config.max_output_tokens);
         let mut chain =
-            FailoverChain::new(self.config.clone()).with_retry_policy(RetryPolicy::default());
+            FailoverChain::new(config.clone()).with_retry_policy(RetryPolicy::default());
         for fallback in &self.fallbacks {
-            chain = chain.with_fallback(fallback.resolve(&self.config));
+            chain = chain.with_fallback(fallback.resolve(&config));
         }
         let result = chain
-            .execute(system_prompt, messages, tools)
+            .execute_with_policy(system_prompt, messages, tools, policy)
             .map_err(|err| err.to_string())?;
         self.last = Some(result.metadata);
         Ok(result.response)

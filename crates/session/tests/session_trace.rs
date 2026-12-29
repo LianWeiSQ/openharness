@@ -1501,3 +1501,59 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     fs::create_dir_all(&path).expect("temp dir is created");
     path
 }
+
+#[test]
+fn r9_v2_replay_preserves_provider_order_and_reasoning_metadata() {
+    let root = unique_temp_dir("parallel-v2");
+    let store = FileSessionStore::new(root.join("sessions"));
+    let mut session = Session::new("parallel", root.join("workspace"));
+    store
+        .start_run(
+            &mut session,
+            StartRunOptions {
+                run_id: "batch".into(),
+                trace_id: "trace".into(),
+                agent_name: "agent".into(),
+                model_id: None,
+                provider_id: None,
+                permission: "FULL".into(),
+                max_steps: 3,
+                started_at_ms: None,
+            },
+        )
+        .expect("start");
+    let ids = ["call_z", "call_a", "call_m"];
+    let mut assistant = ChatMessage::new(Role::Assistant, "reading");
+    assistant.metadata.insert(
+        "tool_calls".into(),
+        json!(ids.map(|id| json!({"call_id":id,"name":"read","input":{}}))),
+    );
+    assistant
+        .metadata
+        .insert("reasoning_content".into(), json!("internal plan"));
+    session.add(assistant.clone());
+    store
+        .append_message(&session, &assistant, "batch", 0)
+        .expect("append");
+    for (i, id) in ids.iter().enumerate() {
+        let mut result = ChatMessage::new(Role::Tool, *id);
+        result.name = Some("read".into());
+        result.tool_call_id = Some((*id).into());
+        session.add(result.clone());
+        store
+            .append_message(&session, &result, "batch", 1 + i as u64)
+            .expect("result");
+    }
+    let loaded = store.load_session("parallel").expect("v2 replay");
+    let assistant = &loaded.messages[0];
+    assert_eq!(assistant.content, "reading");
+    assert_eq!(assistant.metadata["reasoning_content"], "internal plan");
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(assistant.metadata["tool_calls"][index]["call_id"], *id);
+        assert_eq!(
+            loaded.messages[index + 1].tool_call_id.as_deref(),
+            Some(*id)
+        );
+    }
+    fs::remove_dir_all(root).expect("clean up");
+}

@@ -1,0 +1,3 @@
+Work inside the isolated coding workspace. Gather context with parallel read-only calls where possible. Make small, focused incremental edits, one function or hunk at a time. Use timeout_sec for bash commands. Verify the fix with focused tests such as pytest -k 'pattern'.
+
+Keep reproduction and debug scripts in $TMPDIR or /tmp, or use python -c or a heredoc. Unless asked to add or change tests, restore your own temporary changes to test files. Preserve pre-existing user changes. Before answering, check git status --short and git diff --stat. Leave only the requested changes and report what you verified.

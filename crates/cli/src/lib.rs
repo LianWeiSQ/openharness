@@ -102,13 +102,17 @@ fn serve_help() -> String {
 Options:\n  \
   --provider <name>       Provider id\n  \
   --model <id>            Default model identifier\n  \
+  --thinking <mode>       enabled | disabled | auto | JSON object\n  \
+  --reasoning-effort <n>  low | medium | high\n  \
+  --temperature <n>       Sampling temperature (0 to 2)\n  \
+  --max-tokens <n>        Output token limit (alias --max-output-tokens)\n  \
   --base-url <url>        Override provider base URL\n  \
   --wire-api <mode>       chat_completions | responses\n  \
   --host <addr>           Bind address (default: 127.0.0.1)\n  \
   --port <port>           Bind port (default: 8787)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
-  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag\n  \
+  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --bundle <dir>          Verify and load a cluster asset bundle\n  \
@@ -132,7 +136,7 @@ fn run_help() -> String {
 Options:\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
-  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag\n  \
+  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --bundle <dir>          Verify and load a cluster asset bundle\n  \
@@ -148,6 +152,10 @@ Options:\n  \
   --session <id>          Resume or target a specific session ID\n  \
   --provider <name>       Provider id (openai, anthropic, gemini, ...)\n  \
   --model <id>            Model identifier\n  \
+  --thinking <mode>       enabled | disabled | auto | JSON object\n  \
+  --reasoning-effort <n>  low | medium | high\n  \
+  --temperature <n>       Sampling temperature (0 to 2)\n  \
+  --max-tokens <n>        Output token limit (alias --max-output-tokens)\n  \
   --base-url <url>        Override provider base URL\n  \
   --wire-api <mode>       chat_completions | responses (default: chat_completions)\n  \
   --complexity <tier>     quick | inspection | engineering | multi_file | benchmark\n  \
@@ -264,7 +272,7 @@ fn cmd_run(args: &[String]) -> CliOutput {
         Ok(settings) => settings,
         Err(e) => return CliOutput::err(2, format!("{e}\n")),
     };
-    let provider_cfg = settings.provider;
+    let mut provider_cfg = settings.provider;
     let complexity = match flag_value(args, "--complexity") {
         Some(raw) => match TaskComplexity::parse(&raw) {
             Some(tier) => Some(tier),
@@ -340,7 +348,8 @@ fn cmd_run(args: &[String]) -> CliOutput {
         required_files,
         required_commands: repeated_flag_values(args, "--require-cmd"),
     };
-    turn_cfg.context_token_budget = settings.context_budget.or(turn_cfg.context_token_budget);
+    turn_cfg.set_context_budget(settings.context_budget, None, None);
+    turn_cfg.sync_generation(&mut provider_cfg);
     turn_cfg.mcp = settings.mcp;
     turn_cfg.experience = settings.experience;
     turn_cfg.experience_store = settings.experience_store;
@@ -737,6 +746,11 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
             "run" | "serve",
             "--provider"
             | "--model"
+            | "--thinking"
+            | "--reasoning-effort"
+            | "--temperature"
+            | "--max-tokens"
+            | "--max-output-tokens"
             | "--base-url"
             | "--wire-api"
             | "--context-budget"
@@ -778,6 +792,20 @@ fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
             .filter(|v| !v.trim().is_empty() && (inline.is_some() || !v.starts_with('-')))
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag {
+            "--thinking" => {
+                config::parse_thinking(value)?;
+            }
+            "--reasoning-effort" => config::check_generation(Some(value), None, None)?,
+            "--temperature" => config::check_generation(
+                None,
+                Some(value.parse().map_err(|_| "invalid --temperature")?),
+                None,
+            )?,
+            "--max-tokens" | "--max-output-tokens" => config::check_generation(
+                None,
+                None,
+                Some(value.parse().map_err(|_| "invalid --max-tokens")?),
+            )?,
             "--format" if !matches!(value, "text" | "json") => {
                 return Err("invalid --format (expected text or json)".into());
             }

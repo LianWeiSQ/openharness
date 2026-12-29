@@ -1414,8 +1414,16 @@ impl TodoItem {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BareTimeoutPolicy {
+    #[default]
+    LegacyMilliseconds,
+    AutoSecondsWhenSmall,
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolContext {
+    pub bare_timeout_policy: BareTimeoutPolicy,
     pub command_policy: Option<CommandPolicy>,
     pub approved_cluster_exec_call_ids: BTreeSet<String>,
     pub session_id: String,
@@ -1444,6 +1452,7 @@ impl ToolContext {
         let root = root_path(&session_root.into());
         Self {
             command_policy: None,
+            bare_timeout_policy: BareTimeoutPolicy::LegacyMilliseconds,
             approved_cluster_exec_call_ids: BTreeSet::new(),
             session_id: String::new(),
             session_root: root.clone(),
@@ -3208,10 +3217,16 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     registry.register(ToolDefinition {
         id: "bash".to_string(),
         description: "Run a shell command in the workspace.".to_string(),
-        parameter_schema: schema(
-            &["command"],
-            &["command", "timeout", "workdir", "description"],
-        ),
+        parameter_schema: json!({
+            "type": "object", "required": ["command"],
+            "properties": {
+                "command": {"type":"string","description":"Shell command to execute inside the workspace."},
+                "timeout_sec": {"type":"integer","description":"Timeout in SECONDS (default 120, range 1..=600). Prefer this over timeout_ms."},
+                "timeout_ms": {"type":"integer","description":"Timeout in MILLISECONDS (default 120000, range 500..=600000). Use timeout_sec unless millisecond precision is needed."},
+                "workdir": {"type":"string","description":"Relative working directory inside the workspace."},
+                "description": {"type":"string","description":"Short summary of what this command checks or runs."}
+            }
+        }),
         dangerous: true,
         group: "shell".to_string(),
         execution_scope: ToolExecutionScope::Workspace,
@@ -3884,6 +3899,51 @@ fn cluster_exec_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<Tool
     Ok(out)
 }
 
+const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
+const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
+const MIN_AGENT_TIMEOUT_MS: u64 = 500;
+
+fn resolve_bash_timeout_ms(
+    input: &Value,
+    policy: BareTimeoutPolicy,
+) -> ToolExecResult<(u64, &'static str)> {
+    if let Some(value) = input
+        .get("timeout_sec")
+        .or_else(|| input.get("timeout_seconds"))
+    {
+        let sec = value
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| {
+                ToolExecError::plain("timeout_sec must be a positive number of seconds")
+            })?;
+        return Ok((
+            ((sec * 1000.0).round() as u64).clamp(1_000, MAX_BASH_TIMEOUT_MS),
+            "timeout_sec",
+        ));
+    }
+    let agent = policy == BareTimeoutPolicy::AutoSecondsWhenSmall;
+    for key in ["timeout_ms", "timeout"] {
+        if let Some(value) = input.get(key) {
+            let ms = value
+                .as_u64()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| ToolExecError::plain(format!("{key} must be a positive integer")))?;
+            if agent && key == "timeout" && ms <= 600 {
+                return Ok((ms * 1000, "timeout_inferred_seconds"));
+            }
+            if agent && ms < MIN_AGENT_TIMEOUT_MS {
+                return Err(ToolExecError::plain(format!(
+                    "timeout_ms={ms} is below the {MIN_AGENT_TIMEOUT_MS}ms minimum. If you meant {ms} seconds, pass timeout_sec={ms} or timeout_ms={}",
+                    ms * 1000
+                )));
+            }
+            return Ok((ms.min(MAX_BASH_TIMEOUT_MS), "timeout_ms"));
+        }
+    }
+    Ok((DEFAULT_BASH_TIMEOUT_MS, "default"))
+}
+
 fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     if ctx
         .command_policy
@@ -3893,7 +3953,7 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
         return Err(ToolExecError::policy("shell_disabled_by_command_policy"));
     }
     let command = string_arg(&input, "command")?;
-    let timeout = u64_arg(&input, "timeout", 120_000)?;
+    let (timeout, source) = resolve_bash_timeout_ms(&input, ctx.bare_timeout_policy)?;
     let workdir = optional_string_arg(&input, "workdir")?;
     let description = optional_string_arg(&input, "description")?.unwrap_or_default();
     if !benchmark_mode_allows_shell_command(ctx)
@@ -3906,7 +3966,12 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let runtime = LocalWorkspaceRuntime::new(&ctx.session_root)
         .with_boundary_config(ctx.boundary_config.clone())
         .with_env_policy(ctx.subprocess_env_policy.clone());
-    let command_result = runtime.run_command_detailed(&command, workdir.as_deref(), timeout)?;
+    let command_result = runtime
+        .run_command_detailed(&command, workdir.as_deref(), timeout)
+        .map_err(|mut err| {
+            err.metadata.insert("timeout_source".into(), json!(source));
+            err
+        })?;
     let combined = format!("{}{}", command_result.stdout, command_result.stderr)
         .trim()
         .to_string();
@@ -3920,6 +3985,10 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     };
     let title = display_path(&ctx.session_root, Path::new(&command_result.cwd));
     let mut output = ToolOutput::new(title, output_text);
+    output.metadata.insert("timeout_ms".into(), json!(timeout));
+    output
+        .metadata
+        .insert("timeout_source".into(), json!(source));
     output
         .metadata
         .insert("returncode".to_string(), json!(command_result.returncode));

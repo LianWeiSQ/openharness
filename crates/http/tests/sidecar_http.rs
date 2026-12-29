@@ -573,10 +573,14 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     );
     let presets = get_json(&addr, "/v1/presets");
     let presets = presets["presets"].as_array().expect("list");
-    assert_eq!(presets.len(), 6);
-    for (index, preset) in presets.iter().enumerate() {
-        assert_eq!(preset["strict_disable_shell"], index >= 3);
-        if index >= 3 {
+    assert_eq!(presets.len(), 7);
+    for preset in presets {
+        let cluster = matches!(
+            preset["name"].as_str(),
+            Some("k8s-triage" | "gpu-doctor" | "airgap-diag")
+        );
+        assert_eq!(preset["strict_disable_shell"], cluster);
+        if cluster {
             assert_eq!(preset["command_policy_profile"], preset["name"]);
         } else {
             assert!(preset["command_policy_profile"].is_null());
@@ -1813,6 +1817,8 @@ fn rt14_host_and_session_locks_only_accept_narrower_overrides() {
         json!({"command_policy_profile":"none"}),
         json!({"preset":"guarded-fix"}),
         json!({"preset":"airgap-diag"}),
+        json!({"preset":"coding-sandbox"}),
+        json!({"preset":"swe_bench"}),
         json!({"preset":null}),
         json!({"allowed_namespaces":["prod-app","kube-system"]}),
         json!({"allowed_namespaces":null}),
@@ -2041,4 +2047,330 @@ fn rt14_rt18_full_still_blocks_shell_and_pauses_remediation() {
     }
     mock.join().expect("mock");
     drop(handle);
+}
+
+fn captured_turns(
+    responses: Vec<Value>,
+    mut options: Value,
+    turns: Vec<Value>,
+) -> (Vec<Value>, Vec<Value>, Value, Vec<String>) {
+    let root = temp_dir("wire");
+    let expected_requests = responses.len();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, mock) = spawn_validating_mock(
+        responses.into_iter().map(|r| (200, r)).collect(),
+        move |_, request| {
+            tx.send(request.clone()).expect("capture");
+            true
+        },
+    );
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    options["base_url"] = json!(url);
+    options["provider"] = json!("openai");
+    options["session_id"] = json!("test");
+    post(&addr, "/v1/sessions", options, 201);
+    let mut results = Vec::new();
+    let mut events = Vec::new();
+    for mut turn in turns {
+        turn["async"] = json!(false);
+        let result = post(&addr, "/v1/sessions/test/turns", turn, 200);
+        let id = result["turn_id"].as_str().expect("turn");
+        events.push(assert_terminal_views(
+            &addr,
+            id,
+            result["status"].as_str().expect("status"),
+            result["stop_reason"].as_str().expect("reason"),
+        ));
+        results.push(result);
+    }
+    let ledger = get_json(&addr, "/v1/sessions/test");
+    let requests = rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(requests.len(), expected_requests, "turns: {results:?}");
+    assert_eq!(
+        requests.len() as u64,
+        results
+            .iter()
+            .map(|r| r["steps"].as_u64().expect("steps"))
+            .sum::<u64>()
+    );
+    mock.join().expect("mock");
+    drop(handle);
+    fs::remove_dir_all(root).expect("clean up");
+    (results, requests, ledger, events)
+}
+
+#[test]
+fn r2_sanitized_reasoning_survives_steering_and_wal_but_not_a_new_turn() {
+    let secret = ["sk", "proj", "Secret1234567890abcdef"].join("-");
+    let mut first = calls(vec![tool("inspect", "ls", json!({}))]);
+    first["choices"][0]["message"]["reasoning_content"] = json!(format!("plan with {secret}"));
+    first["usage"] =
+        json!({"completion_tokens":45,"completion_tokens_details":{"reasoning_tokens":42}});
+    let mut second = answer("done");
+    second["usage"] =
+        json!({"completion_tokens":12,"completion_tokens_details":{"reasoning_tokens":8}});
+    let (turns, requests, ledger, events) = captured_turns(
+        vec![first, second, answer("next")],
+        json!({"preset":"repo-doctor","max_steps":4,"thinking":true,"temperature":0.0,"max_tokens":4096,"reasoning_effort":"high"}),
+        vec![
+            json!({"prompt":"inspect"}),
+            json!({"prompt":"next","thinking":"auto","max_output_tokens":800,"temperature":0.5}),
+        ],
+    );
+    assert_eq!(turns[0]["usage"]["reasoning_tokens"], 50);
+    assert_eq!(turns[0]["answer"], "done");
+    assert_eq!(turns[0]["kernel_protection"]["redacted_secrets_count"], 1);
+    let same = requests[1]["messages"].as_array().expect("messages");
+    assert!(
+        same.last().expect("steering")["content"]
+            .as_str()
+            .expect("text")
+            .contains("[STEP BUDGET WARNING]")
+    );
+    let assistant = same
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant");
+    assert_eq!(
+        assistant["reasoning_content"],
+        "plan with [REDACTED:API_KEY]"
+    );
+    assert!(assistant["content"].is_null());
+    let history = requests[2]["messages"].as_array().expect("history");
+    assert!(history.iter().any(|m| m["role"] == "assistant"));
+    assert!(history.iter().all(|m| m.get("reasoning_content").is_none()));
+    assert_eq!(requests[1]["thinking"]["type"], "enabled");
+    assert_eq!(requests[1]["max_tokens"], 4096);
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert!(requests[2].get("thinking").is_none());
+    assert_eq!(requests[2]["max_tokens"], 800);
+    assert_eq!(requests[2]["temperature"], 0.5);
+    assert!(ledger["messages"].as_array().expect("ledger").iter().any(
+        |m| m["metadata"]["reasoning_content"] == "plan with [REDACTED:API_KEY]"
+            && m["content"] == ""
+    ));
+    assert!(
+        !json!([turns, requests, ledger, events])
+            .to_string()
+            .contains(&secret)
+    );
+}
+
+#[test]
+fn r3_truncation_discards_whole_batch_and_can_recover() {
+    for reason in ["length", "tool_calls"] {
+        let mut partial = calls(vec![
+            tool("valid", "ls", json!({})),
+            tool("partial", "read", json!({})),
+        ]);
+        partial["choices"][0]["finish_reason"] = json!(reason);
+        partial["choices"][0]["message"]["reasoning"] = json!("partial plan");
+        partial["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"] = json!("{");
+        let (turns, requests, ledger, events) = captured_turns(
+            vec![partial, answer("recovered")],
+            json!({"max_steps":4}),
+            vec![json!({"prompt":"recover"})],
+        );
+        assert_eq!(turns[0]["tool_calls"], 0);
+        assert_eq!(
+            ledger["messages"][1]["metadata"]["reasoning_content"],
+            "partial plan"
+        );
+        assert_eq!(ledger["messages"][1]["content"], "");
+        assert_eq!(turns[0]["status"], "completed");
+        assert_eq!(turns[0]["stop_reason"], "completed");
+        assert!(events[0].contains("guard/warning") && events[0].contains("output_truncated"));
+        assert!(
+            requests[1]["messages"]
+                .to_string()
+                .contains("[OUTPUT TRUNCATED]")
+        );
+        assert!(
+            ledger["messages"]
+                .as_array()
+                .expect("ledger")
+                .iter()
+                .all(|m| m["metadata"].get("tool_calls").is_none())
+        );
+    }
+}
+
+#[test]
+fn r3_unrecoverable_length_is_incomplete_in_every_view() {
+    let mut partial = answer("partial");
+    partial["choices"][0]["finish_reason"] = json!("length");
+    for (budget, expected) in [(8, 3), (1, 1)] {
+        let (turns, _, _, events) = captured_turns(
+            vec![partial.clone(); expected],
+            json!({"max_steps":budget}),
+            vec![json!({"prompt":"go"})],
+        );
+        assert_eq!(turns[0]["steps"], expected);
+        assert_eq!(turns[0]["status"], "incomplete");
+        assert_eq!(turns[0]["stop_reason"], "output_truncated");
+        assert!(events[0].contains("event: turn/completed"));
+    }
+}
+
+#[test]
+fn r4_final_step_keeps_tools_and_reports_budget_without_executing_calls() {
+    for ignored in [false, true] {
+        let inspect = |id| calls(vec![tool(id, "ls", json!({}))]);
+        let last = if ignored {
+            inspect("ignored")
+        } else {
+            answer("summary")
+        };
+        let (turns, requests, ledger, events) = captured_turns(
+            vec![inspect("first"), inspect("second"), last],
+            json!({"max_steps":3,"preset":"repo-doctor"}),
+            vec![json!({"prompt":"inspect"})],
+        );
+        assert_eq!(requests.len(), 3);
+        let names: Vec<_> = requests[0]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|t| t["function"]["name"].as_str().expect("name"))
+            .collect();
+        assert!(!names.is_empty() && names.is_sorted());
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                serde_json::to_vec(&request["tools"]).expect("tools"),
+                serde_json::to_vec(&requests[0]["tools"]).expect("tools")
+            );
+            assert_eq!(
+                request["tool_choice"],
+                if index == 2 { "none" } else { "auto" }
+            );
+        }
+        assert_eq!(turns[0]["tool_calls"], 2);
+        assert_eq!(
+            turns[0]["status"],
+            if ignored { "incomplete" } else { "completed" }
+        );
+        assert_eq!(turns[0]["stop_reason"], "step_budget_exhausted");
+        assert_eq!(turns[0]["guard_metrics"]["budget_exhausted"], true);
+        let id = turns[0]["turn_id"].as_str().expect("id");
+        assert_eq!(
+            ledger["executions"][id]["metadata"]["guard_metrics"]["budget_exhausted"],
+            true
+        );
+        assert!(events[0].contains("\"budget_exhausted\":true"));
+        assert_eq!(events[0].contains("final_step_tool_calls_ignored"), ignored);
+        assert!(!ledger["messages"].to_string().contains("ignored"));
+    }
+}
+
+#[test]
+fn coding_budget_overrides_compact_to_five_eighths_on_the_wire() {
+    let explicit_defaults = json!({
+        "preset": "coding-sandbox",
+        "compaction_high_watermark_tokens": 128_000,
+        "compaction_low_watermark_tokens": 80_000,
+    });
+    for (session, last_turn, high) in [
+        (
+            json!({"preset":"coding-sandbox","compaction_high_watermark_tokens":64000}),
+            json!({"prompt":"finish"}),
+            64_000_usize,
+        ),
+        (
+            json!({"preset":"coding-sandbox"}),
+            json!({"prompt":"finish","context_token_budget":32000}),
+            32_000,
+        ),
+        (
+            explicit_defaults.clone(),
+            json!({"prompt":"finish","compaction_high_watermark_tokens":64000}),
+            64_000,
+        ),
+        (
+            explicit_defaults,
+            json!({"prompt":"finish","context_budget":32000}),
+            32_000,
+        ),
+    ] {
+        // At four ASCII letters per token, the two latest replies fit under
+        // high but only the latest fits under low, including tool overhead.
+        let latest = "c".repeat(high * 2);
+        let (turns, requests, _, events) = captured_turns(
+            vec![
+                answer(&"a".repeat(high * 2)),
+                answer(&"b".repeat(high)),
+                answer(&latest),
+                answer("done"),
+            ],
+            session,
+            vec![
+                json!({"prompt":"first"}),
+                json!({"prompt":"second"}),
+                json!({"prompt":"third"}),
+                last_turn,
+            ],
+        );
+        assert_eq!(turns[3]["status"], "completed");
+        let projection = events[3]
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).expect("event"))
+            .find(|event| event["method"] == "context/compacted")
+            .expect("crossed high watermark");
+        let tokens = projection["params"]["projected_tokens"]
+            .as_u64()
+            .expect("tokens");
+        assert!(
+            tokens <= (high * 5 / 8) as u64,
+            "projected {tokens} at high {high}"
+        );
+        let messages = requests[3]["messages"].as_array().expect("wire");
+        assert!(messages.iter().any(|m| m["content"] == latest));
+    }
+}
+
+#[test]
+fn r8_coding_preset_and_invalid_generation_settings() {
+    let root = temp_dir("coding");
+    let handle = server(&root);
+    let addr = handle.addr().to_string();
+    let coding = &get_json(&addr, "/v1/presets")["presets"][6];
+    for (key, expected) in [
+        ("name", json!("coding-sandbox")),
+        ("max_steps", json!(48)),
+        ("context_token_budget", json!(128000)),
+        ("compaction_low_watermark_tokens", json!(80000)),
+        ("max_output_tokens", json!(16384)),
+        ("inspection_loop_threshold", json!(8)),
+        ("permission_ruleset", json!("full")),
+        ("check_git_hygiene", json!(true)),
+    ] {
+        assert_eq!(coding[key], expected);
+    }
+    for invalid in [
+        json!({"thinking":{"type":123}}),
+        json!({"temperature":2.1}),
+        json!({"max_tokens":0}),
+        json!({"compaction_low_watermark_tokens":101,"compaction_high_watermark_tokens":100}),
+        json!({"preset":"coding-sandbox","compaction_high_watermark_tokens":64000,"compaction_low_watermark_tokens":80000}),
+        json!({"compaction_high_watermark_tokens":0}),
+    ] {
+        post(&addr, "/v1/sessions", invalid, 400);
+    }
+    drop(handle);
+    fs::remove_dir_all(root).expect("clean up");
+    let (turns, requests, _, _) = captured_turns(
+        vec![answer("ok")],
+        json!({"preset":"swe-bench"}),
+        vec![json!({"prompt":"fix"})],
+    );
+    assert_eq!(turns[0]["guard_metrics"]["max_steps"], 48);
+    assert_eq!(requests[0]["max_tokens"], 16384);
+    assert!(requests[0].get("thinking").is_none());
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("prompt")
+            .contains("timeout_sec")
+    );
 }

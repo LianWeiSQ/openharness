@@ -459,3 +459,55 @@ fn finish(reason: &str) -> ProviderStreamEvent {
         usage: Default::default(),
     }
 }
+
+#[test]
+fn r5_text_only_policy_preserves_tool_declarations() {
+    use openharness_provider::{
+        AnthropicLanguageModelConfig, OpenAiLanguageModelConfig,
+        build_anthropic_payload_with_policy,
+    };
+    let tools = [tool("read", false, true), tool("ls", false, true)];
+    let policy = ToolCallPolicy {
+        choice: ToolChoice::None,
+        parallel: None,
+    };
+    let anthropic = |p: &ToolCallPolicy| {
+        build_anthropic_payload_with_policy(
+            &AnthropicLanguageModelConfig::new("", "mock"),
+            None,
+            &[],
+            &tools,
+            None,
+            None,
+            None,
+            p,
+        )
+    };
+    let gemini = |p: &ToolCallPolicy| build_gemini_payload(None, &[], &tools, None, p);
+    let responses = |p: &ToolCallPolicy| {
+        build_openai_responses_payload_with_policy(
+            &OpenAiLanguageModelConfig::new("", "mock"),
+            None,
+            &[],
+            &tools,
+            None,
+            None,
+            p,
+        )
+    };
+    let auto = ToolCallPolicy::default();
+    for (regular, final_step) in [
+        (anthropic(&auto), anthropic(&policy)),
+        (gemini(&auto), gemini(&policy)),
+        (responses(&auto), responses(&policy)),
+    ] {
+        assert!(!regular["tools"].as_array().expect("tools").is_empty());
+        assert_eq!(regular["tools"], final_step["tools"]);
+    }
+    assert_eq!(anthropic(&policy)["tool_choice"], json!({"type":"none"}));
+    assert_eq!(
+        gemini(&policy)["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+    assert_eq!(responses(&policy)["tool_choice"], "none");
+}

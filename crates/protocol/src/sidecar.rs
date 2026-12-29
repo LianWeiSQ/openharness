@@ -59,6 +59,7 @@ pub struct ApprovalRequestRecord {
 pub enum TurnStopReason {
     Completed,
     StepBudgetExhausted,
+    OutputTruncated,
     CloseoutArtifactsMissing,
     AwaitingApproval,
     Cancelled,

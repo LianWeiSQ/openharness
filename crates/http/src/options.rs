@@ -7,6 +7,7 @@ use openharness_core::{
     parse_ruleset, scenario_preset,
 };
 use openharness_protocol::{PermissionAction, PermissionManager, permission_rule};
+use openharness_provider::normalize_thinking_option;
 use openharness_session::Session;
 use openharness_tools::{CommandPolicy, PolicyNarrowingOverride};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,15 @@ struct Options {
     fold_max_bytes: Option<usize>,
     fold_max_lines: Option<usize>,
     context_token_budget: Option<u64>,
+    compaction_high_watermark_tokens: Option<u64>,
+    compaction_low_watermark_tokens: Option<u64>,
+    check_git_hygiene: Option<bool>,
+    allow_test_file_edits: Option<bool>,
+    system_prompt: Option<String>,
+    thinking: Option<Value>,
+    reasoning_effort: Option<String>,
+    temperature: Option<f64>,
+    max_output_tokens: Option<u64>,
     model: Option<String>,
     provider: Option<String>,
     base_url: Option<String>,
@@ -53,6 +63,16 @@ impl Options {
     fn parse(body: &Value, inherited: &BTreeMap<String, Value>) -> Result<Self, String> {
         let fields = body.as_object().ok_or("expected a JSON object")?;
         let mut settings = json!(inherited);
+        // Reset dependent session defaults before merging and validating the
+        // turn's explicit fields, regardless of their order in the request.
+        let new_limit =
+            fields.contains_key("context_token_budget") || fields.contains_key("context_budget");
+        if new_limit {
+            settings["compaction_high_watermark_tokens"] = Value::Null;
+        }
+        if new_limit || fields.contains_key("compaction_high_watermark_tokens") {
+            settings["compaction_low_watermark_tokens"] = Value::Null;
+        }
         // Accept only trace correlation fields from arbitrary client metadata.
         for key in ["trace_id", "recalled_experience_ids"] {
             if let Some(value) = body.get("metadata").and_then(|m| m.get(key)) {
@@ -96,11 +116,14 @@ impl Options {
             }
             let key = match k.as_str() {
                 "context_budget" => "context_token_budget",
+                "max_tokens" => "max_output_tokens",
                 "permission" => "permission_ruleset",
                 "fallback_endpoints" | "fallback_model" => "fallback_models",
                 _ => k,
             };
-            settings[key] = if key == "fallback_models" && value.is_string() {
+            settings[key] = if key == "thinking" && value.is_null() {
+                json!("auto")
+            } else if key == "fallback_models" && value.is_string() {
                 json!([value])
             } else {
                 value.clone()
@@ -127,6 +150,28 @@ impl Options {
         }
         if options.context_token_budget == Some(0) || options.max_steps == Some(0) {
             return Err("context_token_budget and max_steps must be positive".into());
+        }
+        if let Some(v) = &options.thinking {
+            normalize_thinking_option(v)?;
+        }
+        if options
+            .temperature
+            .is_some_and(|v| !(0.0..=2.0).contains(&v))
+        {
+            return Err("temperature must be in [0, 2]".into());
+        }
+        if options.max_output_tokens == Some(0) {
+            return Err("max_output_tokens must be positive".into());
+        }
+        let high = options.compaction_high_watermark_tokens;
+        let low = options.compaction_low_watermark_tokens;
+        if high == Some(0)
+            || low == Some(0)
+            || low
+                .zip(high.or(options.context_token_budget))
+                .is_some_and(|(l, h)| l > h)
+        {
+            return Err("watermarks must satisfy 0 < low <= high".into());
         }
         Ok(options)
     }
@@ -339,14 +384,16 @@ pub(super) fn prepare_turn(
     if let Some(v) = options.fold_max_lines {
         turn.fold.max_lines = v;
     }
-    turn.context_token_budget = options
-        .context_token_budget
-        .or(config.context_token_budget)
-        .or(turn.context_token_budget);
-    turn.system_prompt = body
-        .get("system_prompt")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    turn.set_context_budget(
+        options.context_token_budget.or(config.context_token_budget),
+        options.compaction_high_watermark_tokens,
+        options.compaction_low_watermark_tokens,
+    );
+    if let Some(v) = options.check_git_hygiene {
+        turn.handover_hygiene.check_git_hygiene = v;
+    }
+    turn.handover_hygiene.allow_test_file_edits = options.allow_test_file_edits.unwrap_or_default();
+    turn.system_prompt = options.system_prompt.or(turn.system_prompt);
     turn.mcp = config.mcp.clone();
 
     let mut provider = config.provider.clone();
@@ -360,6 +407,13 @@ pub(super) fn prepare_turn(
     if let Some(model) = options.model {
         provider.model = model;
     }
+    if let Some(value) = options.thinking {
+        provider.thinking = normalize_thinking_option(&value)?;
+    }
+    provider.reasoning_effort = options.reasoning_effort.or(provider.reasoning_effort);
+    provider.temperature = options.temperature.or(provider.temperature);
+    provider.max_output_tokens = options.max_output_tokens.or(provider.max_output_tokens);
+    turn.sync_generation(&mut provider);
     turn.model_id = provider.model.clone();
     turn.provider_name = provider.provider.clone();
     let driver = HttpModelDriver::new(provider).with_fallbacks(
