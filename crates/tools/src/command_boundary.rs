@@ -44,101 +44,437 @@ fn operand(boundary: &WorkspaceBoundary, cwd: &Path, word: &str) -> ToolExecResu
     boundary.resolve_file(target).map_err(|e| denied(e.kind))
 }
 
-enum Token {
-    Word(String),
-    Separator,
-    Redirect,
+#[derive(Default)]
+struct SimpleCommand {
+    words: Vec<String>,
+    redirects: Vec<String>,
 }
 
-// Keep quoted/escaped spaces inside filenames and concatenate adjacent pieces
-// of a word. Operators end a word even when there is no intervening space.
-fn tokenize(command: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut chars = command.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && quote != Some('\'') && cfg!(unix) {
-            if let Some(next) = chars.next()
-                && next != '\n'
-            {
-                word.push(next);
-            }
-        } else if quote == Some(ch) {
-            quote = None;
-        } else if quote.is_some() {
-            word.push(ch);
-        } else if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-        } else if ch.is_whitespace() || ";|&()<>".contains(ch) {
-            if !word.is_empty() {
-                tokens.push(Token::Word(std::mem::take(&mut word)));
-            }
-            match ch {
-                ';' | '|' | '&' | '(' | ')' | '\n' => tokens.push(Token::Separator),
-                '<' | '>' => tokens.push(Token::Redirect),
-                _ => {}
-            }
-        } else {
-            word.push(ch);
+enum Destination {
+    Redirect,
+    HereDoc(bool),
+}
+
+#[derive(Default)]
+struct Lexer {
+    commands: Vec<SimpleCommand>,
+    current: SimpleCommand,
+    word: Option<String>,
+    destination: Option<Destination>,
+    heredocs: Vec<(String, bool)>,
+}
+
+impl Lexer {
+    fn finish_word(&mut self) {
+        let Some(word) = self.word.take() else { return };
+        match self.destination.take() {
+            None => self.current.words.push(word),
+            Some(Destination::Redirect) => self.current.redirects.push(word),
+            Some(Destination::HereDoc(strip_tabs)) => self.heredocs.push((word, strip_tabs)),
         }
     }
-    if !word.is_empty() {
-        tokens.push(Token::Word(word));
+
+    fn separator(&mut self) {
+        self.finish_word();
+        self.destination = None;
+        if !self.current.words.is_empty() || !self.current.redirects.is_empty() {
+            self.commands.push(std::mem::take(&mut self.current));
+        }
     }
-    tokens
+
+    // Here-documents follow the entire command line, including any trailing
+    // redirects or pipelines. Multiple bodies arrive in lexical order.
+    fn tokenize(command: &str) -> Vec<SimpleCommand> {
+        let mut lexer = Self::default();
+        let mut chars = command.chars().peekable();
+        let mut quote = None;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && quote != Some('\'') && cfg!(unix) {
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
+                    let word = lexer.word.get_or_insert_default();
+                    if quote == Some('"') && !matches!(next, '"' | '\\' | '$' | '`') {
+                        word.push('\\');
+                    }
+                    word.push(next);
+                }
+            } else if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_some() {
+                lexer.word.get_or_insert_default().push(ch);
+            } else if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+                lexer.word.get_or_insert_default();
+            } else if ch == '#' && lexer.word.is_none() {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+            } else if ch == '\n' {
+                lexer.separator();
+                for (delimiter, strip_tabs) in lexer.heredocs.drain(..) {
+                    while chars.peek().is_some() {
+                        let line: String = chars.by_ref().take_while(|c| *c != '\n').collect();
+                        let line = if strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        };
+                        if line == delimiter {
+                            break;
+                        }
+                    }
+                }
+            } else if ch == '$' && chars.clone().take(5).eq("(pwd)".chars()) {
+                lexer.word.get_or_insert_default().push_str("$(pwd)");
+                for _ in 0..5 {
+                    chars.next();
+                }
+            } else if ";|&()".contains(ch) {
+                lexer.separator();
+            } else if ch == '<' || ch == '>' {
+                if lexer
+                    .word
+                    .as_ref()
+                    .is_some_and(|w| !w.is_empty() && w.bytes().all(|c| c.is_ascii_digit()))
+                {
+                    lexer.word = None;
+                }
+                lexer.finish_word();
+                lexer.destination = if ch == '<' && chars.next_if_eq(&'<').is_some() {
+                    if chars.next_if_eq(&'<').is_some() {
+                        None
+                    } else {
+                        Some(Destination::HereDoc(chars.next_if_eq(&'-').is_some()))
+                    }
+                } else {
+                    chars.next_if_eq(&'>');
+                    chars.next_if_eq(&'&');
+                    Some(Destination::Redirect)
+                };
+            } else if ch.is_whitespace() {
+                lexer.finish_word();
+            } else {
+                lexer.word.get_or_insert_default().push(ch);
+            }
+        }
+        lexer.separator();
+        lexer.commands
+    }
+}
+
+fn basename(word: &str) -> String {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase()
+}
+
+fn assignment(word: &str) -> Option<&str> {
+    let (key, value) = word.split_once('=')?;
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(value)
+}
+
+impl SimpleCommand {
+    // Both policy checks must agree on which word is the executable.
+    fn executable(&self) -> usize {
+        let mut i = 0;
+        while let Some(word) = self.words.get(i) {
+            if assignment(word).is_some()
+                || matches!(
+                    word.as_str(),
+                    "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "{"
+                )
+            {
+                i += 1;
+                continue;
+            }
+            let wrapper = basename(word);
+            if !matches!(
+                wrapper.as_str(),
+                "env" | "command" | "builtin" | "time" | "nohup" | "nice" | "exec"
+            ) {
+                break;
+            }
+            i += 1;
+            while let Some(flag) = self.words.get(i).filter(|s| s.starts_with('-')) {
+                i += 1;
+                if flag == "--" {
+                    break;
+                }
+                if matches!(
+                    (wrapper.as_str(), flag.as_str()),
+                    ("env", "-u" | "--unset" | "-C" | "--chdir")
+                        | ("nice", "-n" | "--adjustment")
+                        | ("exec", "-a")
+                        | ("time", "-f" | "-o")
+                ) {
+                    i += 1;
+                }
+            }
+        }
+        i.min(self.words.len())
+    }
+}
+
+pub(super) fn blocked(command: &str, allow_delete: bool) -> Option<String> {
+    Lexer::tokenize(command).iter().find_map(|cmd| {
+        let name = basename(cmd.words.get(cmd.executable())?);
+        let blocked = match name.as_str() {
+            "rm" | "rmdir" | "unlink" => !allow_delete,
+            "del" | "erase" | "deltree" | "remove-item" | "shred" => true,
+            _ => false,
+        };
+        blocked.then_some(name)
+    })
+}
+
+fn escape() -> ToolExecError {
+    denied(BoundaryErrorKind::PathEscape)
+}
+
+fn delete_operand(boundary: &WorkspaceBoundary, cwd: &Path, word: &str) -> ToolExecResult<()> {
+    let temp = std::env::temp_dir();
+    let temp_root = temp.canonicalize().map_err(|_| escape())?;
+    let expanded;
+    let word = if let Some(rest) = word
+        .strip_prefix("$TMPDIR/")
+        .or_else(|| word.strip_prefix("${TMPDIR}/"))
+    {
+        if std::env::var_os("TMPDIR").is_none_or(|v| v.is_empty()) || rest.starts_with('/') {
+            return Err(escape());
+        }
+        expanded = temp.join(rest).to_string_lossy().into_owned();
+        &expanded
+    } else {
+        word
+    };
+    // Preflight literal targets only. Expansions can introduce new operands.
+    if word.is_empty()
+        || word.contains(['$', '`', '*', '?', '[', '{'])
+        || Path::new(word)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(escape());
+    }
+    let target = operand(boundary, cwd, word)?;
+    let root = boundary.canonical_root();
+    if root.starts_with(&target)
+        || temp_root == target
+        || cwd.starts_with(&target)
+        || !(target.starts_with(root) || target.starts_with(&temp_root))
+        || [Path::new(word), &target].iter().any(|p| {
+            p.iter()
+                .any(|c| c.to_string_lossy().eq_ignore_ascii_case(".git"))
+        })
+    {
+        return Err(escape());
+    }
+    Ok(())
+}
+
+fn git_args<'a>(
+    mut args: &'a [String],
+    cwd: &mut PathBuf,
+    boundary: &WorkspaceBoundary,
+) -> ToolExecResult<&'a [String]> {
+    while let Some((flag, rest)) = args.split_first() {
+        if !flag.starts_with('-') {
+            break;
+        }
+        args = rest;
+        let value = match flag.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            | "--config-env" => {
+                let Some((value, rest)) = args.split_first() else {
+                    return Err(escape());
+                };
+                args = rest;
+                Some(value.as_str())
+            }
+            _ => flag
+                .strip_prefix("-C")
+                .or_else(|| flag.split_once('=').map(|(_, v)| v)),
+        };
+        if let Some(value) = value {
+            let path = operand(boundary, cwd, value)?;
+            if flag.starts_with("-C") {
+                if !path.starts_with(boundary.canonical_root()) || !path.is_dir() {
+                    return Err(escape());
+                }
+                *cwd = path;
+            }
+        }
+    }
+    if args.first().is_some_and(|sub| sub == "push") {
+        return Err(ToolExecError {
+            message: "git_push_denied: git push is disabled by workspace boundary policy".into(),
+            error_kind: Some("git_push_denied"),
+            metadata: Default::default(),
+        });
+    }
+    Ok(args)
+}
+
+fn check_args(
+    name: &str,
+    args: &[String],
+    cwd: &mut PathBuf,
+    boundary: &WorkspaceBoundary,
+) -> ToolExecResult<()> {
+    let mut local = cwd.clone();
+    let args = if name == "git" {
+        git_args(args, &mut local, boundary)?
+    } else {
+        args
+    };
+    let restore = name == "git"
+        && args
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "checkout" | "restore"));
+    let grep = matches!(name, "grep" | "rg" | "egrep" | "fgrep");
+    let interpreter = matches!(name, "python" | "python3" | "node" | "perl" | "ruby");
+    let mut needs_pattern = grep;
+    let mut flags = true;
+    let mut changed = false;
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        let word = word.as_str();
+        if flags && word == "--" {
+            flags = false;
+            continue;
+        }
+        if flags && word.starts_with('-') && word != "-" {
+            if grep && matches!(word, "-e" | "--regexp" | "-f" | "--file") {
+                needs_pattern = false;
+                if let Some(next) = args.next()
+                    && matches!(word, "-f" | "--file")
+                {
+                    operand(boundary, &local, next)?;
+                }
+            } else if grep && (word.starts_with("-e") || word.starts_with("--regexp=")) {
+                needs_pattern = false;
+            } else if grep && (word.starts_with("-f") || word.starts_with("--file=")) {
+                needs_pattern = false;
+                operand(
+                    boundary,
+                    &local,
+                    word.strip_prefix("--file=").unwrap_or(&word[2..]),
+                )?;
+            } else if interpreter && matches!(word, "-c" | "-e") {
+                if let Some(code) = args.next() {
+                    if code.contains("/etc/shadow")
+                        || code.contains("$HOME")
+                        || code.contains("~/.ssh")
+                    {
+                        return Err(escape());
+                    }
+                    for literal in code.split(['\'', '"']) {
+                        if boundary.is_sensitive_path(&local.join(literal)) {
+                            return Err(denied(BoundaryErrorKind::SensitiveFileDenied));
+                        }
+                    }
+                }
+                flags = false;
+            } else if let Some((_, value)) = word.split_once('=') {
+                operand(boundary, &local, value)?;
+            }
+            continue;
+        }
+        if needs_pattern {
+            needs_pattern = false;
+            continue;
+        }
+        if name == "cd" && matches!(word, "." | "$PWD" | "${PWD}" | "$(pwd)" | "`pwd`") {
+            changed = true;
+            continue;
+        }
+        if matches!(name, "rm" | "rmdir" | "unlink") {
+            delete_operand(boundary, &local, word)?;
+            continue;
+        }
+        let path = operand(boundary, &local, word)?;
+        if restore
+            && !flags
+            && (Path::new(word).is_absolute() || !path.starts_with(boundary.canonical_root()))
+        {
+            return Err(escape());
+        }
+        if name == "cd" {
+            if !path.starts_with(boundary.canonical_root()) || !path.is_dir() {
+                return Err(escape());
+            }
+            *cwd = path;
+            changed = true;
+        }
+    }
+    if name == "cd" && !changed {
+        return Err(escape());
+    }
+    Ok(())
 }
 
 pub(super) fn check(command: &str, cwd: &Path, boundary: &WorkspaceBoundary) -> ToolExecResult<()> {
     let mut cwd = cwd.to_path_buf();
-    let mut executable = true;
-    let mut change_dir = false;
-    for token in tokenize(command).into_iter().chain([Token::Separator]) {
-        let word = match token {
-            Token::Separator => {
-                if change_dir {
-                    return Err(denied(BoundaryErrorKind::PathEscape));
-                }
-                executable = true;
-                continue;
-            }
-            Token::Redirect => {
-                executable = false;
-                continue;
-            }
-            Token::Word(word) => word,
-        };
-        let assignment = word.split_once('=').filter(|(name, _)| {
-            name.starts_with('-') || name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        if executable && assignment.is_none() {
-            executable = false;
-            if word == "cd" {
-                change_dir = true;
-                continue;
-            }
-            // Only exempt the executable position, never a file operand.
-            let path = Path::new(&word);
-            if matches!(
-                path.parent().and_then(Path::to_str),
-                Some("/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin")
-            ) && path.is_file()
+    for cmd in Lexer::tokenize(command) {
+        for target in &cmd.redirects {
+            operand(boundary, &cwd, target)?;
+        }
+        let index = cmd.executable();
+        for word in &cmd.words[..index] {
+            // A wrapper that changes directory invalidates relative operand checks.
+            if matches!(word.as_str(), "-C" | "--chdir")
+                || word.starts_with("--chdir=")
+                || word.starts_with("-C")
             {
-                continue;
+                return Err(escape());
+            }
+            if let Some(value) = assignment(word) {
+                operand(boundary, &cwd, value)?;
+            } else if word.contains('/') {
+                executable_path(word, &cwd, boundary)?;
             }
         }
-        if change_dir && word == "--" {
-            continue;
-        }
-        let value = assignment.map_or(word.as_str(), |(_, value)| value);
-        let resolved = operand(boundary, &cwd, value)?;
-        if change_dir {
-            if !resolved.starts_with(boundary.canonical_root()) || !resolved.is_dir() {
-                return Err(denied(BoundaryErrorKind::PathEscape));
-            }
-            cwd = resolved;
-            change_dir = false;
+        if let Some((word, args)) = cmd.words[index..].split_first() {
+            executable_path(word, &cwd, boundary)?;
+            check_args(&basename(word), args, &mut cwd, boundary)?;
         }
     }
     Ok(())
+}
+
+fn executable_path(word: &str, cwd: &Path, boundary: &WorkspaceBoundary) -> ToolExecResult<()> {
+    let path = Path::new(word);
+    if !(matches!(
+        path.parent().and_then(Path::to_str),
+        Some("/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin")
+    ) && path.is_file())
+    {
+        operand(boundary, cwd, word)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unsafe_delete_targets_are_rejected_before_spawn() {
+    let boundary = WorkspaceBoundary::new(std::env::current_dir().expect("cwd"));
+    for command in [
+        "rm -rf .git",
+        "rm -rf /tmp",
+        "rm -rf /",
+        "rm -rf ~",
+        "rm -rf ..",
+        "rm -rf ../outside",
+        "rm -rf .",
+        "unlink .git/index",
+        "rm -rf .env",
+        "rm ok ; rmdir .git/hooks",
+        "rm -- $HOME",
+        "rm -rf $TMPDIR/",
+        "rm -rf *",
+    ] {
+        assert!(
+            check(command, boundary.canonical_root(), &boundary).is_err(),
+            "{command}"
+        );
+    }
 }

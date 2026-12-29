@@ -1,0 +1,28 @@
+preset = "airgap-diag"
+
+[command_policy]
+enabled = true
+strict_disable_shell = true
+disabled_tools = ["bash", "edit", "web_fetch", "write"]
+default_action = "deny"
+default_timeout_ms = 30000
+max_output_bytes = 524288
+denied_resources = ["clusterrole", "clusterrolebinding", "clusterrolebindings", "clusterroles", "sa", "sec", "secret", "secrets", "secrets.v1", "serviceaccount", "serviceaccounts", "tokenreview", "tokenreviews"]
+denied_programs = ["awk", "bash", "chmod", "chown", "chroot", "cmd", "crictl", "ctr", "curl", "dash", "dd", "doas", "docker", "fish", "ftp", "iptables", "kill", "killall", "ksh", "lua", "mkfs", "mount", "nc", "ncat", "netcat", "nft", "node", "nsenter", "perl", "php", "pkill", "powershell", "python", "python3", "rm", "rmdir", "rsync", "ruby", "scp", "sftp", "sh", "socat", "ssh", "su", "sudo", "telnet", "umount", "wget", "zsh"]
+profile = "airgap-diag"
+
+[[command_policy.rules]]
+id = "airgap_disk"
+tier = "allow_read"
+program = "df"
+subcommand_prefix = []
+allowed_flags = ["-T", "-h", "-i"]
+valued_flags = []
+denied_flags = []
+require_namespace = false
+positional_regex = []
+min_positional = 0
+max_positional = 0
+max_args = 16
+
+[command_policy.rules.flag_value_regex]

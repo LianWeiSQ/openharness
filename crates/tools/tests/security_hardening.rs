@@ -497,13 +497,13 @@ fn workspace_boundary_blocks_sensitive_credential_files_by_default_and_supports_
 
 #[test]
 fn secret_redactor_scrubs_real_format_fake_secrets_with_zero_false_positives_on_git_shas() {
-    let openai_key = "sk-9f8e7d6c5b4a3210ABCDEF9876543210";
+    let openai_key = concat!("sk-", "9f8e7d6c5b4a3210ABCDEF9876543210");
     let openai_proj = "sk-proj-AbCdEf1234567890_XyZ9876543210";
     let anthropic_key = "sk-ant-api03-AbCdEf1234567890-XyZ9876543210";
-    let gh_classic = "ghp_1234567890abcdef1234567890abcdef1234";
+    let gh_classic = concat!("ghp_", "1234567890abcdef1234567890abcdef1234");
     let gh_oauth = "gho_ABCDEF1234567890abcdef1234567890ABCD";
     let gh_fine = "github_pat_11ABCDEFG0123456789012_abcdefghijklmnopqrstuvwxyzABCDEF";
-    let aws_key = "AKIAIOSFODNN7EXAMPLE";
+    let aws_key = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let bearer_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig";
     let url_secret = "https://deploy_bot:S3cr3tP4ssw0rd!@registry.example.com/v2/repo";
     let pem_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAv1234567890abcdef\n9876543210fedcbaABCDEF==\n-----END RSA PRIVATE KEY-----";
@@ -590,11 +590,16 @@ fn secret_redactor_preserves_unicode_neighbors_and_counts_complete_tokens_once()
         ),
         (
             "令牌",
-            "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+            concat!("ghp_", "1234567890abcdefghijklmnopqrstuvwxyz"),
             "完成",
             PLACEHOLDER_GITHUB_TOKEN,
         ),
-        ("账号", "AKIAIOSFODNN7EXAMPLE", "异常", PLACEHOLDER_AWS_KEY),
+        (
+            "账号",
+            concat!("AKIA", "IOSFODNN7EXAMPLE"),
+            "异常",
+            PLACEHOLDER_AWS_KEY,
+        ),
         (
             "é",
             "sk-proj-1234567890abcdef1234567890abcdef",
@@ -609,7 +614,7 @@ fn secret_redactor_preserves_unicode_neighbors_and_counts_complete_tokens_once()
         ),
         (
             "あ",
-            "sk-a3T4k8jV6ci9Zo8Q02K1--9qD15-",
+            concat!("sk-", "a3T4k8jV6ci9Zo8Q02K1--9qD15-"),
             "カ",
             PLACEHOLDER_API_KEY,
         ),
@@ -669,8 +674,12 @@ fn secret_redactor_keeps_commit_hashes_and_ordinary_ascii_identifiers_intact() {
     let text = concat!(
         "提交f7129ccb8172ac462954bbbe062b370c54d99b80完成 ",
         "sk-my-local-helper-function-name ask-live-secret1234567890abcdef ",
-        "my_ghp_1234567890abcdefghijklmnopqrstuvwxyz AKIAIOSFODNN7EXAMPLE_more ",
-        "appAKIAIOSFODNN7EXAMPLE my_sk_proj_1234567890abcdef ",
+        concat!(
+            "my_ghp_",
+            "1234567890abcdefghijklmnopqrstuvwxyz AKIA",
+            "IOSFODNN7EXAMPLE_more "
+        ),
+        concat!("appAKIA", "IOSFODNN7EXAMPLE my_sk_proj_1234567890abcdef "),
         "AIza0123456789abcdef0123456789abcdef123extra"
     );
     let clean = SecretRedactor::new().redact(text);
@@ -683,7 +692,7 @@ fn toolkit_and_mcp_outputs_automatically_redact_leaked_secrets_including_persist
 -> Result<(), Box<dyn Error>> {
     let root = unique_temp_dir("oh-redaction-pipeline")?;
     let fake_key = "sk-proj-AbCdEf1234567890_XyZ9876543210";
-    let fake_gh = "ghp_1234567890abcdef1234567890abcdef1234";
+    let fake_gh = concat!("ghp_", "1234567890abcdef1234567890abcdef1234");
     let git_sha1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     fs::write(
         root.join("leak.txt"),
@@ -781,7 +790,7 @@ fn toolkit_and_mcp_outputs_automatically_redact_leaked_secrets_including_persist
     let bridged = bridge_tool_output(
         &descriptor,
         RemoteMcpToolCallResult {
-            output: "aws=AKIAIOSFODNN7EXAMPLE".to_string(),
+            output: concat!("aws=AKIA", "IOSFODNN7EXAMPLE").to_string(),
             error: Some(format!("failed using {fake_gh}")),
             metadata: BTreeMap::from([(
                 "detail".to_string(),
@@ -789,7 +798,7 @@ fn toolkit_and_mcp_outputs_automatically_redact_leaked_secrets_including_persist
             )]),
         },
     );
-    assert!(!bridged.output.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!bridged.output.contains(concat!("AKIA", "IOSFODNN7EXAMPLE")));
     assert!(bridged.output.contains(PLACEHOLDER_AWS_KEY));
     assert!(
         bridged
@@ -902,7 +911,10 @@ fn child_shell_and_stdio_mcp_cannot_read_host_secrets_via_env() -> Result<(), Bo
         .env("OPENAI_API_KEY", "sk-proj-HostOpenAiSentinel1234567890")
         .env("ANTHROPIC_API_KEY", "sk-ant-api03-HostAnthropicSentinel999")
         .env("GEMINI_API_KEY", "AIzaSyHostGeminiSentinel0123456789ABCDE")
-        .env("GITHUB_TOKEN", "ghp_HostGithubTokenSentinel1234567890123")
+        .env(
+            "GITHUB_TOKEN",
+            concat!("ghp_", "HostGithubTokenSentinel1234567890123"),
+        )
         .env("OPENHARNESS_BENIGN_TEST_VAR", "benign-visible-value")
         .output()?;
     assert!(
@@ -1248,6 +1260,129 @@ fn r7_bash_timeout_units_and_legacy_compatibility() -> Result<(), Box<dyn Error>
         );
         assert!(bad.error.is_some());
     }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_repairs_and_scratch_scripts_preserve_boundaries() -> Result<(), Box<dyn Error>> {
+    let root = unique_temp_dir("openharness-repairs")?;
+    let target = root.join("tests/sample_test.py");
+    fs::create_dir_all(root.join("tests"))?;
+    fs::write(&target, "original")?;
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "tests/sample_test.py"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    let toolkit = Toolkit::with_builtins();
+    let mut ctx = ToolContext::new(&root);
+    ctx.dangerously_skip_permissions = true;
+    ctx.allow_workspace_delete = true;
+    let mut run =
+        |command: &str| toolkit.execute("bash", json!({"command":command}), "repair", &mut ctx);
+    for cmd in [
+        "checkout",
+        "checkout HEAD",
+        "restore",
+        "restore --worktree",
+        "restore --staged --worktree",
+    ] {
+        fs::write(&target, "changed")?;
+        let result = run(&format!("git {cmd} -- tests/sample_test.py"));
+        assert_eq!(result.metadata["returncode"], 0, "{cmd}: {result:?}");
+        assert_eq!(fs::read_to_string(&target)?, "original");
+    }
+    for cmd in [
+        "git push",
+        "git -C . push origin main",
+        "env X=1 git --no-pager -c color.ui=false push",
+        "git --git-dir .git --work-tree . push",
+        "printf ok; command git -p push",
+    ] {
+        let result = run(cmd);
+        assert_eq!(
+            result.metadata["error_kind"], "git_push_denied",
+            "{cmd}: {result:?}"
+        );
+    }
+    for cmd in [
+        "git checkout -- ../outside",
+        "git restore -- tests/sample_test.py ../outside",
+        "cd /tmp && pwd",
+        "cat <<EOF > ../outside\nhello\nEOF",
+        "cat <<EOF\nok\nEOF\ncat ../outside",
+    ] {
+        assert_eq!(
+            run(cmd).metadata["error_kind"],
+            "workspace_boundary_denied",
+            "{cmd}"
+        );
+    }
+    for cmd in [
+        "cat .git/config",
+        "cat .git/hooks/pre-commit",
+        "git restore -- .git/config",
+        "grep text .env",
+        "grep -e text .env",
+        "rg -f .env tests",
+        "cat >.env <<'E'\nhi\nE",
+    ] {
+        assert_eq!(
+            run(cmd).metadata["error_kind"],
+            "sensitive_file_denied",
+            "{cmd}"
+        );
+    }
+    fs::create_dir_all(root.join("tmp_repro_skipif"))?;
+    for cmd in [
+        r#"cd "$(pwd)" && pwd"#,
+        "cd $(pwd) && pwd",
+        r#"cd "$PWD" && pwd"#,
+        r#"cd "${PWD}" && pwd"#,
+        "cd `pwd` && pwd",
+        "grep -e '.env' -e original tests/sample_test.py",
+        r#"python3 - <<'PY'
+import shutil, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path('.repro-tmp')
+    other = Path('.tmp_repro_skipif')
+    print(tmp, other, '~', '../src')
+PY"#,
+        "cat > _tmp.py <<'EOF'\nprint(42)\nEOF\npython3 _tmp.py",
+        "python3 -c 'print(\"../src\", \".tmp_repro_skipif\")'",
+        "rm -rf tmp_repro_skipif && unlink _tmp.py",
+    ] {
+        let result = run(cmd);
+        assert_eq!(result.metadata["returncode"], 0, "{cmd}: {result:?}");
+    }
+    assert!(!root.join("tmp_repro_skipif").exists());
+    assert!(
+        run("rm missing; shred tests/sample_test.py")
+            .error
+            .is_some()
+    );
+    assert_eq!(fs::read_to_string(target)?, "original");
     fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -26,6 +26,8 @@ pub enum ExperiencePlacement {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExperienceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_domain_scope: Option<String>,
     pub enabled: bool,
     pub min_similarity_threshold: f64,
     pub top_k: usize,
@@ -39,6 +41,7 @@ pub struct ExperienceConfig {
 impl Default for ExperienceConfig {
     fn default() -> Self {
         Self {
+            active_domain_scope: None,
             enabled: true,
             min_similarity_threshold: 0.60,
             top_k: 1,
@@ -50,8 +53,23 @@ impl Default for ExperienceConfig {
     }
 }
 
+pub(crate) fn valid_scope(scope: &str) -> bool {
+    (1..=64).contains(&scope.len())
+        && scope.as_bytes()[0].is_ascii_alphanumeric()
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_-".contains(&b))
+}
+
 impl ExperienceConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self
+            .active_domain_scope
+            .as_deref()
+            .is_some_and(|s| !valid_scope(s))
+        {
+            return Err("invalid active_domain_scope".into());
+        }
         if !(0.0..=1.0).contains(&self.min_similarity_threshold) {
             return Err("min_similarity_threshold must be in 0..=1".into());
         }
@@ -64,6 +82,8 @@ pub struct ExperienceRecord {
     pub exp_id: String,
     pub version: Option<u32>,
     pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_scope: Option<String>,
     #[serde(default)]
     pub source_trace_ids: Vec<String>,
     pub langfuse_url_hint: Option<String>,
@@ -80,6 +100,26 @@ pub struct ExperienceRecord {
 }
 
 impl ExperienceRecord {
+    pub fn effective_domain_scope(&self) -> &str {
+        self.domain_scope
+            .as_deref()
+            .or(self.domain.as_deref())
+            .unwrap_or("global")
+    }
+
+    pub fn in_scope(&self, active: Option<&str>) -> bool {
+        let Some(active) = active.filter(|s| *s != "global") else {
+            return true;
+        };
+        let scope = self.effective_domain_scope();
+        scope == "global"
+            || scope == active
+            || (!scope.is_empty()
+                && active
+                    .strip_prefix(scope)
+                    .is_some_and(|s| s.starts_with('/')))
+    }
+
     // Both the catalog and the model projection read these decoded fields.
     // Scrub before indexing or character clipping can split a token.
     fn scrub(&mut self, redactor: &SecretRedactor) -> u64 {
@@ -95,6 +135,7 @@ impl ExperienceRecord {
         .chain(self.trigger_keywords.iter_mut())
         .chain(self.langfuse_url_hint.iter_mut())
         .chain(self.domain.iter_mut())
+        .chain(self.domain_scope.iter_mut())
         .chain(self.tool_error_fingerprint.iter_mut())
         .chain(self.status.iter_mut())
         {
@@ -322,6 +363,9 @@ impl ExperienceBank {
         }
         let mut matches = Vec::new();
         for (doc, score) in self.docs.iter().zip(scores) {
+            if !doc.record.in_scope(config.active_domain_scope.as_deref()) {
+                continue;
+            }
             if score.total == 0. && (error_only || config.embedding.is_none()) {
                 continue;
             }
@@ -453,6 +497,7 @@ impl<'a> TurnRecall<'a> {
                 let record = hit.record;
                 protection.recalled_experiences.push(RecalledExperience {
                     exp_id: record.exp_id.clone(),
+                    domain_scope: record.effective_domain_scope().to_owned(),
                     similarity: hit.similarity,
                     source_trace_ids: record.source_trace_ids.clone(),
                     recalled_at_step: step,

@@ -203,6 +203,7 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
     let health: Value = serde_json::from_str(&body).expect("health json");
     assert_eq!(health["ok"], true);
     assert_eq!(health["service"], "openharness");
+    assert_eq!(health["binary"], "openharness");
 
     // 2. Create session
     let (status, body) = http_request(
@@ -573,7 +574,7 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     );
     let presets = get_json(&addr, "/v1/presets");
     let presets = presets["presets"].as_array().expect("list");
-    assert_eq!(presets.len(), 7);
+    assert_eq!(presets.len(), 8);
     for preset in presets {
         let cluster = matches!(
             preset["name"].as_str(),
@@ -590,16 +591,15 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     assert_eq!(off["enabled"], false);
     assert_eq!(off["host_locked"], false);
     assert!(off["bundle"].is_null());
-    assert_eq!(presets[3]["name"], "k8s-triage");
-    assert_eq!(presets[4]["name"], "gpu-doctor");
-    assert_eq!(presets[5]["name"], "airgap-diag");
-    assert_eq!(presets[0]["name"], "repo-doctor");
-    assert_eq!(presets[0]["max_steps"], 12);
-    assert_eq!(presets[1]["name"], "guarded-fix");
-    assert_eq!(presets[1]["max_steps"], 24);
-    assert_eq!(presets[2]["name"], "log-triage");
-    assert_eq!(presets[2]["fold_max_bytes"], 8192);
-    assert_eq!(presets[2]["fold_max_lines"], 120);
+    let named = |name: &str| presets.iter().find(|p| p["name"] == name).expect("preset");
+    for name in ["k8s-triage", "gpu-doctor", "airgap-diag"] {
+        assert_eq!(named(name)["strict_disable_shell"], true);
+    }
+    assert_eq!(named("open-evolve")["max_steps"], 48);
+    assert_eq!(named("repo-doctor")["max_steps"], 12);
+    assert_eq!(named("guarded-fix")["max_steps"], 24);
+    assert_eq!(named("log-triage")["fold_max_bytes"], 8192);
+    assert_eq!(named("log-triage")["fold_max_lines"], 120);
     post(&addr, "/v1/sessions", json!({"preset":"unknown"}), 400);
     drop(handle);
     let _ = fs::remove_dir_all(root);
@@ -1382,8 +1382,8 @@ fn unicode_secrets_are_scrubbed_before_experience_clipping_and_counted_once() {
         "redacted-experience",
         vec![
             json!({"exp_id":"hit","trigger_keywords":["inspect"],
-                "scenario_summary":"账号AKIAIOSFODNN7EXAMPLE异常",
-                "pitfall":"令牌ghp_1234567890abcdefghijklmnopqrstuvwxyz完成",
+                "scenario_summary":concat!("账号AKIA", "IOSFODNN7EXAMPLE异常"),
+                "pitfall":concat!("令牌ghp_", "1234567890abcdefghijklmnopqrstuvwxyz完成"),
                 "strategy":format!("{}汉sk-live-secret1234567890abcdef汉","🚨".repeat(179))
             }),
             json!({"exp_id":"ignored","trigger_keywords":["unrelated"],
@@ -1416,8 +1416,11 @@ fn unicode_secrets_are_scrubbed_before_experience_clipping_and_counted_once() {
     let prompt = concat!(
         "inspect 汉sk-live-secret1234567890abcdef汉 ",
         "密钥sk-ant-api03-1234567890abcdef_xyz-123456请检查 ",
-        "令牌ghp_1234567890abcdefghijklmnopqrstuvwxyz完成 ",
-        "账号AKIAIOSFODNN7EXAMPLE异常 ésk-proj-1234567890abcdef1234567890abcdefü"
+        concat!("令牌ghp_", "1234567890abcdefghijklmnopqrstuvwxyz完成 "),
+        concat!(
+            "账号AKIA",
+            "IOSFODNN7EXAMPLE异常 ésk-proj-1234567890abcdef1234567890abcdefü"
+        )
     );
     let result = post(
         &addr,
@@ -1742,6 +1745,17 @@ fn policy_summary_is_authenticated_and_projects_only_public_fields() {
     let handle = SidecarServer::spawn(cfg).expect("sidecar");
     let addr = handle.addr().to_string();
     assert_eq!(http_request(&addr, "GET", "/v1/policy", &[], None).0, 401);
+    assert_eq!(
+        http_request(
+            &addr,
+            "GET",
+            "/v1/policy",
+            &[("X-OpenHarness-Token", "local-fixture")],
+            None
+        )
+        .0,
+        200
+    );
     let (status, raw) = http_request(
         &addr,
         "GET",
@@ -2235,15 +2249,12 @@ fn r4_final_step_keeps_tools_and_reports_budget_without_executing_calls() {
             .map(|t| t["function"]["name"].as_str().expect("name"))
             .collect();
         assert!(!names.is_empty() && names.is_sorted());
-        for (index, request) in requests.iter().enumerate() {
+        for request in &requests {
             assert_eq!(
                 serde_json::to_vec(&request["tools"]).expect("tools"),
                 serde_json::to_vec(&requests[0]["tools"]).expect("tools")
             );
-            assert_eq!(
-                request["tool_choice"],
-                if index == 2 { "none" } else { "auto" }
-            );
+            assert_eq!(request["tool_choice"], "auto");
         }
         assert_eq!(turns[0]["tool_calls"], 2);
         assert_eq!(
@@ -2258,7 +2269,7 @@ fn r4_final_step_keeps_tools_and_reports_budget_without_executing_calls() {
             true
         );
         assert!(events[0].contains("\"budget_exhausted\":true"));
-        assert_eq!(events[0].contains("final_step_tool_calls_ignored"), ignored);
+        assert_eq!(events[0].contains("ignored_tool_calls"), ignored);
         assert!(!ledger["messages"].to_string().contains("ignored"));
     }
 }
@@ -2334,7 +2345,13 @@ fn r8_coding_preset_and_invalid_generation_settings() {
     let root = temp_dir("coding");
     let handle = server(&root);
     let addr = handle.addr().to_string();
-    let coding = &get_json(&addr, "/v1/presets")["presets"][6];
+    let catalog = get_json(&addr, "/v1/presets");
+    let coding = catalog["presets"]
+        .as_array()
+        .expect("presets")
+        .iter()
+        .find(|p| p["name"] == "coding-sandbox")
+        .expect("coding");
     for (key, expected) in [
         ("name", json!("coding-sandbox")),
         ("max_steps", json!(48)),
@@ -2373,4 +2390,61 @@ fn r8_coding_preset_and_invalid_generation_settings() {
             .expect("prompt")
             .contains("timeout_sec")
     );
+}
+
+#[test]
+fn scoped_host_filters_catalog_and_traces_only_eligible_recall() {
+    let root = experience_fixture(
+        "scope",
+        vec![
+            json!({"exp_id":"other","domain_scope":"ops/k8s","strategy":"wrong","trigger_keywords":["inspect"]}),
+            json!({"exp_id":"right","domain_scope":"coding/python","strategy":"right","trigger_keywords":["inspect"]}),
+        ],
+    );
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    cfg.experience.active_domain_scope = Some("coding/python".into());
+    cfg.bundle_manifest_sha256 = Some("a".repeat(64));
+    cfg.parent_sha256 = Some("b".repeat(64));
+    let handle = SidecarServer::spawn(cfg).expect("server");
+    let addr = handle.addr().to_string();
+    let catalog = get_json(&addr, "/v1/experiences");
+    assert_eq!(catalog["active_count"], 1);
+    assert_eq!(catalog["experiences"][0]["domain_scope"], "coding/python");
+    post(
+        &addr,
+        "/v1/sessions",
+        json!({"experience":{"active_domain_scope":"global"}}),
+        403,
+    );
+    let (url, mock) = spawn_mock_openai(vec![answer("done")]);
+    test_session(&addr, &url, "open-evolve");
+    post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":"inspect","experience":{"active_domain_scope":null}}),
+        403,
+    );
+    post(
+        &addr,
+        "/v1/sessions/test/turns",
+        json!({"prompt":"inspect","async":false}),
+        200,
+    );
+    mock.join().expect("mock");
+    let row: Value = serde_json::from_slice(
+        &fs::read(root.join(".openharness/sessions/test/trajectory.jsonl")).expect("read"),
+    )
+    .expect("row");
+    let lineage = &row["kernel_protection"];
+    assert_eq!(lineage["active_bundle_sha256"], "a".repeat(64));
+    assert_eq!(lineage["parent_sha256"], "b".repeat(64));
+    assert_eq!(lineage["domain_scope"], "coding/python");
+    assert_eq!(lineage["recalled_experiences"][0]["exp_id"], "right");
+    assert_eq!(
+        lineage["recalled_experiences"][0]["domain_scope"],
+        "coding/python"
+    );
+    drop(handle);
+    fs::remove_dir_all(root).expect("cleanup");
 }

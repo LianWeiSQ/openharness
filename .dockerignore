@@ -4,6 +4,10 @@
 !README.md
 !Dockerfile*
 !.dockerignore
+!crates/
+!crates/**
+!bundles/
+!bundles/**
 !cli/
 !cli/**
 !eval/

@@ -1,0 +1,14 @@
+name = "open-evolve"
+description = "Build, test and reuse local tools with full workspace access."
+permission_ruleset = "full"
+complexity = "multi_file"
+max_steps = 48
+context_token_budget = 128_000
+fold_max_bytes = 16384
+fold_max_lines = 200
+strict_disable_shell = false
+repeat_call_threshold = 3
+inspection_loop_threshold = 8
+max_output_tokens = 16_384
+compaction_low_watermark_tokens = 80_000
+check_git_hygiene = true

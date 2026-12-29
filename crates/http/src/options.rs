@@ -109,6 +109,7 @@ impl Options {
                     | "placement"
                     | "max_chars_per_item"
                     | "include_guardrail"
+                    | "active_domain_scope"
                     | "embedding"
             ) {
                 settings["experience"][field] = value.clone();
@@ -219,7 +220,7 @@ fn policy_layer(
                 p.as_str() != Some(current)
                     || scenario_preset(current)
                         .ok()
-                        .and_then(|p| p.command_policy_profile)
+                        .and_then(|p| p.command_policy_profile.as_ref())
                         .is_none()
             })
         {
@@ -287,12 +288,61 @@ fn policy_layer(
     Ok(active)
 }
 
+fn check_host(config: &SidecarConfig, options: &Options) -> Result<(), OptionsError> {
+    if config.strict {
+        // SDKs may echo preset defaults. Only reject changes to the locked policy.
+        let expected = config
+            .permission_override
+            .clone()
+            .or_else(|| {
+                config
+                    .preset
+                    .as_deref()
+                    .and_then(|s| scenario_preset(s).ok())
+                    .and_then(|p| parse_ruleset(&p.permission_ruleset))
+            })
+            .unwrap_or_else(|| config.permission_ruleset.clone());
+        if options
+            .preset
+            .as_ref()
+            .is_some_and(|p| Some(p) != config.preset.as_ref())
+            || options
+                .command_policy_profile
+                .as_ref()
+                .is_some_and(|p| Some(p) != config.preset.as_ref())
+            || options
+                .permission_ruleset
+                .as_deref()
+                .and_then(parse_ruleset)
+                .is_some_and(|r| r != expected)
+            || options.permission_rules.is_some()
+        {
+            return Err(OptionsError::PolicyOverride);
+        }
+    }
+    if let Some(scope) = config
+        .experience
+        .active_domain_scope
+        .as_deref()
+        .filter(|s| *s != "global")
+        && let Some(value) = options
+            .experience
+            .as_ref()
+            .and_then(|v| v.get("active_domain_scope"))
+        && value.as_str() != Some(scope)
+    {
+        return Err(OptionsError::PolicyOverride);
+    }
+    Ok(())
+}
+
 pub(super) fn session_defaults(
     config: &SidecarConfig,
     body: &Value,
 ) -> Result<BTreeMap<String, Value>, OptionsError> {
     policy_layer(config.command_policy.clone(), body)?;
     let options = Options::parse(body, &BTreeMap::new())?;
+    check_host(config, &options)?;
     let redactor = openharness_tools::SecretRedactor::new();
     let mut metadata: BTreeMap<String, Value> =
         serde_json::from_value(redactor.redact_value(&json!(options)).0)
@@ -319,6 +369,7 @@ pub(super) fn prepare_turn(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| OptionsError::Invalid("missing required field `prompt`".into()))?;
     let options = Options::parse(body, &session.metadata)?;
+    check_host(config, &options)?;
     let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
     let mut experience = json!(config.experience);
     if let Some(patch) = options.experience {
@@ -340,6 +391,8 @@ pub(super) fn prepare_turn(
     {
         turn.apply_preset(name)?;
     }
+    turn.strict = config.strict;
+    turn.parent_sha256.clone_from(&config.parent_sha256);
     turn.command_policy = policy;
     turn.bundle_manifest_sha256
         .clone_from(&config.bundle_manifest_sha256);

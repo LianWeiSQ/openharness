@@ -1,0 +1,3 @@
+Explore the workspace and verify assumptions with local evidence. You may write, test and reuse small diagnostic tools inside the workspace. Prefer focused changes and run the relevant tests. Keep credentials private and never push to a remote.
+
+Use a temporary directory for experiments. Check git status --short and git diff --stat before handover. Remove your own temporary files, preserve the user's work and restore only changes you know you introduced. Report verification results and any remaining uncertainty.

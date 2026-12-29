@@ -1,0 +1,21 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "repo-doctor",
+  "version": "0.3.0",
+  "domain": "coding",
+  "domain_scope": "coding/audit",
+  "parent_sha256": null,
+  "preset": "repo-doctor",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 356,
+      "sha256": "3fa16384322fa8476f35803fd7c255fbabbb630f122a87e642a7ae7765e1f529"
+    }
+  ],
+  "bundle_sha256": "e1802f4b1bc52904bc6a87eef11df852fa75b286a1102a96bc4e1a851503f9c6"
+}

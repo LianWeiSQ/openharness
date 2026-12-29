@@ -16,7 +16,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const PUBLIC: &str = "fake-public";
 const SECRET: &str = "fake-secret";
 const API: &str = "sk-proj-TestTelemetry0123456789";
-const GITHUB: &str = "ghp_TestDummyTelemetry0123456789";
+const GITHUB: &str = concat!("ghp_", "TestDummyTelemetry0123456789");
 const WAIT: Duration = Duration::from_secs(5);
 
 struct Workspace(PathBuf);

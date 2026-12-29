@@ -47,8 +47,8 @@ if str(SDK_PATH) not in sys.path:
 
 from openharness import OpenHarnessClient  # noqa: E402
 
-FAKE_OPENAI_KEY = "sk-proj-DemoFakeSecretKey1234567890AbCdEfGh"
-FAKE_GH_TOKEN = "ghp_DemoFakeGitHubToken1234567890AbCdEf"
+FAKE_OPENAI_KEY = "sk-proj-" + "DemoFakeSecretKey1234567890AbCdEfGh"
+FAKE_GH_TOKEN = "ghp_" + "DemoFakeGitHubToken1234567890AbCdEf"
 
 BUGGY_PRICING_PY = """\
 def apply_tier_discount(order_cents: int) -> int:

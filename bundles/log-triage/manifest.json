@@ -1,0 +1,21 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "log-triage",
+  "version": "0.3.0",
+  "domain": "ops",
+  "domain_scope": "ops/logs",
+  "parent_sha256": null,
+  "preset": "log-triage",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 361,
+      "sha256": "45c9c852d84fdab560aa2ed5e52d338219a1fa7276cac49ba3080dfdb52236ae"
+    }
+  ],
+  "bundle_sha256": "89433f32644176964f2999dc7720469b0052e781c55a280750c92aebbacee597"
+}

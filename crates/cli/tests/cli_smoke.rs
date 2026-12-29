@@ -44,6 +44,18 @@ fn doctor_json_reports_version_tools_mcp_and_guard_defaults_without_secrets() {
     let payload: Value = serde_json::from_str(&out.stdout).expect("valid json");
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["binary"], "openharness");
+    assert_eq!(payload["preset"], "open-evolve");
+    assert_eq!(payload["guard_defaults"]["max_steps"], 48);
+    assert_eq!(payload["permission_ruleset"], "full");
+    assert_eq!(
+        payload["context_pack_defaults"]["context_token_budget"],
+        128_000
+    );
+    assert_eq!(
+        payload["context_pack_defaults"]["compaction_low_watermark_tokens"],
+        80_000
+    );
+    assert_eq!(payload["max_output_tokens"], 16_384);
     assert!(payload["tools"]["builtin_count"].as_u64().unwrap_or(0) >= 10);
     assert_eq!(payload["guard_defaults"]["step_budgets"]["engineering"], 24);
     assert_eq!(payload["context_pack_defaults"]["fold_max_bytes"], 16384);
@@ -84,6 +96,27 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
     assert_eq!(result["status"], "completed");
     assert_eq!(result["answer"], "Headless run completed cleanly.");
 
+    assert_eq!(result["preset"], "open-evolve");
+    assert_eq!(result["guard_metrics"]["max_steps"], 48);
+    assert_eq!(result["context_token_budget"], 128000);
+    let trajectory =
+        fs::read_to_string(sessions.join("sess_cli_test/trajectory.jsonl")).expect("trajectory");
+    let row: Value = serde_json::from_str(&trajectory).expect("row");
+    assert_eq!(row["schema_version"], "2.0");
+    assert_eq!(row["engine_type"], "openharness");
+    assert_eq!(row["stop_reason"], "completed");
+    for key in [
+        "turns",
+        "duration_s",
+        "tool_calls",
+        "cached_input_tokens",
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+    ] {
+        assert!(row["usage"][key].is_number(), "{key}");
+    }
     let list_out = run_cli(&strings(&[
         "session",
         "list",
@@ -98,6 +131,53 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
 
     let _ = server.join();
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn init_strict_and_reject_conflicting_presets() {
+    let root = temp_dir("strict");
+    let dir = root.to_str().expect("workspace");
+    let init = run_cli(&strings(&["init", "--workspace", dir, "--strict"]));
+    assert_eq!(init.exit_code, 0);
+    let config = fs::read_to_string(root.join(".openharness.toml")).expect("strict template");
+    assert!(config.contains("preset = \"guarded-fix\"") && config.contains("strict = true"));
+    let report = run_cli(&strings(&[
+        "doctor",
+        "--workspace",
+        dir,
+        "--format",
+        "json",
+    ]));
+    let payload: Value = serde_json::from_str(&report.stdout).expect("doctor");
+    assert_eq!(payload["preset"], "guarded-fix");
+    assert_eq!(payload["permission_ruleset"], "plan_only");
+    assert_eq!(payload["strict"], true);
+    let conflict = run_cli(&strings(&[
+        "run",
+        "--workspace",
+        dir,
+        "--permission",
+        "full",
+        "test",
+    ]));
+    assert_eq!(conflict.exit_code, 2);
+    assert!(conflict.stderr.contains("strict mode conflicts"));
+    for name in ["open-evolve", "coding-sandbox", "swe_bench", "default"] {
+        for cmd in ["init", "run", "serve", "doctor"] {
+            let mut args = strings(&[cmd, "--workspace", dir, "--strict", "--preset", name]);
+            if cmd == "run" {
+                args.push("test".into());
+            }
+            let out = run_cli(&args);
+            assert_eq!(out.exit_code, 2);
+            assert!(
+                out.stderr.contains("strict mode conflicts"),
+                "{}",
+                out.stderr
+            );
+        }
+    }
+    fs::remove_dir_all(root).expect("cleanup");
 }
 
 fn model_server(steps: Vec<(u16, &'static str)>) -> (String, thread::JoinHandle<Vec<Value>>) {
@@ -219,7 +299,7 @@ fn init_does_not_overwrite_and_run_loads_defaults_and_respects_overrides() {
     assert!(
         fs::read_to_string(&config)
             .expect("config")
-            .contains("preset = \"guarded-fix\"")
+            .contains("preset = \"open-evolve\"")
     );
     let _ = fs::remove_dir_all(root);
 }

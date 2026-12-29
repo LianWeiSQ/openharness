@@ -19,12 +19,13 @@
  * ```
  */
 
-export type PresetId = "repo-doctor" | "guarded-fix" | "log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag" | "coding-sandbox" | (string & {});
+export type PresetId = "open-evolve" | "repo-doctor" | "guarded-fix" | "log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag" | "coding-sandbox" | (string & {});
 export type PermissionRuleset = "plan_only" | "readonly" | "full" | "none";
 export type TaskComplexity = "quick" | "inspection" | "engineering" | "multi_file" | "benchmark";
 export type ExperiencePlacement = "user_tail_guarded" | "system_head";
 
 export interface ExperienceConfig {
+  active_domain_scope?: string;
   enabled?: boolean;
   store_path?: string;
   min_similarity_threshold?: number;
@@ -37,6 +38,7 @@ export interface ExperienceConfig {
 
 export interface ExperienceRecord {
   exp_id: string;
+  domain_scope?: string;
   source_trace_ids: string[];
   trigger_keywords?: string[];
   tool_error_fingerprint?: string | null;
@@ -49,6 +51,7 @@ export interface ExperienceRecord {
 
 export interface RecalledExperience {
   exp_id: string;
+  domain_scope?: string;
   similarity?: number;
   score?: number;
   source_trace_ids?: string[];
@@ -61,6 +64,8 @@ export interface RecalledExperience {
 export interface PolicySummary {
   enabled: boolean;
   host_locked?: boolean;
+  strict?: boolean;
+  preset?: PresetId | null;
   profile?: string | null;
   strict_disable_shell?: boolean;
   disabled_tools?: string[];
@@ -95,6 +100,7 @@ export interface ScenarioPreset {
 export interface HealthResponse {
   ok: boolean;
   service: string;
+  binary?: string;
   version: string;
   workspace: string;
   auth_required: boolean;
@@ -176,6 +182,9 @@ export interface GuardMetricsSnapshot {
 }
 
 export interface KernelProtectionSnapshot {
+  active_bundle_sha256?: string | null;
+  parent_sha256?: string | null;
+  domain_scope?: string | null;
   policy_blocked_commands?: number;
   lease_fencing_token: number;
   effect_receipt_hits: number;
@@ -326,6 +335,23 @@ export const TERMINAL_TURN_STATUSES = new Set<string>([
 ]);
 
 export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
+  "open-evolve": {
+    id: "open-evolve",
+    title: "Open Evolve",
+    description: "Build, test and reuse local tools with full workspace access.",
+    permission_ruleset: "full",
+    complexity: "multi_file",
+    max_steps: 48,
+    fold_max_bytes: 16384,
+    fold_max_lines: 200,
+    context_token_budget: 128000,
+    compaction_high_watermark_tokens: 128000,
+    compaction_low_watermark_tokens: 80000,
+    max_output_tokens: 16384,
+    inspection_loop_threshold: 8,
+    check_git_hygiene: true,
+    strict_disable_shell: false,
+  },
   "repo-doctor": {
     id: "repo-doctor",
     title: "Repo Doctor",
@@ -349,10 +375,10 @@ export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
     title: "Incident Log Triage",
     description: "Compact 8 KiB output folding and context token budget for large error logs.",
     permission_ruleset: "readonly",
-    complexity: "engineering",
+    complexity: "inspection",
     fold_max_bytes: 8192,
     fold_max_lines: 120,
-    context_token_budget: 12000,
+    context_token_budget: 8192,
   },
   "k8s-triage": {
     id: "k8s-triage",
@@ -410,6 +436,8 @@ export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
 };
 
 const PRESET_ALIASES: Record<string, string> = {
+  "default": "open-evolve",
+  "open_evolve": "open-evolve",
   coding_sandbox: "coding-sandbox",
   "swe-bench": "coding-sandbox",
   swe_bench: "coding-sandbox",
@@ -650,7 +678,7 @@ export class OpenHarnessClient {
       payload.complexity = resolved.complexity;
       payload.fold_max_bytes = resolved.fold_max_bytes;
       payload.fold_max_lines = resolved.fold_max_lines;
-      if (resolved.context_token_budget !== undefined) {
+      if (resolved.context_token_budget !== undefined && resolved.compaction_low_watermark_tokens == null) {
         payload.context_token_budget = resolved.context_token_budget;
       }
       if (resolved.required_commands !== undefined) {
@@ -848,7 +876,7 @@ export class OpenHarnessClient {
     let preset = requestedPreset;
     if (preset === undefined && !sessionId && turnOpts.command_policy_profile === undefined
         && turnOpts.allowed_namespaces === undefined && !(await this.getPolicy()).host_locked) {
-      preset = "guarded-fix";
+      preset = "open-evolve";
     }
     let activeSessionId = sessionId;
     if (!activeSessionId) {

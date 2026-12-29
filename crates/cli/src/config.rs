@@ -18,7 +18,16 @@ use std::sync::Arc;
 use crate::{CliOutput, default_workspace, flag_value, has_help, repeated_flag_values};
 
 const FILE: &str = ".openharness.toml";
-const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--preset repo-doctor|guarded-fix|log-triage|k8s-triage|gpu-doctor|airgap-diag|coding-sandbox] [--namespace <ns>] [--force]\n";
+const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--strict] [--preset open-evolve|repo-doctor|guarded-fix|log-triage|k8s-triage|gpu-doctor|airgap-diag|coding-sandbox] [--namespace <ns>] [--force]\n";
+
+fn choose_preset(requested: Option<String>, strict: bool) -> Result<String, String> {
+    let default = if strict { "guarded-fix" } else { "open-evolve" };
+    let preset = scenario_preset(requested.as_deref().unwrap_or(default))?;
+    if strict && matches!(preset.name.as_str(), "open-evolve" | "coding-sandbox") {
+        return Err("strict mode conflicts with open-evolve / coding-sandbox preset".into());
+    }
+    Ok(preset.name.clone())
+}
 
 pub(super) fn init(args: &[String]) -> CliOutput {
     if has_help(args) {
@@ -27,7 +36,11 @@ pub(super) fn init(args: &[String]) -> CliOutput {
     let workspace = flag_value(args, "--workspace")
         .map(PathBuf::from)
         .unwrap_or_else(default_workspace);
-    let name = flag_value(args, "--preset").unwrap_or_else(|| "guarded-fix".into());
+    let strict = args.iter().any(|arg| arg == "--strict");
+    let name = match choose_preset(flag_value(args, "--preset"), strict) {
+        Ok(name) => name,
+        Err(e) => return CliOutput::err(2, format!("{e}\n")),
+    };
     let preset = match scenario_preset(&name) {
         Ok(preset) => preset,
         Err(e) => return CliOutput::err(2, format!("{e}\n")),
@@ -36,8 +49,9 @@ pub(super) fn init(args: &[String]) -> CliOutput {
         r#"# OpenHarness workspace defaults / 工作区默认设置
 # CLI flags override this file. / 命令行参数可覆盖此文件。
 # repo-doctor (只读体检) | guarded-fix (审批修复) | log-triage (日志排障)
-# coding-sandbox requires external isolation. / 编码沙盒需要外部隔离。
+# Use external isolation for open-evolve and coding-sandbox. / 开放模式请使用外部隔离。
 preset = "{name}"
+strict = {strict}
 
 # Uncomment to override the environment model. / 取消注释可覆盖环境变量指定的模型。
 # model = "gpt-4o-mini"
@@ -65,6 +79,7 @@ preset = "{name}"
 # [experience]
 # enabled = true
 # store_path = "{DEFAULT_EXPERIENCE_STORE}"
+# active_domain_scope = "coding/python"
 # min_similarity_threshold = 0.60
 # top_k = 1
 # max_chars_per_item = 200
@@ -111,6 +126,7 @@ preset = "{name}"
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct WorkspaceDefaults {
+    strict: bool,
     command_policy: Option<CommandPolicy>,
     bundle: Option<BundleSettings>,
     preset: Option<String>,
@@ -210,6 +226,12 @@ impl Settings {
         let defaults = WorkspaceDefaults::load(workspace)?;
         let telemetry = defaults.telemetry(args)?;
         let cluster = ClusterSettings::load(workspace, args, &defaults)?;
+        if cluster.strict
+            && flag_value(args, "--permission")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("full"))
+        {
+            return Err("strict mode conflicts with --permission full".into());
+        }
         let mut experience = cluster.experience.clone().unwrap_or(defaults.experience);
         let experience_store = flag_value(args, "--experience-store")
             .map(PathBuf::from)
@@ -409,6 +431,7 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
 }
 
 pub(super) struct ClusterSettings {
+    pub strict: bool,
     pub preset: Option<String>,
     pub policy: Option<CommandPolicy>,
     pub manifest: Option<BundleManifestV1>,
@@ -446,14 +469,20 @@ impl ClusterSettings {
                     .filter(|p| CommandPolicy::for_profile(p).is_some())
             })
         });
-        let preset = flag_value(args, "--preset")
+        let strict_flag = args.iter().any(|arg| arg == "--strict");
+        let strict = strict_flag || defaults.strict;
+        let requested = flag_value(args, "--preset")
             .or_else(|| locked.clone())
-            .or_else(|| defaults.preset.clone());
+            .or_else(|| {
+                // An explicit strict launch upgrades a previously initialized open workspace.
+                defaults.preset.clone().filter(|s| {
+                    !strict_flag
+                        || !scenario_preset(s).is_ok_and(|p| p.permission_ruleset == "full")
+                })
+            });
+        let preset = Some(choose_preset(requested, strict)?);
         if locked.is_some() && preset != locked {
             return Err("preset conflicts with verified bundle".into());
-        }
-        if let Some(name) = &preset {
-            scenario_preset(name)?;
         }
         let configured = bundle
             .as_ref()
@@ -469,6 +498,7 @@ impl ClusterSettings {
             None => (None, None),
         };
         Ok(Self {
+            strict,
             preset,
             policy,
             manifest,
@@ -482,6 +512,26 @@ impl ClusterSettings {
     pub fn attach_summary(&self, payload: &mut serde_json::Value) {
         use openharness_tools::CommandTier;
         use serde_json::json;
+        if let Some(name) = &self.preset
+            && let Ok(preset) = scenario_preset(name)
+        {
+            payload["preset"] = json!(preset.name);
+            payload["strict"] = json!(self.strict);
+            payload["permission_ruleset"] = json!(preset.permission_ruleset);
+            payload["context_pack_defaults"]["context_token_budget"] =
+                json!(preset.context_token_budget);
+            payload["context_pack_defaults"]["compaction_low_watermark_tokens"] =
+                json!(preset.compaction_low_watermark_tokens);
+            payload["max_output_tokens"] = json!(preset.max_output_tokens);
+            payload["guard_defaults"]["complexity"] = json!(preset.complexity);
+            payload["guard_defaults"]["max_steps"] = json!(preset.max_steps);
+            payload["guard_defaults"]["inspection_loop_threshold"] =
+                json!(preset.inspection_loop_threshold);
+            payload["guard_defaults"]["repeat_call_threshold"] =
+                json!(preset.repeat_call_threshold);
+            payload["context_pack_defaults"]["fold_max_bytes"] = json!(preset.fold_max_bytes);
+            payload["context_pack_defaults"]["fold_max_lines"] = json!(preset.fold_max_lines);
+        }
         payload["command_policy"] = match &self.policy {
             Some(p) => {
                 let ids = |tier| {
@@ -503,7 +553,7 @@ impl ClusterSettings {
         };
         payload["bundle"] = json!(self.manifest.as_ref().map(|m| json!({
             "verified": true, "bundle_id": m.bundle_id, "version": m.version,
-            "bundle_sha256": m.bundle_sha256,
+            "bundle_sha256": m.bundle_sha256, "parent_sha256": m.parent_sha256, "domain_scope": m.domain_scope,
         })));
         *payload = openharness_tools::SecretRedactor::new()
             .redact_value(payload)

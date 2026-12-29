@@ -1,0 +1,13 @@
+name = "airgap-diag"
+description = "Inspect local logs and disk capacity offline."
+permission_ruleset = "readonly"
+complexity = "inspection"
+max_steps = 14
+context_token_budget = 12000
+fold_max_bytes = 8192
+fold_max_lines = 120
+command_policy_profile = "airgap-diag"
+strict_disable_shell = true
+repeat_call_threshold = 2
+inspection_loop_threshold = 5
+check_git_hygiene = false

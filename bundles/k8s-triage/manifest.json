@@ -1,0 +1,27 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "k8s-triage",
+  "version": "0.3.0",
+  "domain": "ops",
+  "domain_scope": "ops/k8s",
+  "parent_sha256": null,
+  "preset": "k8s-triage",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "policy.toml",
+      "role": "policy",
+      "bytes": 10775,
+      "sha256": "589cf44d4d3ce01ba3f2bd7c92c8ca037b3817c908e0d5747fc3215ce6c98cb4"
+    },
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 407,
+      "sha256": "10254a6ecefca257137eb01481dd428ef792e0fa87095bd3ad4745545e1c03e5"
+    }
+  ],
+  "bundle_sha256": "376a975a6e08d24ebaa6cbb28aebb122e7bd33824195a01c004f3d998f784dbc"
+}

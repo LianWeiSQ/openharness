@@ -7,6 +7,8 @@ on:
       - "Cargo.lock"
       - "Dockerfile"
       - "crates/**"
+      - "bundles/**"
+      - "sdk/**"
       - "examples/**"
       - "tests/**"
       - ".github/workflows/rust.yml"
@@ -18,6 +20,8 @@ on:
       - "Cargo.lock"
       - "Dockerfile"
       - "crates/**"
+      - "bundles/**"
+      - "sdk/**"
       - "examples/**"
       - "tests/**"
       - ".github/workflows/rust.yml"
@@ -44,3 +48,4 @@ jobs:
           cargo run -p openharness-core --example embed_guard_and_fold
           python3 examples/01_sidecar_approval_sse.py
           python3 examples/02_context_fold_and_guard.py
+          python3 -m unittest sdk/python/test_openharness_sdk.py

@@ -28,8 +28,13 @@ const DEFAULT_SENSITIVE_FILENAMES: &[&str] = &[
 
 const DEFAULT_SENSITIVE_EXTENSIONS: &[&str] = &[".kubeconfig", ".pem", ".key", ".p12", ".pfx"];
 
-const DEFAULT_SENSITIVE_RELATIVE_PATHS: &[&str] =
-    &[".git/credentials", ".kube/config", "serviceaccount/token"];
+const DEFAULT_SENSITIVE_RELATIVE_PATHS: &[&str] = &[
+    ".git/credentials",
+    ".git/config",
+    ".git/hooks",
+    ".kube/config",
+    "serviceaccount/token",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -282,6 +287,9 @@ impl WorkspaceBoundary {
             .iter()
             .any(|ext| lower_name.ends_with(ext))
         {
+            return true;
+        }
+        if lower_rel.starts_with(".git/hooks/") || lower_rel.contains("/.git/hooks/") {
             return true;
         }
         if DEFAULT_SENSITIVE_RELATIVE_PATHS

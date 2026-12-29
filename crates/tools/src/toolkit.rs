@@ -186,6 +186,7 @@ const BENCHMARK_MODE_ENV: &str = "OPENAGENT_BENCHMARK_MODE";
 
 const SOURCE_ONLY_SCAN_IGNORE: &[&str] = &[
     ".git/",
+    ".openharness/",
     ".openagent/",
     ".runtime_http/",
     ".claude/",
@@ -1346,6 +1347,7 @@ fn should_skip_isolation_entry(name: &OsStr) -> bool {
     matches!(
         name.to_str().unwrap_or_default(),
         ".git"
+            | ".openharness"
             | ".openagent"
             | ".runtime_http"
             | ".claude"
@@ -1438,6 +1440,7 @@ pub struct ToolContext {
     pub require_read_before_write: bool,
     pub permission_manager: Option<PermissionManager>,
     pub dangerously_skip_permissions: bool,
+    pub allow_workspace_delete: bool,
     pub read_files: BTreeSet<PathBuf>,
     pub memory: BTreeMap<String, Value>,
     pub todos: Vec<TodoItem>,
@@ -1465,6 +1468,7 @@ impl ToolContext {
             require_read_before_write: true,
             permission_manager: None,
             dangerously_skip_permissions: false,
+            allow_workspace_delete: false,
             read_files: BTreeSet::new(),
             memory: BTreeMap::new(),
             todos: Vec::new(),
@@ -3373,14 +3377,7 @@ pub fn exclusive_schema(
 
 #[must_use]
 pub fn blocked_command(command: &str) -> Option<String> {
-    let regex = Regex::new(
-        r"(?i)(?:^|[;&|]\s*)(rm|rmdir|del|erase|deltree|remove-item|shred|unlink)(?:\s|$)",
-    )
-    .ok()?;
-    regex
-        .captures(command)
-        .and_then(|captures| captures.get(1))
-        .map(|matched| matched.as_str().to_string())
+    command_boundary::blocked(command, false)
 }
 
 #[must_use]
@@ -3957,7 +3954,7 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let workdir = optional_string_arg(&input, "workdir")?;
     let description = optional_string_arg(&input, "description")?.unwrap_or_default();
     if !benchmark_mode_allows_shell_command(ctx)
-        && let Some(blocked) = blocked_command(&command)
+        && let Some(blocked) = command_boundary::blocked(&command, ctx.allow_workspace_delete)
     {
         return Err(ToolExecError::plain(format!(
             "{blocked} command is disabled for security reasons"

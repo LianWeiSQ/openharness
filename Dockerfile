@@ -1,7 +1,8 @@
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.96-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY bundles ./bundles
 RUN cargo build --release --bin openharness
 
 FROM debian:bookworm-slim

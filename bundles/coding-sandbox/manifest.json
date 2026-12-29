@@ -1,0 +1,27 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "coding-sandbox",
+  "version": "0.3.0",
+  "domain": "coding",
+  "domain_scope": "coding",
+  "parent_sha256": null,
+  "preset": "coding-sandbox",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 443,
+      "sha256": "39ffcab8cd1e7d53cd0aaa594e990009325e8c9ea3840f4565d6e9cba24660da"
+    },
+    {
+      "path": "system_prompt.txt",
+      "role": "system_prompt",
+      "bytes": 611,
+      "sha256": "60f72df3c1c536a0077860f2f53927468fd61386aa852fb6d23806ad5b94c001"
+    }
+  ],
+  "bundle_sha256": "6fb4caf0af47ae2d51a6d50bd897e5389ac625374170c8c75d86d0a4e6c1fc16"
+}

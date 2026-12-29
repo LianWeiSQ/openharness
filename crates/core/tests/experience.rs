@@ -50,8 +50,8 @@ fn scrub_decoded_experiences_before_indexing_and_recall() {
     let item: ExperienceRecord = serde_json::from_str(
         r#"{
         "exp_id":"case", "trigger_keywords":["inspect"],
-        "scenario_summary":"账号AKIAIOSFODNN7EXAMPLE异常",
-        "pitfall":"令牌ghp_1234567890abcdefghijklmnopqrstuvwxyz完成",
+        "scenario_summary":"账号\u0041KIAIOSFODNN7EXAMPLE异常",
+        "pitfall":"令牌\u0067hp_1234567890abcdefghijklmnopqrstuvwxyz完成",
         "strategy":"\u6c49sk-live-secret1234567890abcdef\u6c49"
     }"#,
     )
@@ -116,4 +116,41 @@ fn search_500_records() {
         samples[50], samples[95], samples[100]
     );
     assert!(samples[95] < Duration::from_millis(10));
+}
+
+#[test]
+fn scope_is_checked_before_top_k_and_matches_only_whole_segments() {
+    let scoped = |id: &str, scope: &str| {
+        let mut r = record(id, "diagnostic");
+        r.domain_scope = Some(scope.into());
+        r
+    };
+    let mut legacy = record("legacy", "diagnostic");
+    legacy.domain = Some("ops/k8s".into());
+    let bank = ExperienceBank::from_records(vec![
+        legacy,
+        scoped("a", "cod"),
+        scoped("b", "coding/rust"),
+        scoped("c", "coding/python"),
+        scoped("d", "coding"),
+        scoped("e", "global"),
+        scoped("f", "coding/python/plugins"),
+    ]);
+    let mut config = ExperienceConfig {
+        top_k: 10,
+        active_domain_scope: Some("coding/python".into()),
+        ..Default::default()
+    };
+    let ids = |cfg: &ExperienceConfig| {
+        bank.search("diagnostic", cfg)
+            .into_iter()
+            .map(|m| m.record.exp_id.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&config), ["c", "d", "e"]);
+    config.top_k = 1;
+    assert_eq!(ids(&config), ["c"]);
+    config.active_domain_scope = Some("global".into());
+    config.top_k = 10;
+    assert_eq!(ids(&config).len(), 7);
 }

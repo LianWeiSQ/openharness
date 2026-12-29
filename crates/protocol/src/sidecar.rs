@@ -69,6 +69,8 @@ pub enum TurnStopReason {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RecalledExperience {
+    #[serde(default)]
+    pub domain_scope: String,
     pub exp_id: String,
     pub similarity: f64,
     pub source_trace_ids: Vec<String>,
@@ -79,6 +81,9 @@ pub struct RecalledExperience {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct KernelProtection {
+    pub active_bundle_sha256: Option<String>,
+    pub parent_sha256: Option<String>,
+    pub domain_scope: Option<String>,
     pub lease_fencing_token: u64,
     pub policy_blocked_commands: u64,
     pub effect_receipt_hits: u64,

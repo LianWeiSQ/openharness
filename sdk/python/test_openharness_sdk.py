@@ -253,7 +253,7 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
             resolve_preset("nonexistent-preset")
 
     def test_cluster_profiles_and_policy_fallback(self) -> None:
-        self.assertEqual(len(BUILTIN_PRESETS), 7)
+        self.assertEqual(len(BUILTIN_PRESETS), 8)
         for name in ("k8s-triage", "gpu-doctor", "airgap-diag"):
             preset = resolve_preset(name.replace("-", "_"))
             self.assertEqual(preset, resolve_preset(name))
@@ -272,7 +272,8 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
         client = OpenHarnessClient("http://127.0.0.1")
         for locked, options, expected in (
             (True, {}, None),
-            (False, {}, "guarded-fix"),
+            (False, {}, "open-evolve"),
+            (False, {"preset": "guarded-fix"}, "guarded-fix"),
             (False, {"preset": None}, None),
         ):
             with self.subTest(locked=locked, options=options), patch.object(
@@ -612,6 +613,37 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         proc.kill()
 
+    def test_strict_serve_pauses_writes_while_default_serve_runs_them(self) -> None:
+        for strict in (False, True):
+            flags = ["--strict"] if strict else []
+            with tempfile.TemporaryDirectory() as workspace, self._cluster_client(
+                Path(workspace), *flags
+            ) as client:
+                self.assertEqual(client.get_policy()["host_locked"], strict)
+                if strict:
+                    with self.assertRaises(OpenHarnessError) as err:
+                        client.create_session(preset="open-evolve")
+                    self.assertEqual(err.exception.status_code, 403)
+                    self.assertIn("session_id", client.create_session(preset="guarded-fix"))
+                    with self.assertRaises(OpenHarnessError) as err:
+                        client.create_session(permission_ruleset="full")
+                    self.assertEqual(err.exception.status_code, 403)
+                approvals = []
+                def approve(request):
+                    self.assertFalse(Path(workspace, "PATCHED.txt").exists())
+                    approvals.append(request["tool_name"])
+                    return True
+                Path(workspace, "incident.log").write_text("ok")
+                turn = client.run_with_approval(
+                    f"Review PATCHED.txt with strict={strict}",
+                    on_approval=approve, provider="openai", model="mock-e2e-model",
+                    base_url=f"http://127.0.0.1:{self.mock_port}",
+                    wire_api="chat_completions", max_steps=6,
+                )
+                self.assertEqual(approvals, ["write"] if strict else [])
+                self.assertEqual(turn["preset"], "guarded-fix" if strict else "open-evolve")
+                self.assertTrue(Path(workspace, "PATCHED.txt").exists())
+
     def test_cluster_policy_enforced_through_live_sdk_and_sse(self) -> None:
         client = OpenHarnessClient(self.base_url, auth_token=self.auth_token)
         self.assertFalse(client.get_policy()["enabled"])
@@ -647,6 +679,55 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
             self.assertEqual(len(blocks), 1)
             self.assertEqual(blocks[0]["kernel_protection"]["policy_blocked_commands"], 1)
             self.assertFalse((Path(workspace) / "shell-ran").exists())
+
+    def test_v2_snapshot_produces_scoped_trajectory(self) -> None:
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            (root / "incident.log").write_text("ok", encoding="utf-8")
+            bundle = root / "trial.openharness"
+            bundle.mkdir()
+            records = [
+                {"exp_id": scope, "domain_scope": scope, "strategy": "Inspect the log",
+                 "trigger_keywords": ["inspect"]}
+                for scope in ("ops/k8s", "coding", "coding/rust")
+            ]
+            files = []
+            for name, role, data in (
+                ("policy.toml", "policy", 'preset = "open-evolve"\n'),
+                ("experiences.jsonl", "experiences", "".join(json.dumps(r) + "\n" for r in records)),
+            ):
+                raw = data.encode()
+                (bundle / name).write_bytes(raw)
+                files.append({"path": name, "role": role, "bytes": len(raw),
+                              "sha256": hashlib.sha256(raw).hexdigest()})
+            canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+            manifest = {
+                "schema_version": "openharness.bundle.v2", "bundle_id": "trial",
+                "version": "1", "domain": "coding", "domain_scope": "coding/python",
+                "parent_sha256": "a" * 64, "preset": "open-evolve", "issuer": "agent-eval",
+                "created_at_ms": 1, "gate_summary": {"passed": True}, "files": files,
+                "bundle_sha256": hashlib.sha256(canonical).hexdigest(),
+            }
+            (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self._cluster_client(root, "--bundle", str(bundle)) as client:
+                self.assertEqual([r["exp_id"] for r in client.list_experiences()], ["coding"])
+                turn = client.run_with_approval(
+                    "Inspect snapshot", provider="openai", model="mock-e2e-model",
+                    base_url=f"http://127.0.0.1:{self.mock_port}", wire_api="chat_completions",
+                )
+                path = root / ".openharness" / "sessions" / turn["session_id"] / "trajectory.jsonl"
+                row = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(row["schema_version"], "2.0")
+                self.assertEqual(row["engine_type"], "openharness")
+                self.assertEqual(row["stop_reason"], "completed")
+                lineage = row["kernel_protection"]
+                self.assertEqual(lineage["active_bundle_sha256"], manifest["bundle_sha256"])
+                self.assertEqual(lineage["parent_sha256"], manifest["parent_sha256"])
+                self.assertEqual(lineage["domain_scope"], "coding/python")
+                self.assertEqual(
+                    [(r["exp_id"], r["domain_scope"]) for r in lineage["recalled_experiences"]],
+                    [("coding", "coding")],
+                )
 
     def test_policy_from_workspace_and_verified_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as workspace:

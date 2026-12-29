@@ -1,167 +1,84 @@
 //! Shared scenario defaults. Explicit session and turn options are applied last.
-use crate::{
-    ContextBudgetConfig, DEFAULT_FOLD_MAX_BYTES, DEFAULT_FOLD_MAX_LINES,
-    DEFAULT_INSPECTION_LOOP_THRESHOLD, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_REPEAT_CALL_THRESHOLD,
-    TaskComplexity, TurnConfig,
-};
+use crate::{ContextBudgetConfig, TaskComplexity, TurnConfig};
 use openharness_protocol::{
     PermissionAction, PermissionManager, PermissionRuleset, permission_rule,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScenarioPreset {
-    pub name: &'static str,
-    pub description: &'static str,
-    pub permission_ruleset: &'static str,
+    pub name: String,
+    pub description: String,
+    pub permission_ruleset: String,
     pub complexity: TaskComplexity,
     pub max_steps: u64,
     pub context_token_budget: u64,
     pub fold_max_bytes: usize,
     pub fold_max_lines: usize,
-    pub command_policy_profile: Option<&'static str>,
+    pub command_policy_profile: Option<String>,
     pub strict_disable_shell: bool,
     pub repeat_call_threshold: usize,
     pub inspection_loop_threshold: usize,
     pub max_output_tokens: Option<u64>,
     pub compaction_low_watermark_tokens: Option<u64>,
-    pub default_system_prompt: Option<&'static str>,
+    pub default_system_prompt: Option<String>,
     pub check_git_hygiene: bool,
 }
 
-const CODING_SANDBOX_SYSTEM_PROMPT: &str = include_str!("../../tools/prompts/coding_sandbox.txt");
+pub static PRESETS: LazyLock<Vec<ScenarioPreset>> = LazyLock::new(|| {
+    fn parse(source: &str, prompt: Option<&str>) -> ScenarioPreset {
+        let mut p: ScenarioPreset = toml::from_str(source).expect("embedded preset");
+        p.default_system_prompt = prompt.map(str::to_owned);
+        p
+    }
+    vec![
+        parse(
+            include_str!("../../../bundles/open-evolve/preset.toml"),
+            Some(include_str!(
+                "../../../bundles/open-evolve/system_prompt.txt"
+            )),
+        ),
+        parse(
+            include_str!("../../../bundles/repo-doctor/preset.toml"),
+            None,
+        ),
+        parse(
+            include_str!("../../../bundles/guarded-fix/preset.toml"),
+            None,
+        ),
+        parse(
+            include_str!("../../../bundles/log-triage/preset.toml"),
+            None,
+        ),
+        parse(
+            include_str!("../../../bundles/k8s-triage/preset.toml"),
+            None,
+        ),
+        parse(
+            include_str!("../../../bundles/gpu-doctor/preset.toml"),
+            None,
+        ),
+        parse(
+            include_str!("../../../bundles/airgap-diag/preset.toml"),
+            None,
+        ),
+        parse(
+            include_str!("../../../bundles/coding-sandbox/preset.toml"),
+            Some(include_str!(
+                "../../../bundles/coding-sandbox/system_prompt.txt"
+            )),
+        ),
+    ]
+});
 
-pub const PRESETS: &[ScenarioPreset] = &[
-    ScenarioPreset {
-        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
-        max_output_tokens: None,
-        compaction_low_watermark_tokens: None,
-        default_system_prompt: None,
-        check_git_hygiene: false,
-        command_policy_profile: None,
-        strict_disable_shell: false,
-        name: "repo-doctor",
-        description: "Inspect repository structure and risks with read-only tools.",
-        permission_ruleset: "readonly",
-        complexity: TaskComplexity::Inspection,
-        max_steps: 12,
-        context_token_budget: 16_384,
-        fold_max_bytes: DEFAULT_FOLD_MAX_BYTES,
-        fold_max_lines: DEFAULT_FOLD_MAX_LINES,
-        repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
-    },
-    ScenarioPreset {
-        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
-        max_output_tokens: None,
-        compaction_low_watermark_tokens: None,
-        default_system_prompt: None,
-        check_git_hygiene: false,
-        command_policy_profile: None,
-        strict_disable_shell: false,
-        name: "guarded-fix",
-        description: "Ask before edits or commands and check required deliverables.",
-        permission_ruleset: "plan_only",
-        complexity: TaskComplexity::Engineering,
-        max_steps: 24,
-        context_token_budget: DEFAULT_MAX_INPUT_TOKENS,
-        fold_max_bytes: DEFAULT_FOLD_MAX_BYTES,
-        fold_max_lines: DEFAULT_FOLD_MAX_LINES,
-        repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
-    },
-    ScenarioPreset {
-        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
-        max_output_tokens: None,
-        compaction_low_watermark_tokens: None,
-        default_system_prompt: None,
-        check_git_hygiene: false,
-        command_policy_profile: None,
-        strict_disable_shell: false,
-        name: "log-triage",
-        description: "Investigate large logs with early folding and a short context window.",
-        permission_ruleset: "readonly",
-        complexity: TaskComplexity::Inspection,
-        max_steps: 12,
-        context_token_budget: 8192,
-        fold_max_bytes: 8 * 1024,
-        fold_max_lines: 120,
-        repeat_call_threshold: 2,
-    },
-    ScenarioPreset {
-        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
-        max_output_tokens: None,
-        compaction_low_watermark_tokens: None,
-        default_system_prompt: None,
-        check_git_hygiene: false,
-        name: "k8s-triage",
-        description: "Investigate Kubernetes workloads and request approval for targeted repairs.",
-        permission_ruleset: "plan_only",
-        complexity: TaskComplexity::Engineering,
-        max_steps: 16,
-        context_token_budget: 16384,
-        fold_max_bytes: 8192,
-        fold_max_lines: 120,
-        repeat_call_threshold: 2,
-        command_policy_profile: Some("k8s-triage"),
-        strict_disable_shell: true,
-    },
-    ScenarioPreset {
-        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
-        max_output_tokens: None,
-        compaction_low_watermark_tokens: None,
-        default_system_prompt: None,
-        check_git_hygiene: false,
-        name: "gpu-doctor",
-        description: "Diagnose GPU and node faults and request approval for isolation.",
-        permission_ruleset: "plan_only",
-        complexity: TaskComplexity::Engineering,
-        max_steps: 16,
-        context_token_budget: 16384,
-        fold_max_bytes: 8192,
-        fold_max_lines: 120,
-        repeat_call_threshold: 2,
-        command_policy_profile: Some("gpu-doctor"),
-        strict_disable_shell: true,
-    },
-    ScenarioPreset {
-        inspection_loop_threshold: DEFAULT_INSPECTION_LOOP_THRESHOLD,
-        max_output_tokens: None,
-        compaction_low_watermark_tokens: None,
-        default_system_prompt: None,
-        check_git_hygiene: false,
-        name: "airgap-diag",
-        description: "Inspect local logs and disk capacity offline.",
-        permission_ruleset: "readonly",
-        complexity: TaskComplexity::Inspection,
-        max_steps: 14,
-        context_token_budget: 12000,
-        fold_max_bytes: 8192,
-        fold_max_lines: 120,
-        repeat_call_threshold: 2,
-        command_policy_profile: Some("airgap-diag"),
-        strict_disable_shell: true,
-    },
-    ScenarioPreset {
-        name: "coding-sandbox",
-        description: "Long-horizon coding in an externally isolated sandbox with full workspace tools.",
-        permission_ruleset: "full",
-        complexity: TaskComplexity::MultiFile,
-        max_steps: 48,
-        context_token_budget: 128_000,
-        fold_max_bytes: DEFAULT_FOLD_MAX_BYTES,
-        fold_max_lines: DEFAULT_FOLD_MAX_LINES,
-        repeat_call_threshold: DEFAULT_REPEAT_CALL_THRESHOLD,
-        inspection_loop_threshold: 8,
-        max_output_tokens: Some(16_384),
-        compaction_low_watermark_tokens: Some(80_000),
-        command_policy_profile: None,
-        strict_disable_shell: false,
-        default_system_prompt: Some(CODING_SANDBOX_SYSTEM_PROMPT),
-        check_git_hygiene: true,
-    },
-];
+pub fn builtin_presets() -> &'static [ScenarioPreset] {
+    PRESETS.as_slice()
+}
 
 pub fn scenario_preset(name: &str) -> Result<&'static ScenarioPreset, String> {
     let name = match name {
+        "open_evolve" | "default" => "open-evolve",
         "coding_sandbox" | "swe-bench" | "swe_bench" => "coding-sandbox",
         _ => name,
     };
@@ -186,10 +103,11 @@ impl TurnConfig {
         let preset = scenario_preset(name)?;
         self.command_policy = preset
             .command_policy_profile
+            .as_deref()
             .and_then(openharness_tools::CommandPolicy::for_profile);
-        self.preset = Some(preset.name.into());
+        self.preset = Some(preset.name.clone());
         self.permission_ruleset =
-            parse_ruleset(preset.permission_ruleset).expect("built-in ruleset");
+            parse_ruleset(&preset.permission_ruleset).expect("built-in ruleset");
         self.guard.complexity = preset.complexity;
         self.guard.explicit_max_steps = Some(preset.max_steps);
         self.guard.repeat_call_threshold = preset.repeat_call_threshold;
@@ -203,7 +121,7 @@ impl TurnConfig {
                 .with_watermarks(preset.context_token_budget, low)
         });
         if self.system_prompt.is_none() {
-            self.system_prompt = preset.default_system_prompt.map(str::to_owned);
+            self.system_prompt = preset.default_system_prompt.clone();
         }
         self.handover_hygiene.check_git_hygiene = preset.check_git_hygiene;
         Ok(())
@@ -255,5 +173,46 @@ impl TurnConfig {
             }
         }
         manager
+    }
+}
+
+#[test]
+fn builtin_manifests_verify_all_files() {
+    use crate::{BUNDLE_MANIFEST_SCHEMA_VERSION, VerifiedAssetBundle};
+    use std::{fs, path::Path};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles");
+    let presets = builtin_presets();
+    assert_eq!(presets.len(), 8);
+    assert_eq!(
+        fs::read_dir(&root)
+            .expect("bundles")
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count(),
+        presets.len()
+    );
+    for p in presets {
+        let dir = root.join(&p.name);
+        let b = VerifiedAssetBundle::load_and_verify(&dir).expect("valid embedded bundle");
+        assert_eq!(b.manifest.schema_version, BUNDLE_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(b.manifest.preset.as_ref(), Some(&p.name));
+        assert_eq!(b.manifest.issuer, "openharness");
+        assert!(b.manifest.parent_sha256.is_none());
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+                .expect("JSON");
+        assert_eq!(raw.as_object().expect("object").len(), 12);
+        assert_eq!(
+            serde_json::to_value(&b.manifest).expect("serialized manifest"),
+            raw
+        );
+        assert_eq!(
+            b.command_policy,
+            openharness_tools::CommandPolicy::for_profile(&p.name)
+        );
+        assert_eq!(
+            fs::read_dir(dir).expect("bundle").count(),
+            b.manifest.files.len() + 1
+        );
     }
 }

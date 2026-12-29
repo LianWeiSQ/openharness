@@ -1,0 +1,13 @@
+name = "k8s-triage"
+description = "Investigate Kubernetes workloads and request approval for targeted repairs."
+permission_ruleset = "plan_only"
+complexity = "engineering"
+max_steps = 16
+context_token_budget = 16384
+fold_max_bytes = 8192
+fold_max_lines = 120
+command_policy_profile = "k8s-triage"
+strict_disable_shell = true
+repeat_call_threshold = 2
+inspection_loop_threshold = 5
+check_git_hygiene = false

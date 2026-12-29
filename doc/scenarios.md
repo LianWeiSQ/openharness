@@ -1,9 +1,11 @@
 # Scenario Playbooks: CLI, Web Studio & 5-Line Embed SDKs
 
-OpenHarness provides six scenario presets across its CLI (`openharness`), single-file interactive Web Console (`crates/http/assets/studio.html`), and zero-dependency Python / TypeScript client SDKs (`sdk/python/openharness.py`, `sdk/ts/openharness.ts`).
+OpenHarness provides eight scenario presets across its CLI (`openharness`), single-file interactive Web Console (`crates/http/assets/studio.html`), and zero-dependency Python / TypeScript client SDKs (`sdk/python/openharness.py`, `sdk/ts/openharness.ts`).
 
 | Preset ID | Scenario | Permissions | Complexity Budget | Output Folding | Key Guardrails |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `open-evolve` | Default tool building and verification | `full` | `multi_file` (48 steps) | 16 KiB / 200 lines | 128k/80k compaction and workspace cleanup |
+| `coding-sandbox` | Externally isolated coding | `full` | `multi_file` (48 steps) | 16 KiB / 200 lines | Coding prompt and Git hygiene check |
 | `repo-doctor` | Repository security & health check | `readonly` | `inspection` (12 steps) | 16 KiB / 200 lines | Workspace path boundary, automatic secret redaction |
 | `guarded-fix` | Controlled bugfix with inline approval | `plan_only` | `engineering` (24 steps) | 16 KiB / 200 lines | Auto-allow reads, pause writes/commands for approval, `required_commands` closeout |
 | `log-triage` | Multi-thousand-line error log triage | `readonly` | `inspection` (12 steps) | 8 KiB / 120 lines | Compact folding, `8192` token budget and paginated artifact slices |
@@ -15,7 +17,7 @@ OpenHarness provides six scenario presets across its CLI (`openharness`), single
 
 ## Quick Setup
 
-Start the Sidecar daemon on your target repository:
+Use an isolated workspace with the default `open-evolve` preset. For manual approval use `openharness serve --strict`. Use `openharness init --strict` to persist this choice.
 
 ```bash
 cargo build --release --bin openharness
@@ -40,7 +42,7 @@ Scans directory layout, risky configs, and bug hazards strictly in read-only mod
 ```bash
 openharness run "Scan repository structure, config hazards, and error-handling gaps" \
   --workspace . \
-  --permission readonly \
+  --preset repo-doctor \
   --complexity inspection
 ```
 
@@ -90,7 +92,7 @@ Allows read-only inspection (`read`, `grep`, `glob`, `ls`) automatically, pauses
 # Interactive or CI-trusted headless run (--yes approves `ask` rules automatically)
 openharness run "Fix the off-by-one boundary bug in pricing.py and run unit tests" \
   --workspace . \
-  --permission plan_only \
+  --preset guarded-fix \
   --complexity engineering \
   --yes
 ```
@@ -143,8 +145,7 @@ Keeps multi-thousand-line crash dumps and service logs from blowing up prompt co
 ```bash
 openharness run "Isolate the first root-cause stack trace in incident.log" \
   --workspace /var/log/my-service \
-  --permission readonly \
-  --complexity engineering
+  --preset log-triage
 
 # Inspect folded artifacts recorded for a session
 openharness session list --workspace /var/log/my-service
@@ -252,11 +253,11 @@ These examples omit the approval callback, so a requested mutation is denied.
 
 ### Verified assets in `.openharness`
 
-Pass `--bundle .openharness/assets` to `doctor`, `serve` or `run`, or set `dir = ".openharness/assets"` under `[bundle]` in the workspace TOML. The directory contains `manifest.json` and the listed data files. The supported roles are `policy` for `policy.toml`, `experiences` for `experiences.jsonl`, and `rbac` for YAML files. RBAC files are verified only. No deployment is performed.
+Pass `--bundle .openharness/assets` to `doctor`, `serve` or `run`, or set `dir = ".openharness/assets"` under `[bundle]` in the workspace TOML. The directory contains `manifest.json` and the listed data files. The supported roles are `policy` for `policy.toml`, `experiences` for `experiences.jsonl`, `rbac` for YAML files, `preset` for `preset.toml` and `system_prompt` for `system_prompt.txt`. RBAC files are verified only. No deployment is performed.
 
-The manifest uses `schema_version = "openharness.bundle.v1"`, `bundle_id`, `version`, `domain`, `issuer`, `created_at_ms`, `files` and `bundle_sha256`. Optional fields include `preset` and `gate_summary`. Each file entry records a relative `path`, `role`, byte count `bytes` and lowercase hex `sha256`. Compute `bundle_sha256` over the compact UTF-8 JSON encoding of the `files` array with sorted object keys and original array order.
+The manifest uses `schema_version = "openharness.bundle.v2"`, `bundle_id`, `version`, `domain`, `issuer`, `created_at_ms`, `files` and `bundle_sha256`. Set `domain_scope` and `parent_sha256` (null for a root, otherwise the parent digest). The reader also accepts `openharness.bundle.v1`. Optional fields include `preset` and `gate_summary`. Each file entry records a relative `path`, `role`, byte count `bytes` and lowercase hex `sha256`. Compute `bundle_sha256` over the compact UTF-8 JSON encoding of the `files` array with sorted object keys and original array order.
 
-Loading rejects path escapes, executable content or permissions, mismatched sizes or hashes, and invalid policies. Experience records are redacted before use. The v1 digest checks the file inventory and contents. It does not authenticate the issuer or cover other manifest metadata. Distribute the complete bundle through a trusted channel and verify any publisher signature separately.
+Loading rejects path escapes, executable content or permissions, mismatched sizes or hashes, and invalid policies. Experience records are redacted before use. The v2 digest checks the file inventory and contents. It does not authenticate the issuer or cover other manifest metadata. Distribute the complete bundle through a trusted channel and verify any publisher signature separately.
 
 ## 4. Experience Recall Ablation & Langfuse Trace Provenance (`[experience]`)
 
