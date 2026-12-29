@@ -912,6 +912,35 @@ fn utf8_multilingual_compaction_and_context_pack_adapter_never_panic_on_char_bou
 }
 
 #[test]
+fn coding_budget_overrides_rederive_dependent_watermarks() {
+    let mut turn = TurnConfig::new(".", "session", "turn", "task");
+    turn.apply_preset("coding-sandbox").expect("preset");
+    turn.set_context_budget(None, None, None);
+    let budget = turn.compaction.as_ref().expect("preset budget");
+    assert_eq!(budget.high_watermark_tokens, Some(128_000));
+    assert_eq!(budget.low_watermark_tokens, Some(80_000));
+
+    turn.set_context_budget(None, Some(64_000), None);
+    let budget = turn.compaction.as_ref().expect("high override");
+    assert_eq!(budget.effective_high_watermark(), 64_000);
+    assert_eq!(budget.effective_low_watermark(), 40_000);
+    assert_eq!(budget.low_watermark_tokens, None);
+
+    turn.set_context_budget(None, None, Some(35_000));
+    let budget = turn.compaction.as_ref().expect("low override");
+    assert_eq!(budget.effective_high_watermark(), 64_000);
+    assert_eq!(budget.effective_low_watermark(), 35_000);
+
+    turn.apply_preset("coding-sandbox").expect("preset");
+    turn.set_context_budget(Some(32_000), None, None);
+    let budget = turn.compaction.as_ref().expect("limit override");
+    assert_eq!(budget.high_watermark_tokens, None);
+    assert_eq!(budget.low_watermark_tokens, None);
+    assert_eq!(budget.effective_high_watermark(), 32_000);
+    assert_eq!(budget.effective_low_watermark(), 20_000);
+}
+
+#[test]
 fn r6_hysteresis_freezes_the_summary_and_appends_until_the_next_crossing() {
     let budget = ContextBudgetConfig::from_input_limit(2400).with_watermarks(2400, 1200);
     assert_eq!(

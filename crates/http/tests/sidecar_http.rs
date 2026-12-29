@@ -2264,6 +2264,72 @@ fn r4_final_step_keeps_tools_and_reports_budget_without_executing_calls() {
 }
 
 #[test]
+fn coding_budget_overrides_compact_to_five_eighths_on_the_wire() {
+    let explicit_defaults = json!({
+        "preset": "coding-sandbox",
+        "compaction_high_watermark_tokens": 128_000,
+        "compaction_low_watermark_tokens": 80_000,
+    });
+    for (session, last_turn, high) in [
+        (
+            json!({"preset":"coding-sandbox","compaction_high_watermark_tokens":64000}),
+            json!({"prompt":"finish"}),
+            64_000_usize,
+        ),
+        (
+            json!({"preset":"coding-sandbox"}),
+            json!({"prompt":"finish","context_token_budget":32000}),
+            32_000,
+        ),
+        (
+            explicit_defaults.clone(),
+            json!({"prompt":"finish","compaction_high_watermark_tokens":64000}),
+            64_000,
+        ),
+        (
+            explicit_defaults,
+            json!({"prompt":"finish","context_budget":32000}),
+            32_000,
+        ),
+    ] {
+        // At four ASCII letters per token, the two latest replies fit under
+        // high but only the latest fits under low, including tool overhead.
+        let latest = "c".repeat(high * 2);
+        let (turns, requests, _, events) = captured_turns(
+            vec![
+                answer(&"a".repeat(high * 2)),
+                answer(&"b".repeat(high)),
+                answer(&latest),
+                answer("done"),
+            ],
+            session,
+            vec![
+                json!({"prompt":"first"}),
+                json!({"prompt":"second"}),
+                json!({"prompt":"third"}),
+                last_turn,
+            ],
+        );
+        assert_eq!(turns[3]["status"], "completed");
+        let projection = events[3]
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).expect("event"))
+            .find(|event| event["method"] == "context/compacted")
+            .expect("crossed high watermark");
+        let tokens = projection["params"]["projected_tokens"]
+            .as_u64()
+            .expect("tokens");
+        assert!(
+            tokens <= (high * 5 / 8) as u64,
+            "projected {tokens} at high {high}"
+        );
+        let messages = requests[3]["messages"].as_array().expect("wire");
+        assert!(messages.iter().any(|m| m["content"] == latest));
+    }
+}
+
+#[test]
 fn r8_coding_preset_and_invalid_generation_settings() {
     let root = temp_dir("coding");
     let handle = server(&root);
@@ -2286,6 +2352,7 @@ fn r8_coding_preset_and_invalid_generation_settings() {
         json!({"temperature":2.1}),
         json!({"max_tokens":0}),
         json!({"compaction_low_watermark_tokens":101,"compaction_high_watermark_tokens":100}),
+        json!({"preset":"coding-sandbox","compaction_high_watermark_tokens":64000,"compaction_low_watermark_tokens":80000}),
         json!({"compaction_high_watermark_tokens":0}),
     ] {
         post(&addr, "/v1/sessions", invalid, 400);

@@ -266,8 +266,13 @@ impl TurnConfig {
                 .compaction
                 .get_or_insert_with(|| ContextBudgetConfig::from_input_limit(cap));
             budget.max_input_tokens = cap;
-            budget.high_watermark_tokens = high.or(budget.high_watermark_tokens);
-            budget.low_watermark_tokens = low.or(budget.low_watermark_tokens);
+            // A new cap or trigger invalidates the preset's dependent defaults.
+            if limit.is_some() || high.is_some() {
+                budget.high_watermark_tokens = high;
+                budget.low_watermark_tokens = low;
+            } else if low.is_some() {
+                budget.low_watermark_tokens = low;
+            }
         }
     }
 

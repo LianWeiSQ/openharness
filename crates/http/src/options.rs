@@ -63,6 +63,16 @@ impl Options {
     fn parse(body: &Value, inherited: &BTreeMap<String, Value>) -> Result<Self, String> {
         let fields = body.as_object().ok_or("expected a JSON object")?;
         let mut settings = json!(inherited);
+        // Reset dependent session defaults before merging and validating the
+        // turn's explicit fields, regardless of their order in the request.
+        let new_limit =
+            fields.contains_key("context_token_budget") || fields.contains_key("context_budget");
+        if new_limit {
+            settings["compaction_high_watermark_tokens"] = Value::Null;
+        }
+        if new_limit || fields.contains_key("compaction_high_watermark_tokens") {
+            settings["compaction_low_watermark_tokens"] = Value::Null;
+        }
         // Accept only trace correlation fields from arbitrary client metadata.
         for key in ["trace_id", "recalled_experience_ids"] {
             if let Some(value) = body.get("metadata").and_then(|m| m.get(key)) {
