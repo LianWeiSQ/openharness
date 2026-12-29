@@ -68,7 +68,7 @@ pub fn build_gemini_payload(
             json!({"parts": [{"text": system}]}),
         );
     }
-    if !tools.is_empty() && !matches!(tool_policy.choice, ToolChoice::None) {
+    if !tools.is_empty() {
         payload.insert(
             "tools".to_string(),
             json!([{

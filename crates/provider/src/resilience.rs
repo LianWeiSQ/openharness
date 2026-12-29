@@ -9,13 +9,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use openharness_protocol::{ChatMessage, ToolSchema, Usage};
+use openharness_protocol::{ChatMessage, ToolCallPolicy, ToolSchema, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
     ProviderRequestConfig, ProviderStepResponse, ProviderStreamEvent,
-    client::call_provider_step_once, normalize_provider, summarize_http_error_body,
+    client::{call_provider_step_once, call_provider_step_once_with_policy},
+    normalize_provider, summarize_http_error_body,
 };
 
 static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -582,7 +583,23 @@ impl FailoverChain {
         messages: &[ChatMessage],
         tools: &[ToolSchema],
     ) -> Result<ProviderExecutionResult, ProviderError> {
-        self.execute_with_sleeper(system_prompt, messages, tools, thread::sleep)
+        self.execute_with_policy(system_prompt, messages, tools, &ToolCallPolicy::default())
+    }
+
+    pub fn execute_with_policy(
+        &self,
+        system_prompt: Option<&str>,
+        messages: &[ChatMessage],
+        tools: &[ToolSchema],
+        tool_policy: &ToolCallPolicy,
+    ) -> Result<ProviderExecutionResult, ProviderError> {
+        self.execute_with_policy_and_sleeper(
+            system_prompt,
+            messages,
+            tools,
+            tool_policy,
+            thread::sleep,
+        )
     }
 
     /// Executes the turn against the ordered endpoint chain with an injectable sleep hook.
@@ -591,6 +608,26 @@ impl FailoverChain {
         system_prompt: Option<&str>,
         messages: &[ChatMessage],
         tools: &[ToolSchema],
+        sleep_fn: S,
+    ) -> Result<ProviderExecutionResult, ProviderError>
+    where
+        S: FnMut(Duration),
+    {
+        self.execute_with_policy_and_sleeper(
+            system_prompt,
+            messages,
+            tools,
+            &ToolCallPolicy::default(),
+            sleep_fn,
+        )
+    }
+
+    pub fn execute_with_policy_and_sleeper<S>(
+        &self,
+        system_prompt: Option<&str>,
+        messages: &[ChatMessage],
+        tools: &[ToolSchema],
+        tool_policy: &ToolCallPolicy,
         mut sleep_fn: S,
     ) -> Result<ProviderExecutionResult, ProviderError>
     where
@@ -629,7 +666,19 @@ impl FailoverChain {
                 endpoint_index,
                 &endpoint_provider,
                 &endpoint_model,
-                |_| call_provider_step_once(&endpoint.config, system_prompt, messages, tools),
+                |_| {
+                    if tool_policy == &ToolCallPolicy::default() {
+                        call_provider_step_once(&endpoint.config, system_prompt, messages, tools)
+                    } else {
+                        call_provider_step_once_with_policy(
+                            &endpoint.config,
+                            system_prompt,
+                            messages,
+                            tools,
+                            tool_policy,
+                        )
+                    }
+                },
                 &mut sleep_fn,
             ) {
                 Ok((mut output, stats)) => {

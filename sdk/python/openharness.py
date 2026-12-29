@@ -112,9 +112,29 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
         "command_policy_profile": "airgap-diag",
         "strict_disable_shell": True,
     },
+    "coding-sandbox": {
+        "id": "coding-sandbox",
+        "title": "Coding Sandbox",
+        "description": "Long-horizon coding in an externally isolated sandbox.",
+        "permission_ruleset": "full",
+        "complexity": "multi_file",
+        "max_steps": 48,
+        "fold_max_bytes": 16384,
+        "fold_max_lines": 200,
+        "context_token_budget": 128000,
+        "compaction_high_watermark_tokens": 128000,
+        "compaction_low_watermark_tokens": 80000,
+        "max_output_tokens": 16384,
+        "inspection_loop_threshold": 8,
+        "check_git_hygiene": True,
+        "strict_disable_shell": False,
+    },
 }
 
 _PRESET_ALIASES: dict[str, str] = {
+    "coding_sandbox": "coding-sandbox",
+    "swe-bench": "coding-sandbox",
+    "swe_bench": "coding-sandbox",
     "repo-doctor": "repo-doctor",
     "repo_doctor": "repo-doctor",
     "doctor": "repo-doctor",
@@ -133,6 +153,22 @@ _PRESET_ALIASES: dict[str, str] = {
     "airgap-diag": "airgap-diag",
     "airgap_diag": "airgap-diag",
 }
+
+
+def _generation_options(
+    thinking: str | bool | dict[str, Any] | None,
+    reasoning_effort: str | None,
+    temperature: float | None,
+    max_output_tokens: int | None,
+    max_tokens: int | None,
+) -> dict[str, Any]:
+    options = {
+        "thinking": thinking,
+        "reasoning_effort": reasoning_effort,
+        "temperature": temperature,
+        "max_output_tokens": max_output_tokens if max_output_tokens is not None else max_tokens,
+    }
+    return {key: value for key, value in options.items() if value is not None}
 
 
 def resolve_preset(name: str | None) -> dict[str, Any] | None:
@@ -378,6 +414,11 @@ class OpenHarnessClient:
         session_id: str | None = None,
         experience: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        thinking: str | bool | dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        max_tokens: int | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
         """Creates a durable session (`POST /v1/sessions`)."""
@@ -410,6 +451,7 @@ class OpenHarnessClient:
             body["command_policy_profile"] = command_policy_profile
         if allowed_namespaces is not None:
             body["allowed_namespaces"] = allowed_namespaces
+        body.update(_generation_options(thinking, reasoning_effort, temperature, max_output_tokens, max_tokens))
         body.update(extra)
         return self._request_json("POST", "/v1/sessions", payload=body)
 
@@ -434,6 +476,11 @@ class OpenHarnessClient:
         async_mode: bool = True,
         experience: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        thinking: str | bool | dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        max_tokens: int | None = None,
         **options: Any,
     ) -> dict[str, Any]:
         """Submits a turn (`POST /v1/sessions/{session_id}/turns`)."""
@@ -460,6 +507,7 @@ class OpenHarnessClient:
             body["command_policy_profile"] = command_policy_profile
         if allowed_namespaces is not None:
             body["allowed_namespaces"] = allowed_namespaces
+        body.update(_generation_options(thinking, reasoning_effort, temperature, max_output_tokens, max_tokens))
         for key, value in options.items():
             if value is not None:
                 body[key] = value
@@ -598,6 +646,11 @@ class OpenHarnessClient:
         title: str | None = None,
         experience: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        thinking: str | bool | dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        max_tokens: int | None = None,
         on_approval: ApprovalHandler | None = None,
         on_event: EventHandler | None = None,
         **turn_options: Any,
@@ -620,6 +673,7 @@ class OpenHarnessClient:
             and not self.get_policy().get("host_locked")
         ):
             preset = "guarded-fix"
+        generation = _generation_options(thinking, reasoning_effort, temperature, max_output_tokens, max_tokens)
         active_session_id = session_id
         if not active_session_id:
             session = self.create_session(
@@ -631,6 +685,7 @@ class OpenHarnessClient:
                 complexity=turn_options.get("complexity"),
                 experience=experience,
                 trace_id=trace_id,
+                **generation,
             )
             active_session_id = str(session["session_id"])
 
@@ -643,6 +698,7 @@ class OpenHarnessClient:
             async_mode=True,
             experience=experience,
             trace_id=trace_id,
+            **generation,
             **turn_options,
         )
         turn_id = str(started["turn_id"])

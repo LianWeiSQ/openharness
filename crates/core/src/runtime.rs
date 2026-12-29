@@ -2,7 +2,7 @@
 //! (`openharness serve`), and Rust embedders.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -13,8 +13,8 @@ use std::{
 
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, ChatMessage, KernelProtection, PermissionManager,
-    PermissionRuleset, Role, SidecarEvent, ToolResult, ToolSchema, TurnStopReason, Usage,
-    pattern_for,
+    PermissionRuleset, Role, SidecarEvent, ToolCall, ToolCallPolicy, ToolChoice, ToolResult,
+    ToolSchema, TurnStopReason, Usage, pattern_for,
 };
 use openharness_provider::{NormalizedUsage, ProviderExecutionMetadata, ProviderStepResponse};
 use openharness_session::{
@@ -27,7 +27,9 @@ use serde_json::{Value, json};
 
 use crate::{
     ContextPackBuildOptions, ContextPackBuilder, ContextPackInput, TurnLease,
-    compaction::{CompactionContext, ContextBudgetConfig, MicroCompactor},
+    compaction::{
+        CompactionContext, CompactionHysteresisState, ContextBudgetConfig, MicroCompactor,
+    },
     folding::{ToolOutputFoldConfig, fold_tool_output},
     guard::{
         CloseoutStatus, ExecutionGuard, ExecutionGuardConfig, GuardMetricsSnapshot, GuardWarning,
@@ -44,6 +46,26 @@ pub trait ModelDriver: Send {
         messages: &[ChatMessage],
         tools: &[ToolSchema],
     ) -> Result<ProviderStepResponse, String>;
+
+    fn step_with_policy(
+        &mut self,
+        system_prompt: Option<&str>,
+        messages: &[ChatMessage],
+        tools: &[ToolSchema],
+        policy: &ToolCallPolicy,
+    ) -> Result<ProviderStepResponse, String> {
+        self.step(
+            system_prompt,
+            messages,
+            if matches!(policy.choice, ToolChoice::None) {
+                &[]
+            } else {
+                tools
+            },
+        )
+    }
+
+    fn configure_generation(&mut self, _generation: &GenerationConfig) {}
 
     fn execution_metadata(&self) -> Option<&ProviderExecutionMetadata> {
         None
@@ -146,8 +168,30 @@ where
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct GenerationConfig {
+    pub thinking: Option<Value>,
+    pub reasoning_effort: Option<String>,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct HandoverHygieneConfig {
+    pub check_git_hygiene: bool,
+    pub allow_test_file_edits: bool,
+}
+
+const MAX_CONSECUTIVE_TRUNCATIONS: u8 = 2;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TurnConfig {
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default)]
+    pub handover_hygiene: HandoverHygieneConfig,
     #[serde(default)]
     pub command_policy: Option<openharness_tools::CommandPolicy>,
     #[serde(default)]
@@ -199,6 +243,34 @@ fn default_permission_ruleset() -> PermissionRuleset {
 }
 
 impl TurnConfig {
+    /// Resolve explicit provider settings over preset defaults for CLI and sidecar callers.
+    pub fn sync_generation(&mut self, provider: &mut openharness_provider::ProviderRequestConfig) {
+        provider.max_output_tokens = provider
+            .max_output_tokens
+            .or(self.generation.max_output_tokens);
+        self.generation = GenerationConfig {
+            max_output_tokens: provider.max_output_tokens,
+            thinking: provider.thinking.clone(),
+            reasoning_effort: provider.reasoning_effort.clone(),
+            temperature: provider.temperature,
+        };
+    }
+
+    pub fn set_context_budget(&mut self, limit: Option<u64>, high: Option<u64>, low: Option<u64>) {
+        self.context_token_budget = limit.or(self.context_token_budget);
+        if self.compaction.is_some() || high.is_some() || low.is_some() {
+            let cap = self
+                .context_token_budget
+                .unwrap_or(crate::DEFAULT_MAX_INPUT_TOKENS);
+            let budget = self
+                .compaction
+                .get_or_insert_with(|| ContextBudgetConfig::from_input_limit(cap));
+            budget.max_input_tokens = cap;
+            budget.high_watermark_tokens = high.or(budget.high_watermark_tokens);
+            budget.low_watermark_tokens = low.or(budget.low_watermark_tokens);
+        }
+    }
+
     #[must_use]
     pub fn new(
         workspace: impl Into<PathBuf>,
@@ -207,6 +279,8 @@ impl TurnConfig {
         prompt: impl Into<String>,
     ) -> Self {
         Self {
+            generation: GenerationConfig::default(),
+            handover_hygiene: HandoverHygieneConfig::default(),
             workspace: workspace.into(),
             session_id: session_id.into(),
             turn_id: turn_id.into(),
@@ -447,6 +521,12 @@ pub fn run_leased_turn_with_exporter(
     };
     let mut folded_artifacts: Vec<SessionArtifactRecord> = Vec::new();
     let mut steering_messages: Vec<String> = Vec::new();
+    let mut turn_steering = Vec::new();
+    let mut terminal_stop_reason = None;
+    let mut consecutive_truncations = 0;
+    let mut hygiene_nudge_sent = false;
+    let mut compaction_state = CompactionHysteresisState::default();
+    driver.configure_generation(&config.generation);
     let mut final_answer = String::new();
     let mut steps_completed = 0_u64;
 
@@ -465,6 +545,7 @@ pub fn run_leased_turn_with_exporter(
         }
         budget
     });
+    let compactor = MicroCompactor::new(active_compaction_budget);
     let mut recall = crate::experience::TurnRecall::new(config);
     let status = 'turn: loop {
         if steps_completed >= max_steps {
@@ -478,10 +559,13 @@ pub fn run_leased_turn_with_exporter(
 
         steps_completed = step;
         let final_text_only = guard.is_final_text_only_step(step);
-        let step_tools: Vec<ToolSchema> = if final_text_only {
-            Vec::new()
+        let step_tool_policy = if final_text_only {
+            ToolCallPolicy {
+                choice: ToolChoice::None,
+                parallel: None,
+            }
         } else {
-            all_tools.clone()
+            ToolCallPolicy::default()
         };
 
         // Build deterministic ContextPack projection decoupled from durable session ledger.
@@ -504,8 +588,16 @@ pub fn run_leased_turn_with_exporter(
             );
         }
         if !steering_messages.is_empty() {
-            build_messages.push(ChatMessage::new(Role::User, steering_messages.join("\n")));
+            let mut msg = ChatMessage::new(Role::User, steering_messages.join("\n"));
+            msg.metadata
+                .insert("synthetic_steering".into(), json!(true));
+            turn_steering.push((build_messages.len(), msg));
             steering_messages.clear();
+        }
+        // Preserve prior steering positions within this turn only. Removing one
+        // between steps would shift the compaction cursor and invalidate the prefix.
+        for (index, message) in turn_steering.iter().rev() {
+            build_messages.insert(*index, message.clone());
         }
         let pack_options = ContextPackBuildOptions {
             token_budget: None,
@@ -518,7 +610,7 @@ pub fn run_leased_turn_with_exporter(
         };
         let pack = ContextPackBuilder::new(Some(pack_options)).build(ContextPackInput {
             messages: build_messages,
-            tools: step_tools.clone(),
+            tools: all_tools.clone(),
             ..ContextPackInput::default()
         });
         let projected_messages = {
@@ -529,7 +621,7 @@ pub fn run_leased_turn_with_exporter(
                 .map(|_| guard.inspect_closeout(&config.workspace));
             let compaction_ctx = CompactionContext {
                 system_prompt: system_prompt.clone(),
-                tools: step_tools.clone(),
+                tools: all_tools.clone(),
                 user_constraints: Vec::new(),
                 closeout_spec,
                 closeout_check,
@@ -538,8 +630,12 @@ pub fn run_leased_turn_with_exporter(
                 guard_warnings: guard.warnings().to_vec(),
                 workspace: Some(config.workspace.clone()),
             };
-            let projection = MicroCompactor::new(active_compaction_budget.clone())
-                .compact_with_reference(&pack.messages, &compaction_ctx, recall.user_reference());
+            let projection = compactor.compact_with_hysteresis(
+                &pack.messages,
+                &compaction_ctx,
+                recall.user_reference(),
+                &mut compaction_state,
+            );
             if projection.compacted {
                 protection.compaction_runs += 1;
                 protection.compacted_tokens_saved =
@@ -567,7 +663,12 @@ pub fn run_leased_turn_with_exporter(
         };
 
         let provider_start = trace.as_ref().map(|_| now_ms());
-        let response = driver.step(system_prompt.as_deref(), &projected_messages, &step_tools);
+        let response = driver.step_with_policy(
+            system_prompt.as_deref(),
+            &projected_messages,
+            &all_tools,
+            &step_tool_policy,
+        );
         if let (Some(trace), Some(start)) = (&trace, provider_start) {
             trace.generation(
                 step,
@@ -577,7 +678,7 @@ pub fn run_leased_turn_with_exporter(
                 driver.execution_metadata(),
             );
         }
-        let step_response = match response {
+        let mut step_response = match response {
             Ok(resp) => resp,
             Err(err) => {
                 failure = Some(redactor.redact_str(&err));
@@ -588,6 +689,34 @@ pub fn run_leased_turn_with_exporter(
         protection.redacted_secrets_count = protection
             .redacted_secrets_count
             .saturating_add(reply.count as u64);
+        let reasoning = step_response
+            .reasoning_content()
+            .map(|raw| redactor.redact(&raw));
+        if let Some(r) = &reasoning {
+            protection.redacted_secrets_count = protection
+                .redacted_secrets_count
+                .saturating_add(r.count as u64);
+        }
+        // Discard the entire batch before ledger or execution, even if only
+        // one parallel call was cut off. Partial changes are unsafe to retry.
+        let errors = step_response.tool_call_errors();
+        let truncated = step_response.finish_reason == "length"
+            || errors.iter().any(|e| {
+                matches!(
+                    e.code.as_ref(),
+                    "tool_call_truncated" | "tool_call_invalid_json"
+                )
+            });
+        let error_count = errors.len();
+        if final_text_only && !step_response.tool_calls.is_empty() {
+            let warning = guard.record_ignored_tool_calls(step, step_response.tool_calls.len());
+            emit("guard/warning", json!(warning));
+        }
+        if truncated || final_text_only {
+            step_response.tool_calls.clear();
+        } else {
+            normalize_call_ids(step, &mut step_response.tool_calls);
+        }
         let metadata = driver.execution_metadata();
         protection.failover_used |= metadata.is_some_and(|m| m.failover_occurred);
         accumulate_usage(&mut total_usage, metadata, &step_response.usage);
@@ -596,8 +725,8 @@ pub fn run_leased_turn_with_exporter(
             json!({"step": step, "usage": total_usage, "kernel_protection": protection}),
         );
         let text = reply.redacted;
+        final_answer.clone_from(&text);
         if !text.is_empty() {
-            final_answer.clone_from(&text);
             emit(
                 "item/agentMessage/delta",
                 json!({
@@ -611,6 +740,11 @@ pub fn run_leased_turn_with_exporter(
 
         // Persist assistant message (with tool_calls metadata when present).
         let mut assistant_msg = ChatMessage::new(Role::Assistant, text);
+        if let Some(r) = reasoning.filter(|r| !r.redacted.is_empty()) {
+            assistant_msg
+                .metadata
+                .insert("reasoning_content".into(), Value::String(r.redacted));
+        }
         if !step_response.tool_calls.is_empty() {
             let calls_json: Vec<Value> = step_response
                 .tool_calls
@@ -639,17 +773,62 @@ pub fn run_leased_turn_with_exporter(
             )
             .map_err(|e| e.to_string())?;
 
+        let can_retry = !final_text_only && guard.remaining_tool_steps(step) > 0;
+        if truncated {
+            consecutive_truncations += 1;
+            let warning = guard.record_output_truncated_warning(
+                step,
+                &step_response.finish_reason,
+                consecutive_truncations,
+                error_count,
+            );
+            emit("guard/warning", json!(warning));
+            if can_retry && consecutive_truncations <= MAX_CONSECUTIVE_TRUNCATIONS {
+                if let Some(prompt) = warning.steering_prompt {
+                    steering_messages.push(prompt);
+                }
+                continue 'turn;
+            }
+            terminal_stop_reason = Some(TurnStopReason::OutputTruncated);
+            break 'turn TurnStatus::Incomplete;
+        }
+        consecutive_truncations = 0;
+
         // If the model emitted no tool calls, verify closeout deliverables before finishing (Issue #3).
         if step_response.tool_calls.is_empty() {
             let closeout = guard.check_closeout(&config.workspace);
             if !closeout.is_complete() {
-                if !final_text_only && guard.remaining_tool_steps(step) > 0 {
+                if can_retry {
                     if let Some(instruction) = closeout.follow_up_instruction() {
                         steering_messages.push(instruction);
                     }
                     continue;
                 }
                 break 'turn TurnStatus::Incomplete;
+            }
+            if config.handover_hygiene.check_git_hygiene
+                && !hygiene_nudge_sent
+                && !config
+                    .command_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.enabled)
+                && let Some((temp, tests)) = crate::hygiene::inspect(config, &redactor)
+            {
+                hygiene_nudge_sent = true;
+                let warning = guard.record_handover_hygiene_warning(step, &temp, &tests);
+                emit("guard/warning", json!(warning));
+                if can_retry {
+                    if let Some(prompt) = warning.steering_prompt {
+                        steering_messages.push(prompt);
+                    }
+                    continue 'turn;
+                }
+            }
+            if final_text_only {
+                terminal_stop_reason = Some(TurnStopReason::StepBudgetExhausted);
+                if final_answer.trim().is_empty() {
+                    break 'turn TurnStatus::Incomplete;
+                }
             }
             break 'turn TurnStatus::Completed;
         }
@@ -957,13 +1136,19 @@ pub fn run_leased_turn_with_exporter(
         emit("guard/warning", json!(warn));
     }
     save_status(session, SessionStatus::Stop)?;
-    let stop_reason = match status {
+    if steps_completed >= max_steps
+        && matches!(status, TurnStatus::Completed | TurnStatus::Incomplete)
+        && (guard.is_final_text_only_step(steps_completed) || status == TurnStatus::Incomplete)
+    {
+        guard.mark_budget_exhausted();
+    }
+    let stop_reason = terminal_stop_reason.unwrap_or(match status {
         TurnStatus::Completed => TurnStopReason::Completed,
         TurnStatus::Incomplete if !missing.is_empty() => TurnStopReason::CloseoutArtifactsMissing,
         TurnStatus::Incomplete => TurnStopReason::StepBudgetExhausted,
         TurnStatus::Failed => TurnStopReason::Failed,
         TurnStatus::Cancelled => TurnStopReason::Cancelled,
-    };
+    });
     let method = match status {
         TurnStatus::Completed | TurnStatus::Incomplete => "turn/completed",
         TurnStatus::Cancelled => "turn/cancelled",
@@ -976,6 +1161,7 @@ pub fn run_leased_turn_with_exporter(
             "turn_id": config.turn_id,
             "status": status.as_str(),
             "stop_reason": stop_reason,
+            "guard_metrics": guard.metrics(),
             "closeout_status": closeout.status.as_str(),
             "missing_artifacts": missing,
             "answer": final_answer,
@@ -1011,6 +1197,24 @@ pub fn run_leased_turn_with_exporter(
         guard_metrics: guard.metrics(),
         error: failure,
     })
+}
+
+fn normalize_call_ids(step: u64, calls: &mut [ToolCall]) {
+    let mut used = BTreeSet::new();
+    for (idx, call) in calls.iter_mut().enumerate() {
+        if !call.call_id.trim().is_empty() && used.insert(call.call_id.clone()) {
+            continue;
+        }
+        let mut id = if call.call_id.trim().is_empty() {
+            format!("call_s{step}_{idx}")
+        } else {
+            format!("{}__dup_{idx}", call.call_id)
+        };
+        while !used.insert(id.clone()) {
+            id.push('_');
+        }
+        call.call_id = id;
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {

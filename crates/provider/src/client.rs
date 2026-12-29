@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use crate::{
     AnthropicLanguageModelConfig, FailoverChain, GeminiLanguageModelConfig, NormalizedUsage,
     OpenAiLanguageModelConfig, ProviderError, ProviderErrorKind, ProviderExecutionResult,
-    ProviderStreamEvent, RetryPolicy, build_anthropic_payload, build_gemini_payload,
-    build_openai_chat_payload, build_openai_responses_payload, classify_http_error,
-    extract_normalized_usage, normalize_anthropic_events, normalize_anthropic_response,
-    normalize_gemini_events, normalize_openai_chat_response, normalize_openai_chat_sse_chunks,
+    ProviderStreamEvent, RetryPolicy, ToolCallAssemblyError, build_anthropic_payload_with_policy,
+    build_gemini_payload, build_openai_chat_payload_with_policy,
+    build_openai_responses_payload_with_policy, classify_http_error, extract_normalized_usage,
+    normalize_anthropic_events, normalize_anthropic_response, normalize_gemini_events,
+    normalize_openai_chat_response, normalize_openai_chat_sse_chunks,
     normalize_openai_responses_response, normalize_openai_responses_stream_events,
     normalize_provider, provider_default_base_url, provider_default_model,
     provider_requires_api_key, resilience::duration_to_ms,
@@ -39,8 +40,41 @@ pub struct ProviderRequestConfig {
     pub max_output_tokens: Option<u64>,
     #[serde(default)]
     pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub stream: bool,
+}
+
+pub fn normalize_thinking_option(value: &Value) -> Result<Option<Value>, String> {
+    let enabled = match value {
+        Value::Null => return Ok(None),
+        Value::Bool(enabled) => *enabled,
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" | "" => return Ok(None),
+            "enabled" | "on" | "true" => true,
+            "disabled" | "off" | "false" => false,
+            _ => {
+                return Err(
+                    "invalid thinking value (expected enabled, disabled, auto or an object)".into(),
+                );
+            }
+        },
+        Value::Object(map) => {
+            if let Some(kind) = map.get("type")
+                && kind.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err("invalid thinking value (type must be a non-empty string)".into());
+            }
+            return Ok(Some(value.clone()));
+        }
+        _ => return Err("invalid thinking value (expected a boolean, string or object)".into()),
+    };
+    Ok(Some(
+        json!({"type": if enabled { "enabled" } else { "disabled" }}),
+    ))
 }
 
 fn default_wire_api() -> String {
@@ -96,6 +130,8 @@ impl ProviderRequestConfig {
             timeout_ms: default_timeout_ms(),
             max_output_tokens: None,
             temperature: None,
+            thinking: None,
+            reasoning_effort: None,
             stream: false,
         }
     }
@@ -197,6 +233,30 @@ pub struct ProviderStepResponse {
     pub events: Vec<ProviderStreamEvent>,
 }
 
+impl ProviderStepResponse {
+    #[must_use]
+    pub fn reasoning_content(&self) -> Option<String> {
+        let mut out = String::new();
+        for event in &self.events {
+            if let ProviderStreamEvent::ReasoningDelta { text } = event {
+                out.push_str(text);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    #[must_use]
+    pub fn tool_call_errors(&self) -> Vec<&ToolCallAssemblyError> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderStreamEvent::ToolCallError { error } => Some(error),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct SingleAttemptOutput {
     pub response: ProviderStepResponse,
     pub usage: NormalizedUsage,
@@ -253,6 +313,22 @@ pub(crate) fn call_provider_step_once(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<SingleAttemptOutput, ProviderError> {
+    call_provider_step_once_with_policy(
+        config,
+        system_prompt,
+        messages,
+        tools,
+        &ToolCallPolicy::default(),
+    )
+}
+
+pub(crate) fn call_provider_step_once_with_policy(
+    config: &ProviderRequestConfig,
+    system_prompt: Option<&str>,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+    tool_policy: &ToolCallPolicy,
+) -> Result<SingleAttemptOutput, ProviderError> {
     let (provider, base_url, api_key) = config.checked_endpoint()?;
 
     let effective_timeout_ms = if config.timeout_ms == 0 {
@@ -276,11 +352,19 @@ pub(crate) fn call_provider_step_once(
         })?;
 
     let mut options = BTreeMap::new();
-    if let Some(max_tokens) = config.max_output_tokens {
-        options.insert("max_output_tokens".to_string(), json!(max_tokens));
-    }
-    if let Some(temp) = config.temperature {
-        options.insert("temperature".to_string(), json!(temp));
+    if let Some(value) = &config.thinking
+        && let Some(thinking) = normalize_thinking_option(value).map_err(|err| {
+            ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                &provider,
+                &config.model,
+                None,
+                Some("invalid_thinking".into()),
+                err,
+            )
+        })?
+    {
+        options.insert("thinking".into(), thinking);
     }
 
     let (endpoint, payload, mut headers) = match provider.as_str() {
@@ -295,7 +379,7 @@ pub(crate) fn call_provider_step_once(
                 config.model.clone(),
             );
             cfg.base_url = Some(base_url.clone());
-            let mut body = build_anthropic_payload(
+            let mut body = build_anthropic_payload_with_policy(
                 &cfg,
                 system_prompt,
                 messages,
@@ -303,10 +387,9 @@ pub(crate) fn call_provider_step_once(
                 config.temperature,
                 config.max_output_tokens,
                 Some(&options),
+                tool_policy,
             );
-            if config.stream {
-                body["stream"] = Value::Bool(true);
-            }
+            body["stream"] = Value::Bool(config.stream);
             let mut headers = Vec::new();
             if let Some(key) = api_key.as_deref() {
                 headers.push(("x-api-key".to_string(), key.to_string()));
@@ -325,13 +408,15 @@ pub(crate) fn call_provider_step_once(
             } else {
                 format!("{base_ep}{sep}key={key}")
             };
-            let body = build_gemini_payload(
-                system_prompt,
-                messages,
-                tools,
-                Some(&options),
-                &ToolCallPolicy::default(),
-            );
+            // Gemini maps generation options to a nested generationConfig.
+            if let Some(max_tokens) = config.max_output_tokens {
+                options.insert("max_output_tokens".into(), json!(max_tokens));
+            }
+            if let Some(temp) = config.temperature {
+                options.insert("temperature".into(), json!(temp));
+            }
+            let body =
+                build_gemini_payload(system_prompt, messages, tools, Some(&options), tool_policy);
             (endpoint, body, Vec::new())
         }
         _ => {
@@ -341,20 +426,33 @@ pub(crate) fn call_provider_step_once(
             );
             cfg.base_url = base_url.clone();
             cfg.provider_id = provider.clone();
+            cfg.reasoning_effort = config
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let (endpoint, mut body) = if config.wire_api == "responses" {
                 let ep = format!("{base_url}/responses");
-                let body = build_openai_responses_payload(
+                let mut body = build_openai_responses_payload_with_policy(
                     &cfg,
                     system_prompt,
                     messages,
                     tools,
                     config.max_output_tokens,
-                    Some(&options),
+                    None,
+                    tool_policy,
                 );
+                if let Some(temp) = config.temperature {
+                    body["temperature"] = json!(temp);
+                }
                 (ep, body)
             } else {
                 let ep = format!("{base_url}/chat/completions");
-                let body = build_openai_chat_payload(
+                if let Some(effort) = &cfg.reasoning_effort {
+                    options.insert("reasoning_effort".into(), json!(effort));
+                }
+                let body = build_openai_chat_payload_with_policy(
                     &cfg,
                     system_prompt,
                     messages,
@@ -362,12 +460,11 @@ pub(crate) fn call_provider_step_once(
                     config.temperature,
                     config.max_output_tokens,
                     Some(&options),
+                    tool_policy,
                 );
                 (ep, body)
             };
-            if config.stream {
-                body["stream"] = Value::Bool(true);
-            }
+            body["stream"] = Value::Bool(config.stream);
             let mut headers = Vec::new();
             if let Some(key) = api_key.as_deref() {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));

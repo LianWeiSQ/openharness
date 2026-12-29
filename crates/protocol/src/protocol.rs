@@ -768,7 +768,10 @@ pub fn message_parts_to_chat_messages(messages: &[MessageWithParts]) -> Vec<Chat
                 if !tool_calls.is_empty() {
                     metadata.insert("tool_calls".to_string(), Value::Array(tool_calls));
                 }
-                if !text.is_empty() || !tool_states.is_empty() {
+                if !text.is_empty()
+                    || !tool_states.is_empty()
+                    || metadata.contains_key("reasoning_content")
+                {
                     normalized.push(ChatMessage {
                         role: Role::Assistant,
                         content: text,
@@ -827,7 +830,13 @@ pub fn materialize_openai_compatible_messages(
         ]));
     }
 
-    for message in messages {
+    let last_real_user_idx = messages.iter().rposition(|message| {
+        message.role == Role::User
+            && !["synthetic_context_item", "synthetic_steering"]
+                .iter()
+                .any(|key| message.metadata.get(*key).and_then(Value::as_bool) == Some(true))
+    });
+    for (idx, message) in messages.iter().enumerate() {
         let role = serde_json::to_value(&message.role).expect("role serializes");
         let mut item = Map::from_iter([
             ("role".to_string(), role),
@@ -846,6 +855,16 @@ pub fn materialize_openai_compatible_messages(
                 "tool_call_id".to_string(),
                 Value::String(tool_call_id.clone()),
             );
+        }
+        if message.role == Role::Assistant
+            && last_real_user_idx.is_none_or(|user_idx| idx > user_idx)
+            && let Some(reasoning) = message
+                .metadata
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+            && !reasoning.is_empty()
+        {
+            item.insert("reasoning_content".into(), Value::String(reasoning.into()));
         }
         if message.role == Role::Assistant
             && let Some(tool_calls) = message.metadata.get("tool_calls")
@@ -962,8 +981,9 @@ impl ToolPartProjection {
 }
 
 fn tool_states_from_parts(parts: &[MessagePart]) -> Vec<ToolPartProjection> {
-    let mut by_call_id: BTreeMap<String, ToolPartProjection> = BTreeMap::new();
-    let mut anonymous = Vec::new();
+    // Keep the first occurrence order, merging later updates in place.
+    let mut indices = BTreeMap::new();
+    let mut states = Vec::<ToolPartProjection>::new();
     for part in parts
         .iter()
         .filter(|part| part.kind == MessagePartKind::Tool)
@@ -971,26 +991,16 @@ fn tool_states_from_parts(parts: &[MessagePart]) -> Vec<ToolPartProjection> {
         let call_id = string_from_part(part, "call_id")
             .or_else(|| string_from_part(part, "id"))
             .unwrap_or_default();
-        if call_id.is_empty() {
-            let mut state = ToolPartProjection {
-                input: Value::Null,
-                ..ToolPartProjection::default()
-            };
-            state.merge_part(part);
-            anonymous.push(state);
-            continue;
+        let idx = if call_id.is_empty() {
+            states.len()
+        } else {
+            *indices.entry(call_id).or_insert(states.len())
+        };
+        if idx == states.len() {
+            states.push(ToolPartProjection::default());
         }
-        by_call_id
-            .entry(call_id.clone())
-            .or_insert_with(|| ToolPartProjection {
-                call_id,
-                input: Value::Null,
-                ..ToolPartProjection::default()
-            })
-            .merge_part(part);
+        states[idx].merge_part(part);
     }
-    let mut states = by_call_id.into_values().collect::<Vec<_>>();
-    states.extend(anonymous);
     states
 }
 

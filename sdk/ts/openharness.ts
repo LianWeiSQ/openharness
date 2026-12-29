@@ -19,7 +19,7 @@
  * ```
  */
 
-export type PresetId = "repo-doctor" | "guarded-fix" | "log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag" | (string & {});
+export type PresetId = "repo-doctor" | "guarded-fix" | "log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag" | "coding-sandbox" | (string & {});
 export type PermissionRuleset = "plan_only" | "readonly" | "full" | "none";
 export type TaskComplexity = "quick" | "inspection" | "engineering" | "multi_file" | "benchmark";
 export type ExperiencePlacement = "user_tail_guarded" | "system_head";
@@ -72,6 +72,12 @@ export interface PolicySummary {
 }
 
 export interface ScenarioPreset {
+  max_steps?: number;
+  max_output_tokens?: number | null;
+  compaction_high_watermark_tokens?: number;
+  compaction_low_watermark_tokens?: number | null;
+  inspection_loop_threshold?: number;
+  check_git_hygiene?: boolean;
   id: string;
   name?: string;
   command_policy_profile?: string | null;
@@ -155,6 +161,7 @@ export interface ArtifactSlice {
 }
 
 export interface GuardMetricsSnapshot {
+  budget_exhausted?: boolean;
   complexity: TaskComplexity;
   max_steps: number;
   explicit_max_steps: boolean;
@@ -190,7 +197,7 @@ export interface TurnStateSnapshot {
   answer: string;
   steps: number;
   tool_calls: number;
-  usage: { input_tokens: number; output_tokens: number; cost: number; [key: string]: unknown };
+  usage: { reasoning_tokens?: number; input_tokens: number; output_tokens: number; cost: number; [key: string]: unknown };
   closeout_status: "not_required" | "complete" | "incomplete";
   missing_artifacts: string[];
   pending_approvals: ApprovalRequestRecord[];
@@ -219,7 +226,19 @@ export interface SidecarEvent<TParams = Record<string, unknown>> {
   created_at_ms?: number;
 }
 
-export interface CreateSessionOptions {
+export interface GenerationOptions {
+  thinking?: string | boolean | Record<string, unknown>;
+  reasoning_effort?: string;
+  temperature?: number;
+  max_output_tokens?: number;
+  max_tokens?: number;
+  compaction_high_watermark_tokens?: number;
+  compaction_low_watermark_tokens?: number;
+  check_git_hygiene?: boolean;
+  allow_test_file_edits?: boolean;
+}
+
+export interface CreateSessionOptions extends GenerationOptions {
   command_policy_profile?: string;
   allowed_namespaces?: string[];
   session_id?: string;
@@ -235,7 +254,7 @@ export interface CreateSessionOptions {
   [key: string]: unknown;
 }
 
-export interface StartTurnOptions {
+export interface StartTurnOptions extends GenerationOptions {
   command_policy_profile?: string;
   allowed_namespaces?: string[];
   preset?: PresetId;
@@ -371,9 +390,29 @@ export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
     command_policy_profile: "airgap-diag",
     strict_disable_shell: true,
   },
+  "coding-sandbox": {
+    id: "coding-sandbox",
+    title: "Coding Sandbox",
+    description: "Long-horizon coding in an externally isolated sandbox.",
+    permission_ruleset: "full",
+    complexity: "multi_file",
+    max_steps: 48,
+    fold_max_bytes: 16384,
+    fold_max_lines: 200,
+    context_token_budget: 128000,
+    compaction_high_watermark_tokens: 128000,
+    compaction_low_watermark_tokens: 80000,
+    max_output_tokens: 16384,
+    inspection_loop_threshold: 8,
+    check_git_hygiene: true,
+    strict_disable_shell: false,
+  },
 };
 
 const PRESET_ALIASES: Record<string, string> = {
+  coding_sandbox: "coding-sandbox",
+  "swe-bench": "coding-sandbox",
+  swe_bench: "coding-sandbox",
   "repo-doctor": "repo-doctor",
   repo_doctor: "repo-doctor",
   doctor: "repo-doctor",
@@ -822,6 +861,10 @@ export class OpenHarnessClient {
         complexity: turnOpts.complexity,
         experience: turnOpts.experience,
         trace_id: resolvedTraceId,
+        thinking: turnOpts.thinking,
+        reasoning_effort: turnOpts.reasoning_effort,
+        temperature: turnOpts.temperature,
+        max_output_tokens: turnOpts.max_output_tokens ?? turnOpts.max_tokens,
       });
       activeSessionId = String(created.session_id);
     }

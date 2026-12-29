@@ -510,3 +510,136 @@ fn context_pack_folds_large_tool_output_to_artifact_and_preserves_tool_pairs() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[test]
+fn r7_runtime_infers_seconds_for_bare_timeout() {
+    let root = temp_dir("bare-seconds");
+    let store = FileSessionStore::new(root.join("sessions"));
+    let mut session = Session::new("seconds", &root);
+    let cfg = TurnConfig::new(&root, "seconds", "turn", "wait briefly");
+    let mut driver = ScriptedModelDriver::new(vec![
+        step_with_calls(
+            "",
+            vec![ToolCall {
+                call_id: "wait".into(),
+                name: "bash".into(),
+                input: json!({"command":"sleep 0.2 && printf survived","timeout":2}),
+            }],
+        ),
+        final_step("ok"),
+    ]);
+    run_agent_turn(
+        &cfg,
+        &store,
+        &mut session,
+        PermissionManager::from_ruleset(PermissionRuleset::Full),
+        &Toolkit::with_builtins(),
+        &mut driver,
+        &mut AllowAllApprovalGate,
+        &Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("turn");
+    let result = driver.seen_messages[1]
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .expect("tool");
+    assert_eq!(result.content, "survived");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_handover_nudges_once_and_respects_requested_tests() {
+    let root = temp_dir("handover");
+    let workspace = root.join("work");
+    fs::create_dir_all(workspace.join("tests")).expect("tests");
+    fs::write(workspace.join("tests/test_sample.py"), "# baseline\n").expect("fixture");
+    for args in [vec!["init", "-q"], vec!["add", "tests/test_sample.py"]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&workspace)
+                .status()
+                .expect("git")
+                .success()
+        );
+    }
+    let store = FileSessionStore::new(root.join("sessions"));
+    let mut session = Session::new("handover", &workspace);
+    let mut cfg = TurnConfig::new(&workspace, "handover", "first", "repair the source");
+    cfg.apply_preset("coding-sandbox").expect("coding");
+    let mut driver = ScriptedModelDriver::new(vec![
+        step_with_calls(
+            "",
+            vec![ToolCall {
+                call_id: "debug".into(),
+                name: "bash".into(),
+                input: json!({"command":"printf debug > repro.py && printf modified > tests/test_sample.py"}),
+            }],
+        ),
+        final_step("first"),
+        final_step("second"),
+    ]);
+    let outcome = run_agent_turn(
+        &cfg,
+        &store,
+        &mut session,
+        cfg.permissions(),
+        &Toolkit::with_builtins(),
+        &mut driver,
+        &mut AllowAllApprovalGate,
+        &Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("turn");
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(outcome.answer, "second");
+    assert_eq!(outcome.steps, 3);
+    let warnings = outcome
+        .warnings
+        .iter()
+        .filter(|w| w.code == "handover_hygiene_warning")
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0].metrics["untracked_temp_files"],
+        json!(["repro.py"])
+    );
+    assert_eq!(
+        warnings[0].metrics["modified_test_files"],
+        json!(["tests/test_sample.py"])
+    );
+    let steering = driver.seen_messages[2].last().expect("nudge");
+    assert_eq!(steering.metadata["synthetic_steering"], true);
+    assert!(steering.content.contains("[HANDOVER HYGIENE CHECK]"));
+    assert_eq!(
+        fs::read_to_string(workspace.join("tests/test_sample.py")).expect("file"),
+        "modified"
+    );
+    fs::remove_file(workspace.join("repro.py")).expect("cleanup");
+    for (idx, prompt) in ["add tests", "modify tests/test_sample.py", "fix"]
+        .iter()
+        .enumerate()
+    {
+        cfg.turn_id = format!("next{idx}");
+        cfg.prompt = (*prompt).into();
+        cfg.handover_hygiene.allow_test_file_edits = idx == 2;
+        let result = run_agent_turn(
+            &cfg,
+            &store,
+            &mut session,
+            cfg.permissions(),
+            &Toolkit::with_builtins(),
+            &mut driver,
+            &mut AllowAllApprovalGate,
+            &Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .expect("turn");
+        assert_eq!(result.steps, 1);
+        assert!(result.warnings.is_empty());
+    }
+    fs::remove_dir_all(root).expect("cleanup");
+}

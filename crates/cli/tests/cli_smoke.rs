@@ -100,18 +100,19 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
     let _ = fs::remove_dir_all(root);
 }
 
-fn model_server(steps: Vec<(u16, &'static str)>) -> (String, thread::JoinHandle<()>) {
+fn model_server(steps: Vec<(u16, &'static str)>) -> (String, thread::JoinHandle<Vec<Value>>) {
     scripted_server(steps, None)
 }
 
 fn scripted_server(
     steps: Vec<(u16, &'static str)>,
     first: Option<Value>,
-) -> (String, thread::JoinHandle<()>) {
+) -> (String, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     let server = thread::spawn(move || {
         let mut first = first;
+        let mut requests = Vec::new();
         for (status, expected) in steps {
             let (mut stream, _) = listener.accept().expect("mock connection");
             let mut reader = BufReader::new(&stream);
@@ -128,12 +129,14 @@ fn scripted_server(
             reader.read_exact(&mut input).expect("request");
             let payload: Value = serde_json::from_slice(&input).expect("payload");
             assert_eq!(payload["model"], expected);
+            requests.push(payload);
             let body = first.take().unwrap_or_else(|| json!({
                 "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Headless run completed cleanly."}}],
                 "usage":{"prompt_tokens":12,"completion_tokens":6}
             })).to_string();
             write!(stream,"HTTP/1.1 {status} Mock\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).expect("response");
         }
+        requests
     });
     (url, server)
 }
@@ -296,6 +299,14 @@ context_budget = 6789
         .current_dir(&root)
         .args([
             "serve",
+            "--thinking",
+            "disabled",
+            "--temperature",
+            "0",
+            "--reasoning-effort",
+            "low",
+            "--max-tokens",
+            "900",
             "--port",
             "0",
             "--provider",
@@ -342,7 +353,12 @@ context_budget = 6789
     assert_eq!(result["preset"], "log-triage", "{result}");
     assert_eq!(result["context_token_budget"], 6789);
     assert_eq!(result["kernel_protection"]["failover_used"], true);
-    server.join().expect("provider");
+    for wire in server.join().expect("provider") {
+        assert_eq!(wire["thinking"]["type"], "disabled");
+        assert_eq!(wire["temperature"], 0.0);
+        assert_eq!(wire["max_tokens"], 900);
+        assert_eq!(wire["reasoning_effort"], "low");
+    }
     let _ = fs::remove_dir_all(root);
 }
 
@@ -684,5 +700,132 @@ fn doctor_accepts_legacy_aliases_and_toml_policy_but_no_shell_override() {
     assert!(out.stdout.contains("inspect"));
     fs::write(config, text.replace("shell=true", "shell=false")).expect("downgrade");
     assert_ne!(run_cli(&args).exit_code, 0);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn r8_r11_coding_preset_and_generation_from_toml_and_flags_reach_wire() {
+    let root = temp_dir("cli-wire");
+    fs::write(
+        root.join(".openharness.toml"),
+        r#"
+model = "offline"
+preset = "coding_sandbox"
+thinking = { type = "enabled", budget_tokens = 1024 }
+reasoning_effort = "medium"
+temperature = 0.25
+max_output_tokens = 4096
+"#,
+    )
+    .expect("config");
+    let (url, server) = model_server(vec![(200, "offline"); 3]);
+    for flags in [
+        vec![],
+        vec![
+            "--thinking",
+            "enabled",
+            "--temperature",
+            "0",
+            "--max-tokens",
+            "16384",
+            "--reasoning-effort",
+            "high",
+        ],
+        vec![
+            "--thinking",
+            r#"{"type":"disabled"}"#,
+            "--max-output-tokens",
+            "800",
+            "--preset",
+            "swe-bench",
+        ],
+    ] {
+        let mut args = strings(&[
+            "run",
+            "fix",
+            "--format",
+            "json",
+            "--workspace",
+            root.to_str().expect("path"),
+            "--base-url",
+            &url,
+            "--provider",
+            "openai",
+        ]);
+        args.extend(strings(&flags));
+        let result = run_cli(&args);
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let outcome: Value = serde_json::from_str(&result.stdout).expect("outcome");
+        assert_eq!(outcome["preset"], "coding-sandbox");
+        assert_eq!(outcome["context_token_budget"], 128000);
+        assert_eq!(outcome["guard_metrics"]["max_steps"], 48);
+    }
+    let requests = server.join().expect("mock");
+    assert_eq!(
+        requests[0]["thinking"],
+        json!({"type":"enabled","budget_tokens":1024})
+    );
+    assert_eq!(requests[0]["temperature"], 0.25);
+    assert_eq!(requests[0]["reasoning_effort"], "medium");
+    assert_eq!(requests[0]["max_tokens"], 4096);
+    assert_eq!(requests[1]["thinking"], json!({"type":"enabled"}));
+    assert_eq!(requests[1]["temperature"], 0.0);
+    assert_eq!(requests[1]["max_tokens"], 16384);
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert_eq!(requests[2]["thinking"]["type"], "disabled");
+    assert_eq!(requests[2]["max_tokens"], 800);
+    for request in requests {
+        assert!(request.get("max_output_tokens").is_none());
+        assert_eq!(request["stream"], false);
+    }
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn r11_reject_invalid_generation_flags_before_run_or_serve() {
+    for command in ["run", "serve"] {
+        for (flag, bad) in [
+            ("--thinking", "invalid"),
+            ("--reasoning-effort", "none"),
+            ("--temperature", "NaN"),
+            ("--temperature", "2.1"),
+            ("--max-tokens", "0"),
+            ("--max-output-tokens", "0"),
+        ] {
+            let out = run_cli(&strings(&[command, flag, bad]));
+            assert_eq!(out.exit_code, 2, "{command} {flag} {bad}");
+        }
+    }
+}
+
+#[test]
+fn r3_cli_length_exits_incomplete() {
+    let root = temp_dir("length");
+    let (url, server) = scripted_server(
+        vec![(200, "offline")],
+        Some(json!({"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]})),
+    );
+    let result = run_cli(&strings(&[
+        "run",
+        "fix",
+        "--format",
+        "json",
+        "--workspace",
+        root.to_str().expect("path"),
+        "--base-url",
+        &url,
+        "--provider",
+        "openai",
+        "--model",
+        "offline",
+        "--max-steps",
+        "1",
+    ]));
+    assert_eq!(result.exit_code, 3, "{}", result.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.stdout).expect("json")["stop_reason"],
+        "output_truncated"
+    );
+    server.join().expect("mock");
     fs::remove_dir_all(root).expect("cleanup");
 }

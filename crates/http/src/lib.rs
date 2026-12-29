@@ -34,7 +34,7 @@ use openharness_core::{
     ApprovalOutcome, CloseoutStatus, DEFAULT_EXPERIENCE_STORE, ExperienceBank, ExperienceConfig,
     FallbackModel, FnApprovalGate, GuardMetricsSnapshot, GuardWarning, HttpModelDriver,
     LangfuseExporter, PRESETS, TelemetryConfig, TelemetryCounters, TurnConfig, TurnLease,
-    run_leased_turn_with_exporter,
+    TurnStatus, run_leased_turn_with_exporter,
 };
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
@@ -1292,7 +1292,17 @@ fn execute_turn_worker(
     let result = result.and_then(|outcome| {
         state
             .execution_store
-            .transition_turn_fenced(lease.lease(), &turn_cfg.turn_id, Some(outcome.stop_reason))
+            .transition_turn_outcome_fenced(
+                lease.lease(),
+                &turn_cfg.turn_id,
+                match outcome.status {
+                    TurnStatus::Completed => ExecutionStatus::Completed,
+                    TurnStatus::Incomplete => ExecutionStatus::Incomplete,
+                    TurnStatus::Cancelled => ExecutionStatus::Cancelled,
+                    TurnStatus::Failed => ExecutionStatus::Failed,
+                },
+                Some(outcome.stop_reason),
+            )
             .map_err(|e| format!("failed to persist terminal state: {e}"))?;
         Ok(outcome)
     });

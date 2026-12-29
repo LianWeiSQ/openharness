@@ -168,3 +168,143 @@ fn read_fixture() -> Value {
 fn from_fixture<T: DeserializeOwned>(value: &Value) -> T {
     serde_json::from_value(value.clone()).expect("fixture value deserializes")
 }
+
+#[test]
+fn r1_thinking_values_and_length_termination() {
+    use openharness_provider::{
+        assemble_provider_step, normalize_gemini_events, normalize_openai_responses_stream_events,
+        normalize_thinking_option,
+    };
+    for value in [json!(true), json!(" ON "), json!("enabled"), json!("True")] {
+        assert_eq!(
+            normalize_thinking_option(&value),
+            Ok(Some(json!({"type":"enabled"})))
+        );
+    }
+    for value in [
+        json!(false),
+        json!("Off"),
+        json!(" disabled "),
+        json!("FALSE"),
+    ] {
+        assert_eq!(
+            normalize_thinking_option(&value),
+            Ok(Some(json!({"type":"disabled"})))
+        );
+    }
+    for value in [json!(null), json!(""), json!("auto"), json!(" default ")] {
+        assert_eq!(normalize_thinking_option(&value), Ok(None));
+    }
+    for value in [
+        json!(1),
+        json!([]),
+        json!("wrong"),
+        json!({"type":false}),
+        json!({"type":" "}),
+    ] {
+        assert!(normalize_thinking_option(&value).is_err());
+    }
+    let options = json!({"type":"enabled","budget_tokens":4096});
+    assert_eq!(normalize_thinking_option(&options), Ok(Some(options)));
+    let incomplete =
+        json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}});
+    for events in [
+        normalize_openai_responses_response(&incomplete),
+        normalize_openai_responses_stream_events(&[
+            json!({"type":"response.incomplete","response":incomplete}),
+        ]),
+        normalize_gemini_events(&[
+            json!({"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[]}}]}),
+        ]),
+    ] {
+        assert_eq!(assemble_provider_step(events).finish_reason, "length");
+    }
+}
+
+#[test]
+fn r1_wire_generation_and_usage_for_json_and_sse() {
+    use openharness_provider::{ProviderRequestConfig, call_provider_step_typed};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let usage =
+            json!({"completion_tokens":50,"completion_tokens_details":{"reasoning_tokens":42}});
+        let json_reply = json!({"choices":[{"message":{"reasoning_content":"plan now","content":"answer"},"finish_reason":"stop"}],"usage":usage}).to_string();
+        let sse = [
+            json!({"choices":[{"delta":{"reasoning":"plan"}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"plan now","content":"answer"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":usage}),
+        ].iter().map(|chunk| format!("data: {chunk}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+        for (kind, body) in [
+            ("application/json", json_reply),
+            ("text/event-stream", sse),
+            ("application/json", "{}".into()),
+            ("application/json", "{}".into()),
+        ] {
+            let (mut stream, _) = listener.accept().expect("connection");
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0;
+            for line in reader
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+            {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = n.parse().expect("length");
+                }
+            }
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).expect("body");
+            requests.push(serde_json::from_slice::<Value>(&buf).expect("json"));
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).expect("reply");
+        }
+        requests
+    });
+    let mut cfg: ProviderRequestConfig = serde_json::from_value(json!({
+        "provider":"openai","model":"mock","base_url":url,"api_key":"",
+        "temperature":0.0,"max_output_tokens":16384,"reasoning_effort":"high",
+        "thinking":{"type":"enabled"}
+    }))
+    .expect("config");
+    for stream in [false, true] {
+        cfg.stream = stream;
+        if stream {
+            cfg.thinking = None;
+        }
+        let step = call_provider_step_typed(&cfg, None, &[], &[]).expect("mock");
+        assert_eq!(step.metadata.usage.reasoning_tokens, 42);
+        assert_eq!(
+            step.response.reasoning_content().as_deref(),
+            Some("plan now")
+        );
+        assert_eq!(step.response.text, "answer");
+    }
+    cfg.stream = false;
+    cfg.wire_api = "responses".into();
+    call_provider_step_typed(&cfg, None, &[], &[]).expect("responses");
+    cfg.provider = "anthropic".into();
+    cfg.wire_api = "messages".into();
+    cfg.thinking = Some(json!({"type":"enabled","budget_tokens":4096}));
+    call_provider_step_typed(&cfg, None, &[], &[]).expect("messages");
+    let wire = server.join().expect("captures");
+    assert_eq!(wire[0]["thinking"], json!({"type":"enabled"}));
+    assert!(wire[1].get("thinking").is_none());
+    for (i, request) in wire[..2].iter().enumerate() {
+        assert_eq!(request["stream"], i == 1);
+        assert_eq!(request["temperature"], 0.0);
+        assert_eq!(request["reasoning_effort"], "high");
+        assert_eq!(request["max_tokens"], 16384);
+        assert!(request.get("max_output_tokens").is_none());
+    }
+    assert_eq!(wire[2]["reasoning"]["effort"], "high");
+    assert_eq!(wire[2]["max_output_tokens"], 16384);
+    assert_eq!(wire[3]["thinking"]["budget_tokens"], 4096);
+    assert_eq!(wire[3]["stream"], false);
+}

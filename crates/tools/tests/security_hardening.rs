@@ -1186,3 +1186,68 @@ fn bash_operands_obey_the_workspace_even_with_full_permissions() -> Result<(), B
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn r7_bash_timeout_units_and_legacy_compatibility() -> Result<(), Box<dyn Error>> {
+    use openharness_tools::BareTimeoutPolicy;
+    let root = unique_temp_dir("oh-timeout-units")?;
+    let toolkit = Toolkit::with_builtins();
+    let bash = toolkit
+        .get_all_tools("local")
+        .into_iter()
+        .find(|tool| tool.name == "bash")
+        .expect("bash");
+    let schema = bash.schema.expect("schema");
+    for field in ["timeout_sec", "timeout_ms"] {
+        assert_eq!(schema["properties"][field]["type"], "integer");
+    }
+    assert!(schema["properties"].get("timeout").is_none());
+    let mut ctx = ToolContext::new(&root);
+    assert_eq!(
+        ctx.bare_timeout_policy,
+        BareTimeoutPolicy::LegacyMilliseconds
+    );
+    ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
+    for (mut args, ms, source) in [
+        (
+            json!({"timeout_sec":2,"timeout_ms":120}),
+            2000,
+            "timeout_sec",
+        ),
+        (json!({"timeout_seconds":1.5}), 1500, "timeout_sec"),
+        (json!({"timeout":2}), 2000, "timeout_inferred_seconds"),
+        (json!({"timeout_ms":500}), 500, "timeout_ms"),
+        (json!({"timeout":601}), 601, "timeout_ms"),
+        (json!({"timeout_sec":601}), 600000, "timeout_sec"),
+        (json!({}), 120000, "default"),
+    ] {
+        args["command"] = json!("printf ok");
+        let result = toolkit.execute("bash", args, "units", &mut ctx);
+        assert!(result.error.is_none(), "{result:?}");
+        assert_eq!(result.metadata["timeout_ms"], ms);
+        assert_eq!(result.metadata["timeout_source"], source);
+    }
+    let bad = toolkit.execute(
+        "bash",
+        json!({"command":"printf bad","timeout_ms":120}),
+        "bad",
+        &mut ctx,
+    );
+    assert!(
+        bad.error
+            .as_deref()
+            .is_some_and(|s| s.contains("timeout_sec=120") && s.contains("120000"))
+    );
+    for field in ["timeout_sec", "timeout_ms", "timeout"] {
+        let bad = toolkit.execute(
+            "bash",
+            json!({"command":"printf bad",field:0}),
+            "invalid",
+            &mut ctx,
+        );
+        assert!(bad.error.is_some());
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

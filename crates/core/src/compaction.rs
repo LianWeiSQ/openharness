@@ -64,6 +64,10 @@ pub struct ContextBudgetConfig {
     /// Trigger threshold ratio in `(0.0, 1.0]` relative to `effective_input_budget()`.
     #[serde(default = "default_compaction_trigger_ratio")]
     pub compaction_trigger_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_watermark_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_watermark_tokens: Option<u64>,
 }
 
 impl Default for ContextBudgetConfig {
@@ -74,6 +78,8 @@ impl Default for ContextBudgetConfig {
             recent_verbatim_turns: DEFAULT_RECENT_VERBATIM_TURNS,
             summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
             compaction_trigger_ratio: DEFAULT_COMPACTION_TRIGGER_RATIO,
+            high_watermark_tokens: None,
+            low_watermark_tokens: None,
         }
     }
 }
@@ -93,6 +99,8 @@ impl ContextBudgetConfig {
             recent_verbatim_turns,
             summary_max_tokens,
             compaction_trigger_ratio: DEFAULT_COMPACTION_TRIGGER_RATIO,
+            high_watermark_tokens: None,
+            low_watermark_tokens: None,
         }
     }
 
@@ -100,6 +108,32 @@ impl ContextBudgetConfig {
     #[must_use]
     pub fn from_input_limit(input_limit_tokens: u64) -> Self {
         Self::new(input_limit_tokens, 0, DEFAULT_RECENT_VERBATIM_TURNS)
+    }
+
+    #[must_use]
+    pub fn with_watermarks(mut self, high: u64, low: u64) -> Self {
+        self.high_watermark_tokens = Some(high);
+        self.low_watermark_tokens = Some(low);
+        self
+    }
+
+    #[must_use]
+    pub fn effective_high_watermark(&self) -> u64 {
+        self.high_watermark_tokens.filter(|v| *v > 0).map_or_else(
+            || self.compaction_trigger_tokens(),
+            |high| high.min(self.effective_input_budget()),
+        )
+    }
+
+    #[must_use]
+    pub fn effective_low_watermark(&self) -> u64 {
+        let high = self.effective_high_watermark();
+        match self.low_watermark_tokens.filter(|v| *v > 0) {
+            Some(low) => low.min(high),
+            // Multiply in u128 so even a host-supplied u64::MAX budget is safe.
+            None if high >= 32_000 => (u128::from(high) * 5 / 8) as u64,
+            None => self.effective_input_budget(),
+        }
     }
 
     /// Effective token budget available for system prompt, tool schemas, and messages.
@@ -187,6 +221,14 @@ pub fn estimate_message_tokens(message: &ChatMessage) -> u64 {
     }
     if let Some(call_id) = message.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
         tokens = tokens.saturating_add(estimate_tokens(call_id).saturating_add(2));
+    }
+    if message.role == Role::Assistant
+        && let Some(reasoning) = message
+            .metadata
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+    {
+        tokens = tokens.saturating_add(estimate_tokens(reasoning));
     }
     if let Some(tool_calls) = message.metadata.get("tool_calls")
         && let Ok(serialized) = serde_json::to_string(tool_calls)
@@ -759,6 +801,13 @@ pub struct CompactionProjection {
     pub invariants: ProjectionInvariantReport,
 }
 
+/// Per-turn cursor over complete atomic units. The summary stays immutable between crossings.
+#[derive(Clone, Debug, Default)]
+pub struct CompactionHysteresisState {
+    pub compacted_body_units: usize,
+    pub frozen_summary: Option<(EpochSummary, ChatMessage)>,
+}
+
 /// Deterministic token-budgeted multi-turn context micro-compactor.
 #[derive(Clone, Debug)]
 pub struct MicroCompactor {
@@ -809,8 +858,36 @@ impl MicroCompactor {
         ctx: &CompactionContext,
         reference: Option<&str>,
     ) -> CompactionProjection {
+        self.project(messages, ctx, reference, None)
+    }
+
+    #[must_use]
+    pub fn compact_with_hysteresis(
+        &self,
+        messages: &[ChatMessage],
+        ctx: &CompactionContext,
+        reference: Option<&str>,
+        state: &mut CompactionHysteresisState,
+    ) -> CompactionProjection {
+        self.project(messages, ctx, reference, Some(state))
+    }
+
+    fn project(
+        &self,
+        messages: &[ChatMessage],
+        ctx: &CompactionContext,
+        reference: Option<&str>,
+        state: Option<&mut CompactionHysteresisState>,
+    ) -> CompactionProjection {
         let effective_budget = self.config.effective_input_budget();
-        let trigger_tokens = self.config.compaction_trigger_tokens();
+        let (trigger_tokens, mut target) = if state.is_some() {
+            (
+                self.config.effective_high_watermark(),
+                self.config.effective_low_watermark(),
+            )
+        } else {
+            (self.config.compaction_trigger_tokens(), effective_budget)
+        };
         let fixed_overhead = estimate_prompt_tokens(ctx.system_prompt.as_deref(), &[], &ctx.tools);
         let original_tokens =
             estimate_prompt_tokens(ctx.system_prompt.as_deref(), messages, &ctx.tools);
@@ -822,56 +899,6 @@ impl MicroCompactor {
 
         // 2. Partition remaining body into canonical indivisible AtomicInteractionUnits.
         let (body_units, repaired_orphan_count) = partition_atomic_units(&messages[head_end..]);
-        let body_tokens: u64 = body_units
-            .iter()
-            .map(|u| u.token_estimate)
-            .fold(0_u64, u64::saturating_add);
-        let canonical_tokens = fixed_overhead
-            .saturating_add(head_tokens)
-            .saturating_add(body_tokens);
-
-        // Extract global timeline facts & semantic anchors across the full session.
-        let timeline = analyze_timeline(&pinned_head, &body_units, ctx, reference);
-
-        // 3. Fast path: already fits within trigger and effective budget.
-        if canonical_tokens <= trigger_tokens && canonical_tokens <= effective_budget {
-            let mut projected = Vec::with_capacity(pinned_head.len() + messages.len() - head_end);
-            projected.extend(pinned_head.iter().cloned());
-            for unit in &body_units {
-                projected.extend(unit.messages.iter().cloned());
-            }
-            let invariants = validate_or_recover(&mut projected);
-            let projected_tokens =
-                estimate_prompt_tokens(ctx.system_prompt.as_deref(), &projected, &ctx.tools);
-            return CompactionProjection {
-                projected_message_count: projected.len(),
-                messages: projected,
-                compacted: false,
-                original_tokens,
-                projected_tokens,
-                effective_input_budget: effective_budget,
-                fixed_overhead_tokens: fixed_overhead,
-                budget_exceeded: projected_tokens > effective_budget,
-                original_message_count: messages.len(),
-                pinned_head_message_count: pinned_head.len(),
-                compacted_unit_count: 0,
-                tail_unit_count: body_units.len(),
-                repaired_orphan_count,
-                epoch_summary: None,
-                anchors: timeline.anchors,
-                invariants,
-            };
-        }
-
-        // 4. Budget pressure: progressively shrink the Recent Verbatim Tail by whole
-        // AtomicInteractionUnits (starting from min(recent_verbatim_turns, body_units.len()))
-        // until Pinned Head + Compacted Middle Epoch Summary + Tail fits in effective_budget.
-        let mut tail_count = self.config.recent_verbatim_turns.min(body_units.len());
-        if tail_count == body_units.len() && tail_count > 0 {
-            // Ensure at least one older unit enters the middle epoch when over budget.
-            tail_count = body_units.len().saturating_sub(1);
-        }
-
         // Keep a later turn's referenced task even if its tool exchanges push
         // it out of the verbatim tail. Charge it once against the same budget.
         let task = reference.and_then(|suffix| {
@@ -885,6 +912,57 @@ impl MicroCompactor {
             task.filter(|&index| index < split)
                 .map(|index| &body_units[index])
         };
+        let mut empty = CompactionHysteresisState::default();
+        let freeze = state.is_some();
+        let cursor = state.unwrap_or(&mut empty);
+        if cursor.compacted_body_units > body_units.len() {
+            *cursor = CompactionHysteresisState::default();
+        }
+        let previous = cursor.compacted_body_units;
+        let mut active = pinned_head.clone();
+        if let Some((_, summary)) = &cursor.frozen_summary {
+            active.push(summary.clone());
+        }
+        if let Some(unit) = pinned_task(previous) {
+            active.extend(unit.messages.iter().cloned());
+        }
+        for unit in &body_units[previous..] {
+            active.extend(unit.messages.iter().cloned());
+        }
+        let active_tokens =
+            estimate_prompt_tokens(ctx.system_prompt.as_deref(), &active, &ctx.tools);
+        let timeline = analyze_timeline(&pinned_head, &body_units, ctx, reference);
+        if active_tokens <= trigger_tokens || (previous > 0 && previous == body_units.len()) {
+            let invariants = validate_or_recover(&mut active);
+            return CompactionProjection {
+                projected_message_count: active.len(),
+                messages: active,
+                compacted: false,
+                original_tokens,
+                projected_tokens: active_tokens,
+                effective_input_budget: effective_budget,
+                fixed_overhead_tokens: fixed_overhead,
+                budget_exceeded: active_tokens > effective_budget,
+                original_message_count: messages.len(),
+                pinned_head_message_count: pinned_head.len(),
+                compacted_unit_count: previous,
+                tail_unit_count: body_units.len() - previous,
+                repaired_orphan_count,
+                epoch_summary: cursor
+                    .frozen_summary
+                    .as_ref()
+                    .map(|(summary, _)| summary.clone()),
+                anchors: timeline.anchors,
+                invariants,
+            };
+        }
+
+        // Move forward by whole exchanges only, rebuilding the summary from the ledger.
+        let max_tail = self
+            .config
+            .recent_verbatim_turns
+            .min((body_units.len() - previous).saturating_sub(1));
+        let mut tail_count = max_tail;
         let (chosen_tail_count, chosen_summary) = loop {
             let split_idx = body_units.len().saturating_sub(tail_count);
             let middle_units = &body_units[..split_idx];
@@ -900,15 +978,15 @@ impl MicroCompactor {
                 .saturating_add(pinned_task(split_idx).map_or(0, |unit| unit.token_estimate));
 
             if middle_units.is_empty() {
-                if base_tokens <= effective_budget || tail_count == 0 {
+                if base_tokens <= target || tail_count == 0 {
                     break (tail_count, None);
                 }
                 tail_count -= 1;
                 continue;
             }
 
-            if base_tokens <= effective_budget {
-                let remaining_for_summary = effective_budget.saturating_sub(base_tokens);
+            if base_tokens <= target {
+                let remaining_for_summary = target.saturating_sub(base_tokens);
                 let soft_cap = remaining_for_summary.min(self.config.summary_max_tokens);
                 if let Some((summary, summary_msg)) = build_epoch_summary(
                     middle_units,
@@ -918,19 +996,26 @@ impl MicroCompactor {
                     false,
                 ) {
                     let total = base_tokens.saturating_add(summary.token_estimate);
-                    if total <= effective_budget {
+                    if total <= target {
                         break (tail_count, Some((summary, summary_msg)));
                     }
                 }
             }
 
+            // If even the latest exchange cannot fit at the low watermark,
+            // try the hard cap before dropping that exchange.
+            if tail_count <= 1 && target < effective_budget {
+                target = effective_budget;
+                tail_count = max_tail;
+                continue;
+            }
             if tail_count > 0 {
                 tail_count -= 1;
                 continue;
             }
 
             // tail_count == 0: compact all body units; fit summary into whatever headroom exists.
-            let remaining_for_summary = effective_budget.saturating_sub(base_tokens);
+            let remaining_for_summary = target.saturating_sub(base_tokens);
             let soft_cap = remaining_for_summary.min(self.config.summary_max_tokens);
             let summary = build_epoch_summary(
                 middle_units,
@@ -943,6 +1028,10 @@ impl MicroCompactor {
         };
 
         let split_idx = body_units.len().saturating_sub(chosen_tail_count);
+        if freeze {
+            cursor.compacted_body_units = split_idx;
+            cursor.frozen_summary.clone_from(&chosen_summary);
+        }
         let tail_units = &body_units[split_idx..];
 
         let mut projected = Vec::new();
@@ -1086,7 +1175,13 @@ fn analyze_timeline(
                     && msg.role == Role::User
                 {
                     let content = task_text(msg, reference);
-                    if is_guard_steering_message(content) {
+                    if msg
+                        .metadata
+                        .get("synthetic_steering")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                        || is_guard_steering_message(content)
+                    {
                         for line in content.lines() {
                             let trimmed = line.trim();
                             if !trimmed.is_empty() && seen_warning_lines.insert(trimmed.to_string())

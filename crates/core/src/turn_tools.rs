@@ -5,8 +5,8 @@ use crate::TurnConfig;
 use openharness_protocol::{KernelProtection, ToolCall, ToolResult, ToolSchema};
 use openharness_session::{EffectInvocation, FileSessionStore, SessionLease};
 use openharness_tools::{
-    CLUSTER_EXEC_TOOL_ID, CommandPolicyDecision, NormalizedClusterCommand, SecretRedactor,
-    ToolContext, Toolkit, WorkspaceBoundary,
+    BareTimeoutPolicy, CLUSTER_EXEC_TOOL_ID, CommandPolicyDecision, NormalizedClusterCommand,
+    SecretRedactor, ToolContext, Toolkit, WorkspaceBoundary,
     mcp::{
         McpTransport, RemoteMcpServerConfig, RemoteMcpToolDescriptor, bridge_tool_output,
         build_tool_descriptors_from_values, discover_mcp_server_tools, mcp_json_rpc,
@@ -41,6 +41,7 @@ impl<'a> TurnTools<'a> {
         // ExecutionGuard owns authorization. ToolContext keeps the strict workspace
         // boundary, sensitive-file rules and subprocess environment policy.
         ctx.dangerously_skip_permissions = true;
+        ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
         ctx.command_policy.clone_from(&config.command_policy);
         // ContextPack persists and folds the full redacted read once.
         ctx.defer_read_folding = true;
@@ -104,6 +105,7 @@ impl<'a> TurnTools<'a> {
             }
             None => s.name != CLUSTER_EXEC_TOOL_ID,
         });
+        schemas.sort_by(|a, b| a.name.cmp(&b.name));
         schemas
     }
 

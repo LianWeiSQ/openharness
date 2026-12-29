@@ -525,7 +525,9 @@ pub fn build_openai_chat_payload_with_policy(
         }
     }
     for (key, value) in provider_options {
-        item.insert(key, value);
+        if !matches!(key.as_str(), "max_output_tokens" | "temperature") {
+            item.insert(key, value);
+        }
     }
     Value::Object(item)
 }
@@ -538,8 +540,12 @@ pub fn normalize_openai_chat_sse_chunks(chunks: &[Value]) -> Vec<ProviderStreamE
     let mut finish_reason_raw = Value::Null;
     let mut usage_raw = Value::Null;
     let mut emitted_text = String::new();
+    let mut emitted_reasoning = String::new();
 
     for obj in chunks {
+        if let Some(usage) = obj.get("usage").filter(|value| value.is_object()) {
+            usage_raw = usage.clone();
+        }
         let Some(choice0) = obj
             .get("choices")
             .and_then(Value::as_array)
@@ -548,6 +554,13 @@ pub fn normalize_openai_chat_sse_chunks(chunks: &[Value]) -> Vec<ProviderStreamE
         else {
             continue;
         };
+        if let Some(raw) = choice0.get("delta").and_then(chat_reasoning) {
+            let (text, next) = next_text_delta(raw, &emitted_reasoning);
+            if !text.is_empty() {
+                events.push(ProviderStreamEvent::ReasoningDelta { text });
+            }
+            emitted_reasoning = next;
+        }
         let choice = Value::Object(choice0.clone());
         let text_snapshot = extract_choice_text(&choice);
         let (text_delta, next_emitted_text) = next_text_delta(&text_snapshot, &emitted_text);
@@ -607,9 +620,6 @@ pub fn normalize_openai_chat_sse_chunks(chunks: &[Value]) -> Vec<ProviderStreamE
         {
             finish_reason_raw = finish_reason.clone();
         }
-        if let Some(usage) = obj.get("usage").filter(|value| value.is_object()) {
-            usage_raw = usage.clone();
-        }
     }
 
     let completed = if finish_reason_raw.is_null() {
@@ -642,6 +652,12 @@ pub fn normalize_openai_chat_sse_chunks(chunks: &[Value]) -> Vec<ProviderStreamE
     events
 }
 
+fn chat_reasoning(message: &Value) -> Option<&str> {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|key| message.get(key)?.as_str().filter(|s| !s.is_empty()))
+}
+
 #[must_use]
 pub fn normalize_openai_chat_response(value: &Value) -> Vec<ProviderStreamEvent> {
     let mut events = Vec::new();
@@ -651,6 +667,9 @@ pub fn normalize_openai_chat_response(value: &Value) -> Vec<ProviderStreamEvent>
         .and_then(|choices| choices.first())
         .unwrap_or(&Value::Null);
     let message = choice.get("message").unwrap_or(choice);
+    if let Some(text) = chat_reasoning(message) {
+        events.push(ProviderStreamEvent::ReasoningDelta { text: text.into() });
+    }
     let text = extract_text_content(message);
     if !text.is_empty() {
         events.push(ProviderStreamEvent::TextDelta { text });
@@ -899,7 +918,11 @@ pub fn normalize_openai_responses_response(value: &Value) -> Vec<ProviderStreamE
         }
     }
     events.push(ProviderStreamEvent::Finish {
-        finish_reason: if tool_call_count == 0 {
+        finish_reason: if value["status"] == "incomplete"
+            && value["incomplete_details"]["reason"] == "max_output_tokens"
+        {
+            "length".into()
+        } else if tool_call_count == 0 {
             "stop".to_string()
         } else {
             "tool_call".to_string()
@@ -1028,7 +1051,15 @@ pub fn normalize_openai_responses_stream_events(chunks: &[Value]) -> Vec<Provide
             }
             "response.failed" | "response.incomplete" => {
                 stream_completed = true;
-                finish_reason = "error".to_string();
+                let response = chunk.get("response").unwrap_or(chunk);
+                usage = usage_from_responses(response.get("usage").and_then(Value::as_object));
+                finish_reason = if chunk["type"] == "response.incomplete"
+                    && response["incomplete_details"]["reason"] == "max_output_tokens"
+                {
+                    "length".into()
+                } else {
+                    "error".into()
+                };
             }
             _ => {}
         }
@@ -1144,7 +1175,7 @@ pub fn build_anthropic_payload_with_policy(
     if let Some(system) = system.filter(|value| !value.is_empty()) {
         payload.insert("system".to_string(), json!(system));
     }
-    if !tools.is_empty() && !matches!(tool_policy.choice, ToolChoice::None) {
+    if !tools.is_empty() {
         payload.insert("tools".to_string(), materialize_anthropic_tools(tools));
         payload.insert(
             "tool_choice".to_string(),
