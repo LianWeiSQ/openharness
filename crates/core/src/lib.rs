@@ -13,6 +13,8 @@ pub mod runtime;
 pub mod telemetry;
 mod turn_lease;
 mod turn_tools;
+pub mod watchdog;
+pub use watchdog::*;
 
 pub use compaction::*;
 pub use experience::*;

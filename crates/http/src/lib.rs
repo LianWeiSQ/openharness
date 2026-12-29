@@ -63,6 +63,7 @@ pub struct SidecarConfig {
     pub strict: bool,
     pub parent_sha256: Option<String>,
     pub bundle_manifest_sha256: Option<String>,
+    pub bundled_tools: Option<openharness_tools::ToolsManifest>,
     pub experience_bank: Option<Arc<ExperienceBank>>,
     pub host: String,
     pub port: u16,
@@ -102,6 +103,7 @@ impl SidecarConfig {
             strict: false,
             parent_sha256: None,
             bundle_manifest_sha256: None,
+            bundled_tools: None,
             experience_bank: None,
             context_token_budget: None,
             fallback_models: Vec::new(),
@@ -126,6 +128,8 @@ pub struct TurnStateSnapshot {
     pub usage: NormalizedUsage,
     #[serde(default)]
     pub kernel_protection: KernelProtection,
+    #[serde(default)]
+    pub watchdog: openharness_protocol::WatchdogAssessment,
     #[serde(default)]
     pub recalled_experiences: Vec<RecalledExperience>,
     #[serde(default)]
@@ -200,6 +204,18 @@ impl SharedState {
         )?
         .filter(|p| p.enabled);
         config.experience.validate()?;
+        if config
+            .bundled_tools
+            .as_ref()
+            .is_some_and(|m| !m.tools.is_empty())
+            && (config.strict
+                || config
+                    .command_policy
+                    .as_ref()
+                    .is_some_and(|p| p.strict_disable_shell))
+        {
+            return Err("tools_manifest is forbidden under strict or shell-disabled policy".into());
+        }
         fs::create_dir_all(&config.workspace)
             .map_err(|err| format!("failed to ensure workspace dir: {err}"))?;
         fs::create_dir_all(&config.session_root)
@@ -776,6 +792,7 @@ fn policy_summary(config: &SidecarConfig) -> Value {
                 .collect::<Vec<_>>()
         };
         let mut disabled = policy.disabled_tools.clone();
+        disabled.insert(openharness_tools::CUSTOM_TOOL_ID.into());
         if policy.strict_disable_shell {
             disabled.insert("bash".into());
         }
@@ -788,6 +805,9 @@ fn policy_summary(config: &SidecarConfig) -> Value {
         summary["allow_read_rules"] = json!(ids(CommandTier::AllowRead));
         summary["ask_remediate_rules"] = json!(ids(CommandTier::AskRemediate));
         summary["denied_resources"] = json!(denied);
+    }
+    if config.strict && active.is_none() {
+        summary["disabled_tools"] = json!([openharness_tools::CUSTOM_TOOL_ID]);
     }
     if let (Some((id, version)), Some(digest)) =
         (&config.bundle_identity, &config.bundle_manifest_sha256)
@@ -898,6 +918,33 @@ fn handle_get_session(state: &Arc<SharedState>, session_id: &str) -> (u16, Value
         );
     };
     let artifacts = state.store.list_artifacts(session_id).unwrap_or_default();
+    let (latest_watchdog, lineage) = {
+        let turns = state.turns.lock().expect("turns mutex");
+        let last = turns
+            .values()
+            .filter(|entry| {
+                entry.terminal
+                    && entry.snapshot.session_id == session_id
+                    && entry.snapshot.watchdog.window_turns_evaluated > 0
+            })
+            .map(|entry| &entry.snapshot)
+            .max_by_key(|s| (s.kernel_protection.lease_fencing_token, s.updated_at_ms));
+        match last {
+            Some(snapshot) => (
+                Some(snapshot.watchdog.clone()),
+                snapshot.kernel_protection.lineage(),
+            ),
+            None => (
+                None,
+                json!({
+                    "active_bundle_sha256":state.config.bundle_manifest_sha256,
+                    "parent_sha256":state.config.parent_sha256,
+                    "domain_scope":session.metadata.get("experience").and_then(|v|v["active_domain_scope"].as_str())
+                        .or(state.config.experience.active_domain_scope.as_deref())
+                }),
+            ),
+        }
+    };
     let executions = state
         .execution_store
         .project_session(session_id)
@@ -911,6 +958,7 @@ fn handle_get_session(state: &Arc<SharedState>, session_id: &str) -> (u16, Value
             "messages": session.messages,
             "artifacts": artifacts,
             "executions": executions,
+            "latest_watchdog": latest_watchdog, "lineage":lineage,
             "metadata": session.metadata,
         }),
     )
@@ -1032,7 +1080,11 @@ fn handle_submit_turn(
         steps: 0,
         tool_calls: 0,
         usage: NormalizedUsage::default(),
+        watchdog: Default::default(),
         kernel_protection: KernelProtection {
+            active_bundle_sha256: turn_cfg.bundle_manifest_sha256.clone(),
+            parent_sha256: turn_cfg.parent_sha256.clone(),
+            domain_scope: turn_cfg.experience.active_domain_scope.clone(),
             lease_fencing_token: lease.lease().fencing_token_value(),
             redacted_secrets_count: safe_prompt.count as u64,
             ..Default::default()
@@ -1322,6 +1374,7 @@ fn execute_turn_worker(
             entry.snapshot.tool_calls = outcome.tool_calls;
             entry.snapshot.usage = outcome.usage;
             entry.snapshot.apply_protection(outcome.kernel_protection);
+            entry.snapshot.watchdog = outcome.watchdog;
             entry.snapshot.closeout_status = outcome.closeout_status;
             entry.snapshot.missing_artifacts = outcome.missing_artifacts;
             entry.snapshot.warnings = outcome.warnings;
@@ -1346,6 +1399,7 @@ fn execute_turn_worker(
                 seq,
                 "turn/failed",
                 json!({"error":err,"status":"failed","stop_reason":entry.snapshot.stop_reason,
+                    "watchdog": entry.snapshot.watchdog, "lineage":entry.snapshot.kernel_protection.lineage(),
                     "kernel_protection":entry.snapshot.kernel_protection,"usage":entry.snapshot.usage}),
                 now_ms(),
             ));

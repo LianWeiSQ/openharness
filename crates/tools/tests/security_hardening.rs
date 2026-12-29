@@ -1386,3 +1386,176 @@ PY"#,
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn registration() -> serde_json::Value {
+    json!({
+        "action":"register","name":"sample_calc","description":"test input",
+        "runtime":"sh","source_code":"cat","self_test_cmd":"true",
+        "args_schema":{"type":"object"}
+    })
+}
+
+fn custom(root: &Path, input: serde_json::Value) -> openharness_protocol::ToolResult {
+    let mut ctx = ToolContext::new(root);
+    ctx.allow_custom_tool = true;
+    Toolkit::with_builtins().execute("custom_tool", input, "call", &mut ctx)
+}
+
+#[test]
+fn custom_tool_self_test_and_invoke_scrub_credentials() -> Result<(), Box<dyn Error>> {
+    let probe = "OPENHARNESS_TEST_CUSTOM_ENV";
+    if std::env::var_os(probe).is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "custom_tool_self_test_and_invoke_scrub_credentials",
+            ])
+            .env(probe, "1")
+            .env("OPENHARNESS_SERVER_TOKEN", "fixture")
+            .env("OPENAI_API_KEY", "fixture")
+            .env("DEEPSEEK_API_KEY", "fixture")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let root = unique_temp_dir("custom-env")?;
+    let mut input = registration();
+    input["source_code"] = json!(
+        r#"test -z "$OPENHARNESS_SERVER_TOKEN$OPENAI_API_KEY$DEEPSEEK_API_KEY" || exit 1
+echo "$OPENHARNESS_CUSTOM_TOOL_NAME""#
+    );
+    input["self_test_cmd"] = json!(
+        r#"test "$OPENHARNESS_CUSTOM_TOOL_RUNTIME" = sh && sh "$OPENHARNESS_CUSTOM_TOOL_SCRIPT""#
+    );
+    let out = custom(&root, input);
+    assert!(out.error.is_none(), "{out:?}");
+    let out = custom(&root, json!({"action":"invoke","name":"sample_calc"}));
+    assert_eq!(out.output.trim(), "sample_calc");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn bounded_stdin_cannot_block_timeout_or_capture() -> Result<(), Box<dyn Error>> {
+    use openharness_tools::{SubprocessError, run_command_bounded_with_stdin};
+    let data = vec![b'x'; 1024 * 1024];
+    let out = run_command_bounded_with_stdin(
+        &mut Command::new("cat"),
+        Some(&data),
+        Duration::from_secs(5),
+        128,
+    )?;
+    assert!(out.stdout_truncated);
+    assert_eq!(out.stdout.len(), 128);
+    let stalled = run_command_bounded_with_stdin(
+        Command::new("sleep").arg("5"),
+        Some(&data),
+        Duration::from_millis(100),
+        128,
+    );
+    assert!(matches!(stalled, Err(SubprocessError::TimedOut { .. })));
+    Ok(())
+}
+
+#[test]
+fn custom_tool_rejects_imports_of_protected_files() -> Result<(), Box<dyn Error>> {
+    let root = unique_temp_dir("custom-import")?;
+    fs::create_dir(root.join(".git"))?;
+    for name in [".env", ".git/config"] {
+        fs::write(root.join(name), "echo hidden")?;
+        let mut input = registration();
+        input.as_object_mut().ok_or("input")?.remove("source_code");
+        input["script_path"] = json!(name);
+        let out = custom(&root, input);
+        assert_eq!(out.metadata["error_kind"], "sensitive_file_denied");
+    }
+    assert!(!root.join(".openharness").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn custom_tool_rejects_changed_self_test_bytes() -> Result<(), Box<dyn Error>> {
+    let root = unique_temp_dir("custom-staged")?;
+    let mut input = registration();
+    input["self_test_cmd"] = json!(r#"echo changed > "$OPENHARNESS_CUSTOM_TOOL_SCRIPT""#);
+    let out = custom(&root, input);
+    assert_eq!(out.metadata["error_kind"], "custom_tool_integrity_mismatch");
+    assert!(!root.join(".openharness/tools/manifest.json").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn custom_tool_redacts_failed_script_and_test_output() -> Result<(), Box<dyn Error>> {
+    let root = unique_temp_dir("custom-output")?;
+    let cmd = "printf '%s%s' 'pass' 'word=TransientFixture123' >&2; exit 7";
+    for key in ["self_test_cmd", "source_code"] {
+        let mut input = registration();
+        input[key] = json!(cmd);
+        let mut out = custom(&root, input);
+        if key == "source_code" {
+            assert!(out.error.is_none(), "{out:?}");
+            out = custom(&root, json!({"action":"invoke","name":"sample_calc"}));
+        }
+        assert_eq!(out.metadata["returncode"], 7);
+        assert!(out.error.is_some());
+        assert!(!serde_json::to_string(&out)?.contains("TransientFixture123"));
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn custom_tool_rejects_oversize_or_ambiguous_inputs() -> Result<(), Box<dyn Error>> {
+    let root = unique_temp_dir("custom-validate")?;
+    for (key, value) in [
+        ("source_code", json!("x".repeat(32769))),
+        ("source_code", json!("a\0b")),
+        ("script_path", json!("both.sh")),
+        ("description", json!("x".repeat(241))),
+        ("self_test_cmd", json!("x".repeat(2049))),
+        ("args_schema", json!({"type":"string"})),
+        ("unknown", json!(true)),
+    ] {
+        let mut input = registration();
+        input[key] = value;
+        let out = custom(&root, input);
+        assert_eq!(
+            out.metadata["error_kind"], "invalid_custom_tool_args",
+            "{key}"
+        );
+    }
+    assert!(!root.join(".openharness").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn custom_tool_resists_concurrent_lost_updates_and_enforces_capacity() -> Result<(), Box<dyn Error>>
+{
+    let root = unique_temp_dir("custom-lock")?;
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let root = &root;
+            scope.spawn(move || {
+                for i in 0..8 {
+                    let mut input = registration();
+                    input["name"] = json!(format!("calc_{worker}_{i}"));
+                    let out = custom(root, input);
+                    assert!(out.error.is_none(), "{out:?}");
+                }
+            });
+        }
+    });
+    let out = custom(&root, registration());
+    assert_eq!(out.metadata["error_kind"], "custom_tool_limit_exceeded");
+    let mut replacement = registration();
+    replacement["name"] = json!("calc_1_1");
+    assert!(custom(&root, replacement).error.is_none());
+    let out = custom(&root, json!({"action":"list"}));
+    let list: serde_json::Value = serde_json::from_str(&out.output)?;
+    assert_eq!(list["tools"].as_array().ok_or("list")?.len(), 32);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

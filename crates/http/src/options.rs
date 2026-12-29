@@ -211,6 +211,21 @@ fn policy_layer(
     patch: &Value,
 ) -> Result<Option<CommandPolicy>, OptionsError> {
     use OptionsError::PolicyOverride;
+    if [
+        "bundled_tools",
+        "allow_custom_tool",
+        "tools_manifest",
+        "bundle",
+        "bundle_manifest_sha256",
+        "parent_sha256",
+        "strict",
+    ]
+    .iter()
+    .any(|key| patch.get(*key).is_some() || patch["metadata"].get(*key).is_some())
+    {
+        return Err(OptionsError::PolicyOverride);
+    }
+
     let profile = patch.get("command_policy_profile");
     let preset = patch.get("preset");
     if let Some(policy) = &active {
@@ -392,6 +407,7 @@ pub(super) fn prepare_turn(
         turn.apply_preset(name)?;
     }
     turn.strict = config.strict;
+    turn.bundled_tools.clone_from(&config.bundled_tools);
     turn.parent_sha256.clone_from(&config.parent_sha256);
     turn.command_policy = policy;
     turn.bundle_manifest_sha256

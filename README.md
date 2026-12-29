@@ -67,8 +67,8 @@ flowchart LR
 
 Four mechanisms support this loop.
 
-1. **Local tools.** The agent can write, test and reuse a small diagnostic script in the isolated workspace.
-2. **Three memory tiers.** `ContextPack` folds large results and compacts at 128k down to 80k input tokens. Scoped experience supplies relevant procedures. A fenced session ledger, WAL and snapshot digests keep the evidence.
+1. **Local tools.** The fixed `custom_tool` interface can register, list, invoke and remove scoped Python or shell scripts. Registration requires a successful self-test. The model sees the same top-level tools throughout the turn.
+2. **Three memory tiers.** `ContextPack` folds large results and compacts at 128k down to 80k input tokens. Scoped experience supplies relevant procedures. Verified scripts in `.openharness/tools/` carry executable knowledge between episodes.
 3. **Independent branches.** Each `.openharness` snapshot declares a `domain_scope` and a `parent_sha256` so candidates can share a parent without mixing their files.
 4. **Rollback on delayed feedback.** The separate `Agent-Eval` runner owns evaluation and selects the last healthy snapshot when later checks detect drift. The Rust runtime verifies the selected directory before loading it.
 
@@ -80,6 +80,18 @@ The two repositories exchange **only** the trajectory and snapshot contracts abo
 openharness doctor --bundle ./candidate.openharness --format json
 openharness serve --bundle ./candidate.openharness
 ```
+
+A v2 snapshot can include `tools_manifest.json` with source, per-script hashes and self-test records. Only use trusted snapshots in an isolated workspace. With full permissions, registration runs `self_test_cmd` against `$OPENHARNESS_CUSTOM_TOOL_SCRIPT`. Invocation passes JSON arguments through stdin and `OPENHARNESS_TOOL_ARGS_JSON`. Strict and shell-disabled policies reject snapshots containing tools.
+
+`RollbackWatchdog` records health, reasons and a parent digest recommendation in the turn snapshot and trajectory. To restore a trusted parent, stop the sidecar, verify the parent digest against your records and run the following commands.
+
+```sh
+openharness bundle verify --bundle ./parent.openharness --format json
+openharness bundle rollback --workspace . --to-bundle ./parent.openharness \
+  --expected-sha256 "$PARENT_SHA256" --format json
+```
+
+Rollback replaces the workspace tool library and experience bank, including local additions. It preserves the session ledger. Restart the sidecar with `--bundle ./parent.openharness` to use the restored lineage.
 
 For local retrieval, put one experience per line in `.openharness/experiences.jsonl`. Each record needs an `exp_id` and a `strategy`. Add `domain_scope` and `trigger_keywords` for retrieval. Set a scope explicitly when sharing a bank across projects.
 

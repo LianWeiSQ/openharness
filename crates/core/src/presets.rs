@@ -165,12 +165,19 @@ impl TurnConfig {
                 .disabled_tools
                 .iter()
                 .map(String::as_str)
-                .chain(["bash"])
+                .chain(["bash", openharness_tools::CUSTOM_TOOL_ID])
             {
                 if policy.is_tool_disabled(tool) {
                     manager.add_rule(permission_rule(tool, PermissionAction::Deny, None));
                 }
             }
+        }
+        if self.strict {
+            manager.add_rule(permission_rule(
+                openharness_tools::CUSTOM_TOOL_ID,
+                PermissionAction::Deny,
+                None,
+            ));
         }
         manager
     }

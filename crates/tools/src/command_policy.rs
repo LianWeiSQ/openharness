@@ -305,7 +305,7 @@ impl CommandPolicy {
 
     pub fn is_tool_disabled(&self, name: &str) -> bool {
         self.enabled
-            && ((self.strict_disable_shell && name == "bash")
+            && ((self.strict_disable_shell && matches!(name, "bash" | crate::CUSTOM_TOOL_ID))
                 || self.disabled_tools.contains(name)
                 || (self.profile.as_deref() == Some("airgap-diag")
                     && matches!(name, "memory_write" | "todowrite")))

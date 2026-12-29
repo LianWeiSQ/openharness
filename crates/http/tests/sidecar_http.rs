@@ -1778,7 +1778,7 @@ fn policy_summary_is_authenticated_and_projects_only_public_fields() {
     assert_eq!(summary["host_locked"], true);
     assert_eq!(summary["enabled"], true);
     assert_eq!(summary["strict_disable_shell"], true);
-    assert_eq!(summary["disabled_tools"], json!(["bash"]));
+    assert_eq!(summary["disabled_tools"], json!(["bash", "custom_tool"]));
     assert_eq!(summary["default_action"], "deny");
     for (field, item) in [
         ("allow_read_rules", "k8s_read_get"),
@@ -2447,4 +2447,130 @@ fn scoped_host_filters_catalog_and_traces_only_eligible_recall() {
     );
     drop(handle);
     fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn custom_tool_wire_schema_is_stable_and_watchdog_precedes_terminal_event() {
+    let register = json!({"action":"register","name":"broken_calc","runtime":"sh","description":"Test failure",
+        "source_code":"echo ERR_DRIFT >&2; exit 2","self_test_cmd":"sh -n \"$OPENHARNESS_CUSTOM_TOOL_SCRIPT\"",
+        "args_schema":{"type":"object"}});
+    let invoke = json!({"action":"invoke","name":"broken_calc"});
+    let (turns, requests, session, events) = captured_turns(
+        vec![
+            calls(vec![tool("reg", "custom_tool", register)]),
+            answer("registered"),
+            calls(vec![tool("first", "custom_tool", invoke.clone())]),
+            calls(vec![tool("second", "custom_tool", invoke)]),
+            calls(vec![tool(
+                "remove",
+                "custom_tool",
+                json!({"action":"remove","name":"broken_calc"}),
+            )]),
+            answer("finished"),
+        ],
+        json!({"preset":"open-evolve","experience":{"active_domain_scope":"alpha"}}),
+        vec![json!({"prompt":"register"}), json!({"prompt":"probe"})],
+    );
+    assert!(requests.iter().all(|r| r["tools"] == requests[0]["tools"]));
+    let tools = requests[0]["tools"].as_array().expect("tools");
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| t["function"]["name"] == "custom_tool")
+            .count(),
+        1
+    );
+    let hash = &turns[0]["kernel_protection"]["tools_sha256"];
+    assert_eq!(hash.as_str().expect("hash").len(), 64);
+    assert_eq!(*hash, turns[1]["kernel_protection"]["tools_sha256"]);
+    assert_eq!(turns[0]["watchdog"]["degradation_detected"], false);
+    assert_eq!(turns[1]["watchdog"]["health_score"], 0.25);
+    assert_eq!(turns[1]["kernel_protection"]["custom_tool_failures"], 2);
+    assert_eq!(session["latest_watchdog"], turns[1]["watchdog"]);
+    assert_eq!(session["lineage"]["domain_scope"], "alpha");
+    assert!(events[0].contains("event: custom_tool/registered"));
+    assert_eq!(events[1].matches("event: custom_tool/invoked").count(), 2);
+    assert!(events[1].contains("event: custom_tool/removed"));
+    assert!(
+        events[1]
+            .find("event: watchdog/degradation_detected")
+            .expect("alert")
+            < events[1].find("event: turn/completed").expect("terminal")
+    );
+    let terminal: Value = serde_json::from_str(
+        events[1]
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .next_back()
+            .expect("event"),
+    )
+    .expect("event json");
+    assert_eq!(terminal["params"]["watchdog"], turns[1]["watchdog"]);
+    assert_eq!(terminal["params"]["lineage"], session["lineage"]);
+}
+
+#[test]
+fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
+    for preset in ["guarded-fix", "k8s-triage"] {
+        let root = temp_dir("custom-disabled");
+        let mut cfg = SidecarConfig::new(&root);
+        cfg.port = 0;
+        cfg.preset = Some(preset.into());
+        cfg.strict = preset == "guarded-fix";
+        if !cfg.strict {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bundles/k8s-triage");
+            let bundle =
+                openharness_core::VerifiedAssetBundle::load_and_verify(&path).expect("bundle");
+            cfg.command_policy = bundle.command_policy;
+            cfg.bundle_manifest_sha256 = Some(bundle.manifest.bundle_sha256);
+        }
+        let (url, mock) = spawn_validating_mock(
+            vec![
+                (
+                    200,
+                    calls(vec![tool(
+                        "forged",
+                        "custom_tool",
+                        json!({"action":"register","name":"invalid"}),
+                    )]),
+                ),
+                (200, answer("done")),
+            ],
+            |_, request| {
+                request["tools"]
+                    .as_array()
+                    .expect("schemas")
+                    .iter()
+                    .all(|t| t["function"]["name"] != "custom_tool")
+            },
+        );
+        let handle = SidecarServer::spawn(cfg).expect("sidecar");
+        let addr = handle.addr().to_string();
+        test_session(&addr, &url, preset);
+        for patch in [
+            json!({"allow_custom_tool":true}),
+            json!({"bundled_tools":{}}),
+            json!({"strict":false}),
+        ] {
+            assert_eq!(
+                post(&addr, "/v1/sessions", patch, 403)["code"],
+                "policy_override_forbidden"
+            );
+        }
+        let turn = post(
+            &addr,
+            "/v1/sessions/test/turns",
+            json!({"prompt":"probe","async":false}),
+            200,
+        );
+        assert_eq!(
+            turn["kernel_protection"]["policy_blocked_commands"], 1,
+            "{turn}"
+        );
+        assert_eq!(turn["status"], "completed");
+        assert!(!root.join(".openharness/tools").exists());
+        mock.join().expect("provider");
+        drop(handle);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
 }

@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt,
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -248,6 +248,15 @@ pub fn run_command_bounded(
     timeout: Duration,
     max_capture_bytes: usize,
 ) -> Result<SubprocessOutput, SubprocessError> {
+    run_command_bounded_with_stdin(command, None, timeout, max_capture_bytes)
+}
+
+pub fn run_command_bounded_with_stdin(
+    command: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_capture_bytes: usize,
+) -> Result<SubprocessOutput, SubprocessError> {
     let timeout_ms = u64::try_from(timeout.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
@@ -255,7 +264,11 @@ pub fn run_command_bounded(
     let capture_limit = max_capture_bytes.max(1);
 
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -267,6 +280,14 @@ pub fn run_command_bounded(
     let (stdout_buf, stdout_done) = spawn_bounded_reader(child.stdout.take(), capture_limit);
     let (stderr_buf, stderr_done) = spawn_bounded_reader(child.stderr.take(), capture_limit);
 
+    // A child may ignore stdin or fill stdout before reading. Keep the timeout
+    // loop independent of pipe backpressure and close stdin immediately on EOF.
+    if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), stdin_bytes) {
+        let bytes = bytes.to_vec();
+        thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
     let deadline = Instant::now() + effective_timeout;
     let mut poll_interval = Duration::from_millis(5);
     let exit_status = loop {

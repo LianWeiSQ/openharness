@@ -1,5 +1,6 @@
 //! Lean single-binary CLI (`openharness`) for the OpenHarness Agent Runtime & Sidecar.
 
+mod bundle_cmd;
 mod config;
 mod rbac;
 
@@ -74,6 +75,7 @@ pub fn run_cli(args: &[String]) -> CliOutput {
     }
 
     match command.as_str() {
+        "bundle" => bundle_cmd::run(&args[1..]),
         "init" => config::init(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -91,6 +93,7 @@ Usage:\n  \
   {BIN_NAME} serve   [options]          Start HTTP/SSE Agent Runtime Sidecar\n  \
   {BIN_NAME} run     \"<prompt>\" [opts]  Execute a single headless agent turn\n  \
   {BIN_NAME} doctor  [--format json]    Zero-secret runtime & configuration check\n  \
+  {BIN_NAME} bundle <verify|rollback> [opts]  Verify a snapshot or restore workspace assets\n  \
   {BIN_NAME} session <list|show|artifacts> [opts]  Inspect durable session ledger\n\n\
 Run `{BIN_NAME} <command> --help` for command-specific flags.\n"
     )
@@ -219,6 +222,7 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.bundle_identity = settings.cluster.manifest.map(|m| (m.bundle_id, m.version));
     cfg.command_policy = settings.cluster.policy;
     cfg.experience_bank = settings.cluster.bank;
+    cfg.bundled_tools = settings.cluster.bundled_tools;
     cfg.provider = settings.provider;
     cfg.fallback_models = settings.fallbacks;
     cfg.preset = settings.preset;
@@ -357,6 +361,7 @@ fn cmd_run(args: &[String]) -> CliOutput {
     turn_cfg.bundle_manifest_sha256 = settings.cluster.digest();
     turn_cfg.command_policy = settings.cluster.policy;
     turn_cfg.experience_bank = settings.cluster.bank;
+    turn_cfg.bundled_tools = settings.cluster.bundled_tools;
     turn_cfg.provider_name = provider_cfg.provider.clone();
     turn_cfg.model_id = provider_cfg.model.clone();
     if let Some(ruleset) = ruleset {
@@ -752,6 +757,11 @@ fn cmd_session(args: &[String]) -> CliOutput {
 // fall through to a live provider request or change the positional prompt.
 fn flag_spec(command: &str, name: &str) -> Option<bool> {
     match (command, name) {
+        (
+            "bundle",
+            "--bundle" | "--to-bundle" | "--workspace" | "--expected-sha256" | "--format",
+        ) => Some(true),
+        ("bundle", "--strict") => Some(false),
         ("init" | "run" | "serve" | "doctor", "--strict") => Some(false),
         ("run" | "serve", "--no-experience" | "--no-exp-guardrail") => Some(false),
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
@@ -794,13 +804,41 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
 
 fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
     let mut iter = args.iter();
+    let mut seen = std::collections::BTreeSet::new();
+    let bundle_command = if command == "bundle" && !has_help(args) {
+        match iter.next().map(String::as_str) {
+            Some(sub @ ("verify" | "rollback")) => Some(sub),
+            _ => return Err("usage: openharness bundle <verify|rollback> [options]".into()),
+        }
+    } else {
+        None
+    };
     while let Some(arg) = iter.next() {
         if !arg.starts_with('-') {
+            if bundle_command.is_some() {
+                return Err("unexpected bundle argument".into());
+            }
             continue;
         }
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        if let Some(sub) = bundle_command {
+            if !seen.insert(flag) {
+                return Err(format!("duplicate {flag}"));
+            }
+            if !matches!(
+                (sub, flag),
+                (_, "--format")
+                    | ("verify", "--bundle" | "--strict")
+                    | (
+                        "rollback",
+                        "--workspace" | "--to-bundle" | "--expected-sha256"
+                    )
+            ) {
+                return Err(format!("invalid flag for bundle {sub}: {flag}"));
+            }
+        }
         match flag_spec(command, flag) {
             None => return Err(format!("unknown flag for {command}: {flag}")),
             Some(false) if inline.is_some() => return Err(format!("{flag} does not take a value")),

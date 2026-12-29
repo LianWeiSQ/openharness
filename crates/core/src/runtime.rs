@@ -215,6 +215,10 @@ pub struct TurnConfig {
     pub experience_store: PathBuf,
     #[serde(skip)]
     pub experience_bank: Option<Arc<crate::ExperienceBank>>,
+    #[serde(skip)]
+    pub bundled_tools: Option<openharness_tools::ToolsManifest>,
+    #[serde(default)]
+    pub watchdog: crate::WatchdogConfig,
     #[serde(default)]
     pub preset: Option<String>,
     /// Only the embedding host may configure executable MCP servers.
@@ -299,6 +303,8 @@ impl TurnConfig {
             experience: crate::ExperienceConfig::default(),
             experience_store: default_experience_store(),
             experience_bank: None,
+            bundled_tools: None,
+            watchdog: Default::default(),
             system_prompt: None,
             preset: None,
             command_policy: None,
@@ -317,9 +323,10 @@ impl TurnConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
+    #[default]
     Completed,
     Incomplete,
     Failed,
@@ -350,6 +357,8 @@ pub struct TurnOutcome {
     pub usage: NormalizedUsage,
     #[serde(default)]
     pub kernel_protection: KernelProtection,
+    #[serde(default)]
+    pub watchdog: openharness_protocol::WatchdogAssessment,
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
@@ -475,6 +484,7 @@ pub fn run_leased_turn_with_exporter(
     };
 
     let mut guard = ExecutionGuard::new(config.guard.clone(), permissions);
+    guard.strict = config.strict;
     guard.command_policy.clone_from(&config.command_policy);
     let max_steps = guard.max_steps();
 
@@ -506,6 +516,14 @@ pub fn run_leased_turn_with_exporter(
         .append_message_fenced(session, &user_msg, &config.turn_id, user_index, lease)
         .map_err(|err| format!("failed to persist user message: {err}"))?;
 
+    let mut tools = TurnTools::new(config, store, lease, toolkit).inspect_err(|_| {
+        session.status = SessionStatus::Stop;
+        let _ = store.save_state_fenced(session, Some(&config.turn_id), lease);
+    })?;
+    let all_tools = tools.schemas();
+    protection.tools_sha256 = Some(openharness_protocol::canonical_json_fingerprint(&json!(
+        all_tools
+    )));
     emit(
         "turn/started",
         json!({
@@ -520,11 +538,25 @@ pub fn run_leased_turn_with_exporter(
         }),
     );
 
-    let mut tools = TurnTools::new(config, store, lease, toolkit).inspect_err(|_| {
-        session.status = SessionStatus::Stop;
-        let _ = store.save_state_fenced(session, Some(&config.turn_id), lease);
-    })?;
-    let all_tools = tools.schemas();
+    // Budget the entire local registry plus remote schemas. A policy may hide a
+    // built-in for this turn, but the next turn can reuse the same ledger with
+    // a different profile. Only the policy-filtered list goes to the model.
+    let mut budget_tools = toolkit.get_all_tools("local");
+    budget_tools.extend(
+        all_tools
+            .iter()
+            .filter(|s| toolkit.registry.get(&s.name).is_none())
+            .cloned(),
+    );
+    let mut telemetry = crate::WatchdogTurnTelemetry {
+        turn_id: config.turn_id.clone(),
+        active_bundle_sha256: protection.active_bundle_sha256.clone(),
+        parent_sha256: protection.parent_sha256.clone(),
+        domain_scope: protection.domain_scope.clone(),
+        max_steps,
+        ..Default::default()
+    };
+    let mut consecutive_failures = 0;
     let mut total_usage = NormalizedUsage::default();
     let mut total_tool_calls = 0_u64;
     let mut failure = None;
@@ -630,7 +662,7 @@ pub fn run_leased_turn_with_exporter(
                 .map(|_| guard.inspect_closeout(&config.workspace));
             let compaction_ctx = CompactionContext {
                 system_prompt: system_prompt.clone(),
-                tools: all_tools.clone(),
+                tools: budget_tools.clone(),
                 user_constraints: Vec::new(),
                 closeout_spec,
                 closeout_check,
@@ -1026,6 +1058,26 @@ pub fn run_leased_turn_with_exporter(
             let timing = tool_start.map(|start| (start, now_ms()));
             total_tool_calls += 1;
             let succeeded = tool_result.error.is_none();
+            if tool_start.is_some() {
+                if call.name == "bash" {
+                    telemetry.bash_calls += 1;
+                    telemetry.bash_failures += u64::from(!succeeded);
+                }
+                if call.name == openharness_tools::CUSTOM_TOOL_ID
+                    && call.input["action"] == "invoke"
+                {
+                    telemetry.custom_tool_invoke_calls += 1;
+                    telemetry.custom_tool_invoke_failures += u64::from(!succeeded);
+                    consecutive_failures = if succeeded {
+                        0
+                    } else {
+                        consecutive_failures + 1
+                    };
+                    telemetry.max_custom_tool_consecutive_failures = telemetry
+                        .max_custom_tool_consecutive_failures
+                        .max(consecutive_failures);
+                }
+            }
             step_executed.push((call.name.clone(), call.input.clone(), succeeded));
 
             // Fold oversized tool outputs into durable session artifacts before adding to context.
@@ -1162,7 +1214,30 @@ pub fn run_leased_turn_with_exporter(
     usage["duration_s"] = json!(started.elapsed().as_secs_f64());
     usage["turns"] = json!(steps_completed);
     usage["tool_calls"] = json!(total_tool_calls);
+    telemetry.status = status;
+    telemetry.stop_reason = stop_reason;
+    telemetry.steps = steps_completed;
+    telemetry.budget_exhausted =
+        guard.metrics().budget_exhausted || stop_reason == TurnStopReason::StepBudgetExhausted;
+    telemetry.closeout_missing =
+        !missing.is_empty() || stop_reason == TurnStopReason::CloseoutArtifactsMissing;
+    telemetry.repeat_blocks = guard.metrics().repeat_blocks;
+    telemetry.inspection_loop_warnings = guard
+        .warnings()
+        .iter()
+        .filter(|w| w.code == "inspection_loop_detected")
+        .count() as u64;
+    let mut window = store
+        .load_watchdog_state(lease)
+        .map_err(|e| format!("cannot load watchdog state: {e}"))?;
+    let watchdog =
+        crate::RollbackWatchdog::new(config.watchdog.clone()).assess(&telemetry, &mut window);
+    store
+        .save_watchdog_state(lease, &window)
+        .map_err(|e| format!("cannot persist watchdog state: {e}"))?;
+    let lineage = protection.lineage();
     let trajectory = json!({
+        "lineage":lineage, "watchdog":watchdog,
         "schema_version": "2.0", "engine_type": "openharness",
         "session_id": config.session_id, "turn_id": config.turn_id,
         "usage": usage, "stop_reason": stop_reason, "kernel_protection": protection,
@@ -1170,6 +1245,9 @@ pub fn run_leased_turn_with_exporter(
     store
         .append_trajectory_fenced(lease, &redactor.redact_value(&trajectory).0)
         .map_err(|err| format!("cannot persist trajectory: {err}"))?;
+    if watchdog.degradation_detected {
+        emit("watchdog/degradation_detected", json!(watchdog));
+    }
     let method = match status {
         TurnStatus::Completed | TurnStatus::Incomplete => "turn/completed",
         TurnStatus::Cancelled => "turn/cancelled",
@@ -1182,6 +1260,7 @@ pub fn run_leased_turn_with_exporter(
             "turn_id": config.turn_id,
             "status": status.as_str(),
             "stop_reason": stop_reason,
+            "watchdog":watchdog, "lineage":lineage,
             "guard_metrics": guard.metrics(),
             "closeout_status": closeout.status.as_str(),
             "missing_artifacts": missing,
@@ -1209,6 +1288,7 @@ pub fn run_leased_turn_with_exporter(
         usage: total_usage,
         compactions: protection.compaction_runs,
         kernel_protection: protection,
+        watchdog,
         preset: config.preset.clone(),
         context_token_budget: config.context_token_budget,
         closeout_status: closeout.status,

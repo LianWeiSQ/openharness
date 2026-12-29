@@ -35,7 +35,7 @@ flowchart TB
 
 ### 1. Build and use tools during a task
 
-`open-evolve` lets an agent inspect a problem, write a small probe, run it and keep a useful script in the workspace. A script can run immediately through the existing shell tool. Snapshot files are data only. Loading one never executes a script or installs a plugin.
+`open-evolve` lets an agent inspect a problem, write a small probe, run it and keep a useful script in the workspace. A single `custom_tool` schema multiplexes register, list, invoke and remove. A successful registration stages a script, runs a bounded self-test and publishes it with a SHA-256 digest. Each invocation checks the digest and passes the script path directly to `python3` or `sh`. Adding a script leaves the model's tool list and `kernel_protection.tools_sha256` unchanged.
 
 The default uses `Full`, a 48-step `multi_file` budget, a 16,384-token output cap, an inspection threshold of 8 and a repeat threshold of 3. The handover check flags stray scratch files and unrelated test edits. The operator can start `--strict` to use `guarded-fix` and `PlanOnly`. Cluster profiles disable the shell and evaluate structured argument lists. An HTTP client can narrow a namespace restriction. It cannot weaken the host or session command policy.
 
@@ -44,8 +44,10 @@ Workspace paths are resolved through symlinks. Credential files, Git configurati
 ### 2. Keep three kinds of memory separate
 
 1. **Working context.** `ContextPack` projects the durable messages into the provider budget. Large results fold into paged artifacts. On crossing 128,000 tokens, compaction targets 80,000, reducing repeated compactions. The last step retains the tool schema and `tool_choice="auto"`. This preserves the prefix that providers can cache. The client discards final-step tool calls and emits `ignored_tool_calls`.
-2. **Procedural memory.** A local or verified JSONL bank holds strategies and evidence IDs. Both prompt and error retrieval filter before top-k selection, including embedding matches. A record's effective scope is its `domain_scope`, then legacy `domain`, then `global`. For `coding/python`, eligible records have the same scope, a whole-segment ancestor such as `coding`, or `global`. Siblings, descendants and partial names such as `cod` are excluded. An unset or `global` active scope permits all records. A scoped host rejects conflicting HTTP overrides. By default, advice is appended to the projected user message once per turn.
-3. **Durable evidence.** An exclusive session lease and increasing fencing token protect writes. JSONL WAL recovery repairs a torn tail after a crash. Effect receipts protect retries. The ledger retains the messages used to build each projection. The snapshot file digest and parent describe the branch used by the turn.
+2. **Scoped experience.** A local or verified JSONL bank holds strategies and evidence IDs. Both prompt and error retrieval filter before top-k selection, including embedding matches. A record's effective scope is its `domain_scope`, then legacy `domain`, then `global`. For `coding/python`, eligible records have the same scope, a whole-segment ancestor such as `coding`, or `global`. Siblings, descendants and partial names such as `cod` are excluded. An unset or `global` active scope permits all records. A scoped host rejects conflicting HTTP overrides. By default, advice is appended to the projected user message once per turn.
+3. **Procedural tools.** A verified `tools_manifest.json` stores source as JSON data under the `tools_manifest` role. Mounting a new digest replaces `.openharness/tools/` with non-executable scripts and a manifest. Tools inherit the same scope visibility as experience. A child scope cannot overwrite an ancestor's tool.
+
+An exclusive session lease and increasing fencing token protect writes. JSONL WAL recovery repairs a torn tail after a crash. Effect receipts protect retries. The ledger retains the messages used to build each projection. The snapshot file digest and parent describe the branch used by the turn.
 
 ### 3. Fork a candidate without changing its parent
 
@@ -53,13 +55,13 @@ Keep one directory per snapshot, for example `trial-a.openharness/` and `trial-b
 
 ### 4. Roll back when evidence arrives late
 
-The evaluator owns the active branch and the last known healthy digest. At a sparse verification point it compares learning slope, retention across domains and recovery after a poisoned candidate. If the gate fails, the evaluator marks the candidate rejected or rolled back, restores the healthy parent and checks the next episode. The Rust runtime verifies the directory selected for each launch. A failed verification prevents startup. The Rust process does not grade its own trajectory or change the evaluator's active branch.
+The evaluator owns the active branch and the last known healthy digest. At a sparse verification point it compares learning slope, retention across domains and recovery after a poisoned candidate. If the gate fails, the evaluator marks the candidate rejected or rolled back, restores the healthy parent and checks the next episode. The Rust runtime verifies the directory selected for each launch. A failed verification prevents startup. The Rust `RollbackWatchdog` scores guard and command failures at the end of each turn. It retains the last three summaries for the active digest in a fenced `watchdog_state.json`. Two consecutive failed custom invocations trigger a `watchdog/degradation_detected` event before the terminal event. The recommendation points to the active parent when one exists. The evaluator decides whether to run `openharness bundle rollback` and restart the host. HTTP clients cannot change the mounted bundle.
 
 ## Two file contracts
 
 ### Upward · StandardTrajectory 2.0
 
-For each finished turn the runtime appends one redacted JSON object to `<session-root>/<session-id>/trajectory.jsonl` under the session lease. The default root is `.openharness/sessions`. The following example is formatted for reading.
+For each finished turn the runtime appends one redacted JSON object to `<session-root>/<session-id>/trajectory.jsonl` under the session lease. The default root is `.openharness/sessions`. The top-level `lineage` and `watchdog` fields carry the active branch and assessment. Session snapshots expose the same lineage and the latest assessment as `latest_watchdog`. The following example shows a subset of the fields.
 
 ```json
 {
