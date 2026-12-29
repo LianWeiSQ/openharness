@@ -41,6 +41,9 @@ impl<'a> TurnTools<'a> {
         // ExecutionGuard owns authorization. ToolContext keeps the strict workspace
         // boundary, sensitive-file rules and subprocess environment policy.
         ctx.dangerously_skip_permissions = true;
+        ctx.allow_workspace_delete = !config.strict
+            && config.command_policy.is_none()
+            && config.permission_ruleset == openharness_protocol::PermissionRuleset::Full;
         ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
         ctx.command_policy.clone_from(&config.command_policy);
         // ContextPack persists and folds the full redacted read once.

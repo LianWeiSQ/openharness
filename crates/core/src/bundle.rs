@@ -12,7 +12,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub const BUNDLE_MANIFEST_SCHEMA_VERSION: &str = "openharness.bundle.v1";
+pub const BUNDLE_MANIFEST_SCHEMA_VERSION: &str = "openharness.bundle.v2";
+pub const LEGACY_BUNDLE_MANIFEST_SCHEMA_VERSION: &str = "openharness.bundle.v1";
+pub type BundleManifestV1 = BundleManifest;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +22,8 @@ pub enum BundleFileRole {
     Policy,
     Experiences,
     Rbac,
+    Preset,
+    SystemPrompt,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -33,15 +37,19 @@ pub struct BundleFileEntry {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct BundleManifestV1 {
+pub struct BundleManifest {
     pub schema_version: String,
     pub bundle_id: String,
     pub version: String,
     pub domain: String,
+    #[serde(default)]
+    pub parent_sha256: Option<String>,
+    #[serde(default)]
+    pub domain_scope: Option<String>,
     pub preset: Option<String>,
     pub issuer: String,
     pub created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub gate_summary: Option<serde_json::Value>,
     pub files: Vec<BundleFileEntry>,
     pub bundle_sha256: String,
@@ -50,7 +58,7 @@ pub struct BundleManifestV1 {
 #[derive(Clone, Debug)]
 pub struct VerifiedAssetBundle {
     pub root: PathBuf,
-    pub manifest: BundleManifestV1,
+    pub manifest: BundleManifest,
     pub command_policy: Option<openharness_tools::CommandPolicy>,
     pub experience_bank: Option<crate::ExperienceBank>,
     pub experience_config: Option<crate::ExperienceConfig>,
@@ -137,10 +145,32 @@ impl VerifiedAssetBundle {
     pub fn load_and_verify(bundle_dir: &Path) -> Result<Self, BundleError> {
         let boundary = WorkspaceBoundary::new(bundle_dir);
         let bytes = text_file(&boundary, "manifest.json")?;
-        let manifest: BundleManifestV1 = serde_json::from_slice(&bytes)
+        let mut manifest: BundleManifest = serde_json::from_slice(&bytes)
             .map_err(|_| BundleError::InvalidManifest("invalid manifest.json".into()))?;
-        if manifest.schema_version != BUNDLE_MANIFEST_SCHEMA_VERSION {
-            return Err(BundleError::UnsupportedSchema(manifest.schema_version));
+        match manifest.schema_version.as_str() {
+            LEGACY_BUNDLE_MANIFEST_SCHEMA_VERSION => {
+                manifest
+                    .domain_scope
+                    .get_or_insert_with(|| manifest.domain.clone());
+            }
+            BUNDLE_MANIFEST_SCHEMA_VERSION => {
+                if !manifest
+                    .domain_scope
+                    .as_deref()
+                    .is_some_and(crate::experience::valid_scope)
+                {
+                    return Err(BundleError::InvalidManifest("invalid domain_scope".into()));
+                }
+            }
+            _ => return Err(BundleError::UnsupportedSchema(manifest.schema_version)),
+        }
+        if manifest.parent_sha256.as_ref().is_some_and(|s| {
+            s.len() != 64
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) {
+            return Err(BundleError::InvalidManifest("invalid parent_sha256".into()));
         }
         let mut paths = BTreeSet::new();
         if manifest.files.is_empty()
@@ -212,6 +242,14 @@ impl VerifiedAssetBundle {
                         .collect::<Result<Vec<_>, _>>()?;
                     bank = Some(ExperienceBank::from_records(records));
                 }
+                BundleFileRole::Preset if entry.path == "preset.toml" => {
+                    let scenario: crate::ScenarioPreset = toml::from_str(text)
+                        .map_err(|_| BundleError::InvalidManifest("invalid preset.toml".into()))?;
+                    if Some(&scenario.name) != preset.as_ref() {
+                        return Err(BundleError::InvalidManifest("preset mismatch".into()));
+                    }
+                }
+                BundleFileRole::SystemPrompt if entry.path == "system_prompt.txt" => {}
                 BundleFileRole::Rbac
                     if entry.path.ends_with(".yaml") || entry.path.ends_with(".yml") => {}
                 _ => {
@@ -226,8 +264,24 @@ impl VerifiedAssetBundle {
         }
         let command_policy = CommandPolicy::for_configuration(preset.as_deref(), policy)
             .map_err(BundleError::InvalidPolicy)?;
-        if has_policy && command_policy.is_none() {
+        if has_policy
+            && command_policy.is_none()
+            && !(manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION && preset.is_some())
+        {
             return Err(BundleError::InvalidPolicy("missing cluster policy".into()));
+        }
+        if let Some(scope) = &manifest.domain_scope {
+            let experience = config.get_or_insert_with(ExperienceConfig::default);
+            if experience
+                .active_domain_scope
+                .as_ref()
+                .is_some_and(|s| s != scope)
+            {
+                return Err(BundleError::InvalidPolicy(
+                    "experience scope conflicts with bundle".into(),
+                ));
+            }
+            experience.active_domain_scope = Some(scope.clone());
         }
         Ok(Self {
             root: boundary.canonical_root().to_owned(),
@@ -237,4 +291,66 @@ impl VerifiedAssetBundle {
             experience_config: config,
         })
     }
+}
+
+#[test]
+fn verifies_scope_and_parent_without_breaking_legacy_snapshots() {
+    let root = std::env::temp_dir().join(format!(
+        "openharness-scope-{}.openharness",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("create snapshot");
+    let data = r#"{"exp_id":"fixture","strategy":"test","domain_scope":"ops/k8s"}"#;
+    fs::write(root.join("experiences.jsonl"), data).expect("record");
+    let files = serde_json::json!([{"role":"experiences","path":"experiences.jsonl","bytes":data.len(),"sha256":format!("{:x}",Sha256::digest(data))}]);
+    let mut manifest = serde_json::json!({
+        "schema_version":BUNDLE_MANIFEST_SCHEMA_VERSION,"bundle_id":"test","version":"1","domain":"coding",
+        "issuer":"fixture","created_at_ms":1,"domain_scope":"coding/python","parent_sha256":"a".repeat(64),
+        "preset":"open-evolve", "gate_summary": null,
+        "files":files,"bundle_sha256":canonical_json_fingerprint(&files),
+    });
+    let verify = |m: &serde_json::Value| {
+        fs::write(root.join("manifest.json"), m.to_string()).expect("manifest");
+        VerifiedAssetBundle::load_and_verify(&root)
+    };
+    let v2 = verify(&manifest).expect("valid v2");
+    assert_eq!(
+        v2.experience_config
+            .expect("scope")
+            .active_domain_scope
+            .as_deref(),
+        Some("coding/python")
+    );
+    for digest in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+        manifest["parent_sha256"] = digest.into();
+        assert!(matches!(
+            verify(&manifest),
+            Err(BundleError::InvalidManifest(_))
+        ));
+    }
+    manifest["parent_sha256"] = serde_json::Value::Null;
+    let root_bundle = verify(&manifest).expect("genesis");
+    assert_eq!(
+        serde_json::to_value(&root_bundle.manifest).expect("round trip"),
+        manifest
+    );
+    for bad in ["", " ", "invalid scope"] {
+        manifest["domain_scope"] = bad.into();
+        assert!(matches!(
+            verify(&manifest),
+            Err(BundleError::InvalidManifest(_))
+        ));
+    }
+    let fields = manifest.as_object_mut().expect("fields");
+    fields.remove("parent_sha256");
+    fields.remove("domain_scope");
+    assert!(matches!(
+        verify(&manifest),
+        Err(BundleError::InvalidManifest(_))
+    ));
+    manifest["schema_version"] = LEGACY_BUNDLE_MANIFEST_SCHEMA_VERSION.into();
+    let v1 = verify(&manifest).expect("legacy snapshot");
+    assert_eq!(v1.manifest.domain_scope.as_deref(), Some("coding"));
+    assert!(v1.manifest.parent_sha256.is_none());
+    fs::remove_dir_all(root).expect("cleanup");
 }

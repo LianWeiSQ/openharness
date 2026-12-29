@@ -1167,3 +1167,29 @@ fn read_artifact_tool_slices_persisted_output() -> Result<(), Box<dyn Error>> {
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
+
+#[test]
+fn destructive_commands_are_matched_only_in_executable_position() {
+    for text in [
+        r#"grep -rn "sys\.modules\|modules\[\|del sys\|reload" src/_pytest | head -100"#,
+        r#"printf '%s' 'rm -rf tmp; del sys'"#,
+        "echo hello\\; rm -rf tmp",
+        "cat <<'END'\nrm -rf tmp\nEND",
+        "cat <<-EOF\n\tdel sys\n\tEOF",
+        "cat <<\"EOF\"\nrm -rf tmp\nEOF",
+        "python3 -c 'import sys; del sys.modules[\"os\"]'",
+    ] {
+        assert_eq!(blocked_command(text), None, "{text}");
+    }
+    for command in [
+        "printf ok; rm -rf tmp",
+        "x=1 env FOO=a command /bin/rm tmp",
+        "cat <<EOF\nok\nEOF\nnice -n 5 rm tmp",
+        "(nohup rm tmp)",
+        "time builtin exec rm tmp",
+        "printf x | r\\m tmp",
+        "cat <<A <<-B\nrm in body\nA\n\tB\nrm tmp",
+    ] {
+        assert_eq!(blocked_command(command), Some("rm".into()), "{command}");
+    }
+}

@@ -37,7 +37,8 @@ Returns service liveness metadata and startup crash-recovery count:
 {
   "ok": true,
   "service": "openharness",
-  "version": "0.2.0",
+  "binary": "openharness",
+  "version": "0.3.0",
   "workspace": "/path/to/workspace",
   "auth_required": false,
   "recovered_turns": 0,
@@ -71,7 +72,7 @@ Session and turn requests can set `trace_id` (or `metadata.trace_id`), `recalled
 
 ### `GET /v1/presets`
 
-Returns six presets. Each entry includes the guard, folding and context defaults. Cluster presets set `command_policy_profile` to the preset name and `strict_disable_shell` to `true`. The other presets return `null` and `false` respectively. Older servers may omit both fields.
+Returns eight presets in the order listed in the [README](../README.md). The example below shows selected entries. Each entry includes the guard, folding and context defaults. Cluster presets set `command_policy_profile` to the preset name and `strict_disable_shell` to `true`. The other presets return `null` and `false` respectively. Older servers may omit both fields.
 
 ```json
 {
@@ -166,7 +167,7 @@ This read-only route uses the same authentication as other `/v1/*` routes and de
 
 | Field | Meaning |
 | --- | --- |
-| `enabled`, `host_locked` | Both are true when the host has an active command policy from `.openharness.toml`, `--bundle` or a cluster `--preset`. |
+| `enabled`, `host_locked` | A strict host reports `host_locked: true` even without a cluster policy. Both are true when the host has an active command policy from `.openharness.toml`, `--bundle` or a cluster `--preset`. |
 | `profile`, `strict_disable_shell`, `disabled_tools` | Profile name, shell restriction and disabled tools. The profile is null when disabled. |
 | `default_action`, `denied_resources` | Active policies default to `deny`. The resource list includes mandatory denials. |
 | `allow_read_rules`, `ask_remediate_rules` | Arrays of rule IDs, such as `k8s_read_get` and `k8s_rollout_restart`. |
@@ -174,7 +175,7 @@ This read-only route uses the same authentication as other `/v1/*` routes and de
 
 Python `get_policy()` and TypeScript `getPolicy()` (alias `get_policy()`) return `{"enabled": false}` for a 404 from an older server. Authentication and other errors propagate. Check for a locked profile before relying on host-level enforcement.
 
-With no explicit preset or policy options, `run_with_approval` and `runWithApproval` use `guarded-fix` for a new unrestricted session. They inherit a locked host or resumed session's defaults. Python callers can explicitly pass `preset=None` to inherit the server defaults.
+With no explicit preset or policy options, `run_with_approval` and `runWithApproval` use `open-evolve` for a new unrestricted session. They inherit a locked host or resumed session's defaults. Python callers can explicitly pass `preset=None` to inherit the server defaults.
 
 #### Session and turn policy fields
 
@@ -393,6 +394,7 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
   - `enabled` (bool)
   - `store_path` (workspace-relative path to `experiences.jsonl`)
   - `min_similarity_threshold` (float in `0.0..=1.0`, default `0.60`)
+  - `active_domain_scope` (a scoped host rejects conflicting overrides with 403)
   - `top_k` (positive integer, default `1`)
   - `max_chars_per_item` (positive integer character cap per recalled strategy, default `200`)
   - `placement` (`"user_tail_guarded"` default — appends hints after the user prompt so system prompt KV cache prefixes remain unchanged; or `"system_head"` for placement ablation)

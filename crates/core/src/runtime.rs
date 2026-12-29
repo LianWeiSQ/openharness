@@ -196,6 +196,10 @@ pub struct TurnConfig {
     pub command_policy: Option<openharness_tools::CommandPolicy>,
     #[serde(default)]
     pub bundle_manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub parent_sha256: Option<String>,
+    #[serde(default)]
+    pub strict: bool,
     pub workspace: PathBuf,
     pub session_id: String,
     pub turn_id: String,
@@ -239,7 +243,7 @@ fn default_experience_store() -> PathBuf {
 }
 
 fn default_permission_ruleset() -> PermissionRuleset {
-    PermissionRuleset::PlanOnly
+    PermissionRuleset::Full
 }
 
 impl TurnConfig {
@@ -299,6 +303,8 @@ impl TurnConfig {
             preset: None,
             command_policy: None,
             bundle_manifest_sha256: None,
+            parent_sha256: None,
+            strict: false,
             mcp: McpConfig::default(),
             provider_name: "openai".to_string(),
             model_id: "gpt-4o-mini".to_string(),
@@ -306,7 +312,7 @@ impl TurnConfig {
             fold: ToolOutputFoldConfig::default(),
             context_token_budget: Some(crate::DEFAULT_MAX_INPUT_TOKENS),
             compaction: None,
-            permission_ruleset: PermissionRuleset::PlanOnly,
+            permission_ruleset: PermissionRuleset::Full,
         }
     }
 }
@@ -439,9 +445,13 @@ pub fn run_leased_turn_with_exporter(
     if let Some(policy) = &config.command_policy {
         policy.validate()?;
     }
+    let started = std::time::Instant::now();
     let prompt = redactor.redact(&config.prompt);
     let system = config.system_prompt.as_deref().map(|s| redactor.redact(s));
     let mut protection = KernelProtection {
+        active_bundle_sha256: config.bundle_manifest_sha256.clone(),
+        parent_sha256: config.parent_sha256.clone(),
+        domain_scope: config.experience.active_domain_scope.clone(),
         redacted_secrets_count: (prompt.count + system.as_ref().map_or(0, |s| s.count)) as u64,
         lease_fencing_token: lease.fencing_token_value(),
         ..Default::default()
@@ -564,14 +574,8 @@ pub fn run_leased_turn_with_exporter(
 
         steps_completed = step;
         let final_text_only = guard.is_final_text_only_step(step);
-        let step_tool_policy = if final_text_only {
-            ToolCallPolicy {
-                choice: ToolChoice::None,
-                parallel: None,
-            }
-        } else {
-            ToolCallPolicy::default()
-        };
+        // Keep the provider's tool template stable. Closeout is enforced locally.
+        let step_tool_policy = ToolCallPolicy::default();
 
         // Build deterministic ContextPack projection decoupled from durable session ledger.
         let mut build_messages = session.messages.clone();
@@ -1154,6 +1158,18 @@ pub fn run_leased_turn_with_exporter(
         TurnStatus::Failed => TurnStopReason::Failed,
         TurnStatus::Cancelled => TurnStopReason::Cancelled,
     });
+    let mut usage = json!(total_usage);
+    usage["duration_s"] = json!(started.elapsed().as_secs_f64());
+    usage["turns"] = json!(steps_completed);
+    usage["tool_calls"] = json!(total_tool_calls);
+    let trajectory = json!({
+        "schema_version": "2.0", "engine_type": "openharness",
+        "session_id": config.session_id, "turn_id": config.turn_id,
+        "usage": usage, "stop_reason": stop_reason, "kernel_protection": protection,
+    });
+    store
+        .append_trajectory_fenced(lease, &redactor.redact_value(&trajectory).0)
+        .map_err(|err| format!("cannot persist trajectory: {err}"))?;
     let method = match status {
         TurnStatus::Completed | TurnStatus::Incomplete => "turn/completed",
         TurnStatus::Cancelled => "turn/cancelled",

@@ -1,0 +1,27 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "gpu-doctor",
+  "version": "0.3.0",
+  "domain": "ops",
+  "domain_scope": "ops/gpu",
+  "parent_sha256": null,
+  "preset": "gpu-doctor",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "policy.toml",
+      "role": "policy",
+      "bytes": 12904,
+      "sha256": "3f1f3b16655d4d13b099544e9157b390e512ffa76a50b3d6f7aa2a5cc4a50bff"
+    },
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 396,
+      "sha256": "a1dc6e3b9b7864298eb5a71831227eba4d495ebeac44a9d82d3630684e4a3cb1"
+    }
+  ],
+  "bundle_sha256": "317626af97e76df9d96663285e53a033ee7f0a9948f42f9ec064d9d42afb646b"
+}

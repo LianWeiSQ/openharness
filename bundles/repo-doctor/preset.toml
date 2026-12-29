@@ -1,0 +1,12 @@
+name = "repo-doctor"
+description = "Inspect repository structure and risks with read-only tools."
+permission_ruleset = "readonly"
+complexity = "inspection"
+max_steps = 12
+context_token_budget = 16_384
+fold_max_bytes = 16384
+fold_max_lines = 200
+strict_disable_shell = false
+repeat_call_threshold = 3
+inspection_loop_threshold = 5
+check_git_hygiene = false

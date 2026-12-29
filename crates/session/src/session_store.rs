@@ -469,6 +469,20 @@ impl FileSessionStore {
         })
     }
 
+    /// Append a redacted, completed turn while the caller still holds its session lease.
+    pub fn append_trajectory_fenced(
+        &self,
+        lease: &SessionLease,
+        trajectory: &Value,
+    ) -> SessionResult<()> {
+        self.lease_manager().fenced_write(lease, |_| {
+            self.append_store_jsonl(
+                &self.session_dir(&lease.session_id).join("trajectory.jsonl"),
+                trajectory,
+            )
+        })
+    }
+
     fn append_store_jsonl(&self, path: &Path, payload: &impl Serialize) -> SessionResult<()> {
         append_jsonl_with_policy(path, payload, self.sync_policy)?;
         Ok(())
@@ -3741,7 +3755,10 @@ fn collect_workspace_files_inner(
 }
 
 fn should_skip_snapshot_entry(name: &str) -> bool {
-    matches!(name, ".openagent" | ".git" | "target" | "node_modules")
+    matches!(
+        name,
+        ".openagent" | ".openharness" | ".git" | "target" | "node_modules"
+    )
 }
 
 fn relative_snapshot_path(root: &Path, path: &Path) -> Option<String> {

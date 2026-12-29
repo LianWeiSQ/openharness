@@ -1,0 +1,27 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "airgap-diag",
+  "version": "0.3.0",
+  "domain": "ops",
+  "domain_scope": "ops/airgap",
+  "parent_sha256": null,
+  "preset": "airgap-diag",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "policy.toml",
+      "role": "policy",
+      "bytes": 1198,
+      "sha256": "a05711e24d6372055b1ad9a624710181ca7367835ccd6c191d87747ed3f5f2fd"
+    },
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 377,
+      "sha256": "fd1247d3bbc61626836d70b3dd43c9c04f72e9d3f2ac4e2053b024610503e7ce"
+    }
+  ],
+  "bundle_sha256": "27060c56ca2dddf39f760d1086196b8001de7882bee16c4589b87191824aa66f"
+}

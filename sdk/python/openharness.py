@@ -48,6 +48,23 @@ TERMINAL_TURN_STATUSES = frozenset(
 )
 
 BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
+    "open-evolve": {
+        "id": "open-evolve",
+        "title": "Open Evolve",
+        "description": "Build, test and reuse local tools with full workspace access.",
+        "permission_ruleset": "full",
+        "complexity": "multi_file",
+        "max_steps": 48,
+        "fold_max_bytes": 16384,
+        "fold_max_lines": 200,
+        "context_token_budget": 128000,
+        "compaction_high_watermark_tokens": 128000,
+        "compaction_low_watermark_tokens": 80000,
+        "max_output_tokens": 16384,
+        "inspection_loop_threshold": 8,
+        "check_git_hygiene": True,
+        "strict_disable_shell": False,
+    },
     "repo-doctor": {
         "id": "repo-doctor",
         "title": "Repo Doctor",
@@ -71,10 +88,10 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
         "title": "Incident Log Triage",
         "description": "Compact 8 KiB output folding and context token budget for large error logs.",
         "permission_ruleset": "readonly",
-        "complexity": "engineering",
+        "complexity": "inspection",
         "fold_max_bytes": 8192,
         "fold_max_lines": 120,
-        "context_token_budget": 12000,
+        "context_token_budget": 8192,
     },
     "k8s-triage": {
         "id": "k8s-triage",
@@ -132,6 +149,8 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _PRESET_ALIASES: dict[str, str] = {
+    "default": "open-evolve",
+    "open_evolve": "open-evolve",
     "coding_sandbox": "coding-sandbox",
     "swe-bench": "coding-sandbox",
     "swe_bench": "coding-sandbox",
@@ -497,6 +516,9 @@ class OpenHarnessClient:
                 "context_token_budget",
                 "required_commands",
             ):
+                # Preserve the host preset's low watermark unless the caller overrides the budget.
+                if field == "context_token_budget" and "compaction_low_watermark_tokens" in resolved:
+                    continue
                 if field in resolved:
                     body[field] = resolved[field]
         if norm_exp is not None:
@@ -663,7 +685,7 @@ class OpenHarnessClient:
         - `{"approved": bool, "reason": optional_str}` dict
         When `on_approval` is omitted, any tool hitting `ask` is denied fail-closed.
         """
-        # An omitted preset selects guarded-fix on a new unrestricted session.
+        # An omitted preset selects open-evolve on a new unrestricted session.
         # Explicit None keeps inheriting server defaults without a policy probe.
         if (
             preset == ""
@@ -672,7 +694,7 @@ class OpenHarnessClient:
             and allowed_namespaces is None
             and not self.get_policy().get("host_locked")
         ):
-            preset = "guarded-fix"
+            preset = "open-evolve"
         generation = _generation_options(thinking, reasoning_effort, temperature, max_output_tokens, max_tokens)
         active_session_id = session_id
         if not active_session_id:

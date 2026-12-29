@@ -169,10 +169,10 @@ fn issue_2_remaining_step_warning_and_final_text_only_step() {
             .iter()
             .any(|w| w.code == "remaining_tool_steps_low")
     );
-    // Final step (index 3 -> step 4) must have tools disabled (text-only finalization)
+    // Keep the same provider prefix for client-side text-only finalization.
     assert_eq!(driver.seen_tool_names.len(), 4);
     assert!(!driver.seen_tool_names[0].is_empty());
-    assert!(driver.seen_tool_names[3].is_empty());
+    assert_eq!(driver.seen_tool_names[3], driver.seen_tool_names[0]);
     // Steering prompt injected before step 4
     let step4_msgs = &driver.seen_messages[3];
     assert!(
@@ -182,6 +182,62 @@ fn issue_2_remaining_step_warning_and_final_text_only_step() {
     );
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn final_text_only_preserves_tools_and_ignores_model_tool_calls() {
+    let root = temp_dir("ignored-closeout");
+    let store = FileSessionStore::new(root.join("sessions"));
+    let mut session = Session::new("closeout", &root);
+    let mut config = TurnConfig::new(&root, &session.id, "turn", "Inspect files");
+    config.guard.explicit_max_steps = Some(4);
+    let mut steps = (1..=3)
+        .map(|i| {
+            step_with_calls(
+                "",
+                vec![ToolCall {
+                    call_id: format!("call{i}"),
+                    name: "ls".into(),
+                    input: json!({"path":"."}),
+                }],
+            )
+        })
+        .collect::<Vec<_>>();
+    steps.push(step_with_calls(
+        "",
+        vec![ToolCall {
+            call_id: "ignored".into(),
+            name: "write".into(),
+            input: json!({"file_path":"unexpected.txt", "content":"should not be written"}),
+        }],
+    ));
+    let mut driver = ScriptedModelDriver::new(steps);
+    let outcome = run_agent_turn(
+        &config,
+        &store,
+        &mut session,
+        config.permissions(),
+        &Toolkit::with_builtins(),
+        &mut driver,
+        &mut AllowAllApprovalGate,
+        &Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("turn");
+    assert!(!driver.seen_tool_names[0].is_empty());
+    assert_eq!(driver.seen_tool_names[3], driver.seen_tool_names[0]);
+    assert!(!root.join("unexpected.txt").exists());
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.code == "ignored_tool_calls")
+    );
+    assert_eq!(
+        outcome.stop_reason,
+        openharness_protocol::TurnStopReason::StepBudgetExhausted
+    );
+    fs::remove_dir_all(root).expect("cleanup");
 }
 
 #[test]

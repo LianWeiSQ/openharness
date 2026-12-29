@@ -112,10 +112,11 @@ Options:\n  \
   --port <port>           Bind port (default: 8787)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
-  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
+  --strict                Default to guarded-fix approval mode\n  \
+  --preset <name>         open-evolve (default) | repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
-  --bundle <dir>          Verify and load a cluster asset bundle\n  \
+  --bundle <dir>          Verify and load a snapshot directory\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --experience-store <path>   Workspace JSONL experience bank\n  \
   --no-experience             Disable recall\n  \
@@ -126,7 +127,7 @@ Options:\n  \
   --no-exp-guardrail          Omit the historical reference warning\n  \
   --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --auth-token <token>    Optional Bearer / X-OpenHarness-Token secret\n  \
-  --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n"
+  --permission <ruleset>  plan_only | readonly | full (default: full)\n"
     )
 }
 
@@ -136,10 +137,11 @@ fn run_help() -> String {
 Options:\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
-  --preset <name>         repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
+  --strict                Default to guarded-fix approval mode\n  \
+  --preset <name>         open-evolve (default) | repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
-  --bundle <dir>          Verify and load a cluster asset bundle\n  \
+  --bundle <dir>          Verify and load a snapshot directory\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --experience-store <path>   Workspace JSONL experience bank\n  \
   --no-experience             Disable recall\n  \
@@ -162,7 +164,7 @@ Options:\n  \
   --max-steps <n>         Explicit step budget override\n  \
   --require-cmd <cmd>     Require a successful command before completion (repeatable)\n  \
   --require-file <path>   Required closeout deliverable file (repeatable)\n  \
-  --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n  \
+  --permission <ruleset>  plan_only | readonly | full (default: full)\n  \
   --yes                   Approve tools matching `ask` rules automatically\n  \
   --format <text|json>    Output format (default: text)\n"
     )
@@ -174,7 +176,9 @@ fn doctor_help() -> String {
 Options:\n  \
   --format <text|json>    Output format (default: text)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
-  --bundle <dir>          Verify and load a cluster asset bundle\n  \
+  --strict                Default to guarded-fix approval mode\n  \
+  --preset <name>         Inspect a specific scenario preset\n  \
+  --bundle <dir>          Verify and load a snapshot directory\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --mcp-config <path>     Optional MCP JSON config file to validate\n"
     )
@@ -203,6 +207,15 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     };
     let mut cfg = SidecarConfig::new(&workspace);
     cfg.bundle_manifest_sha256 = settings.cluster.digest();
+    cfg.strict = settings.cluster.strict;
+    if cfg.strict {
+        cfg.permission_ruleset = openharness_protocol::PermissionRuleset::PlanOnly;
+    }
+    cfg.parent_sha256 = settings
+        .cluster
+        .manifest
+        .as_ref()
+        .and_then(|m| m.parent_sha256.clone());
     cfg.bundle_identity = settings.cluster.manifest.map(|m| (m.bundle_id, m.version));
     cfg.command_policy = settings.cluster.policy;
     cfg.experience_bank = settings.cluster.bank;
@@ -335,6 +348,12 @@ fn cmd_run(args: &[String]) -> CliOutput {
     {
         return CliOutput::err(2, format!("{e}\n"));
     }
+    turn_cfg.strict = settings.cluster.strict;
+    turn_cfg.parent_sha256 = settings
+        .cluster
+        .manifest
+        .as_ref()
+        .and_then(|m| m.parent_sha256.clone());
     turn_cfg.bundle_manifest_sha256 = settings.cluster.digest();
     turn_cfg.command_policy = settings.cluster.policy;
     turn_cfg.experience_bank = settings.cluster.bank;
@@ -733,6 +752,7 @@ fn cmd_session(args: &[String]) -> CliOutput {
 // fall through to a live provider request or change the positional prompt.
 fn flag_spec(command: &str, name: &str) -> Option<bool> {
     match (command, name) {
+        ("init" | "run" | "serve" | "doctor", "--strict") => Some(false),
         ("run" | "serve", "--no-experience" | "--no-exp-guardrail") => Some(false),
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
         ("init" | "run" | "serve" | "doctor" | "session", "--workspace")

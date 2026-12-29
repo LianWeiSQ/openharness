@@ -33,8 +33,8 @@ use std::{
 use openharness_core::{
     ApprovalOutcome, CloseoutStatus, DEFAULT_EXPERIENCE_STORE, ExperienceBank, ExperienceConfig,
     FallbackModel, FnApprovalGate, GuardMetricsSnapshot, GuardWarning, HttpModelDriver,
-    LangfuseExporter, PRESETS, TelemetryConfig, TelemetryCounters, TurnConfig, TurnLease,
-    TurnStatus, run_leased_turn_with_exporter,
+    LangfuseExporter, TelemetryConfig, TelemetryCounters, TurnConfig, TurnLease, TurnStatus,
+    builtin_presets, run_leased_turn_with_exporter,
 };
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
@@ -60,6 +60,8 @@ pub struct SidecarConfig {
     pub command_policy: Option<CommandPolicy>,
     /// ID and version only. The sidecar never needs the issuer or file inventory.
     pub bundle_identity: Option<(String, String)>,
+    pub strict: bool,
+    pub parent_sha256: Option<String>,
     pub bundle_manifest_sha256: Option<String>,
     pub experience_bank: Option<Arc<ExperienceBank>>,
     pub host: String,
@@ -94,15 +96,17 @@ impl SidecarConfig {
             telemetry: TelemetryConfig::default(),
             experience: ExperienceConfig::default(),
             experience_store: DEFAULT_EXPERIENCE_STORE.into(),
-            preset: None,
+            preset: Some("open-evolve".into()),
             command_policy: None,
             bundle_identity: None,
+            strict: false,
+            parent_sha256: None,
             bundle_manifest_sha256: None,
             experience_bank: None,
             context_token_budget: None,
             fallback_models: Vec::new(),
             mcp: McpConfig::default(),
-            permission_ruleset: PermissionRuleset::PlanOnly,
+            permission_ruleset: PermissionRuleset::Full,
             permission_override: None,
         }
     }
@@ -599,7 +603,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     if req.method == "GET" && (req.path == "/healthz" || req.path == "/api/health") {
         let mut payload = json!({
             "ok": true,
-            "service": "openharness",
+            "service": "openharness", "binary": "openharness",
             "version": env!("CARGO_PKG_VERSION"),
             "workspace": state.config.workspace.to_string_lossy(),
             "auth_required": state.config.auth_token.is_some(),
@@ -671,7 +675,10 @@ fn dispatch_json_route(state: &Arc<SharedState>, req: &HttpRequest) -> (u16, Val
             } else {
                 state.experiences.get()
             };
-            let summaries: Vec<_> = bank.into_iter().flat_map(|b| b.records()).map(|record| json!({
+            let summaries: Vec<_> = bank.into_iter().flat_map(|b| b.records())
+                .filter(|r| r.in_scope(config.active_domain_scope.as_deref()))
+                .map(|record| json!({
+                "domain_scope": record.effective_domain_scope(),
                 "exp_id": record.exp_id, "version": record.version, "domain": record.domain,
                 "source_trace_ids": record.source_trace_ids, "langfuse_url_hint": record.langfuse_url_hint,
                 "trigger_keywords": record.trigger_keywords, "scenario_summary": record.scenario_summary,
@@ -681,14 +688,14 @@ fn dispatch_json_route(state: &Arc<SharedState>, req: &HttpRequest) -> (u16, Val
                 200,
                 json!({
                     "store_path": SecretRedactor::new().redact_str(&state.config.experience_store.to_string_lossy()),
-                    "active_count": summaries.len(), "enabled": config.enabled,
+                    "active_domain_scope": config.active_domain_scope, "active_count": summaries.len(), "enabled": config.enabled,
                     "min_similarity_threshold": config.min_similarity_threshold,
                     "top_k": config.top_k, "experiences": summaries,
                 }),
             )
         }
         ("GET", "/v1/policy") => (200, policy_summary(&state.config)),
-        ("GET", "/v1/presets") => (200, json!({"presets": PRESETS})),
+        ("GET", "/v1/presets") => (200, json!({"presets": builtin_presets()})),
         ("POST", "/v1/sessions") => handle_create_session(state, &body_json),
         ("GET", "/v1/sessions") => handle_list_sessions(state),
         _ => {
@@ -754,7 +761,7 @@ fn parse_turn_events_path(path: &str) -> Option<String> {
 fn policy_summary(config: &SidecarConfig) -> Value {
     let active = config.command_policy.as_ref();
     let mut summary = json!({
-        "enabled": active.is_some(), "host_locked": active.is_some(),
+        "enabled": active.is_some(), "host_locked": active.is_some() || config.strict, "strict": config.strict, "preset": config.preset,
         "profile": null, "strict_disable_shell": false, "disabled_tools": [],
         "default_action": null, "allow_read_rules": [], "ask_remediate_rules": [],
         "denied_resources": [], "bundle": null,

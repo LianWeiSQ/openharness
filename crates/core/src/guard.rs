@@ -244,6 +244,7 @@ fn classify_bash_command(command: &str) -> ToolActionKind {
         || lowered.contains("git commit")
         || lowered.contains("git add")
         || lowered.contains("git checkout")
+        || lowered.contains("git restore")
     {
         return ToolActionKind::Mutation;
     }
@@ -850,7 +851,7 @@ impl ExecutionGuard {
 
     pub fn record_ignored_tool_calls(&mut self, step: u64, count: usize) -> GuardWarning {
         self.record_warning(
-            "final_step_tool_calls_ignored",
+            "ignored_tool_calls",
             "Ignored tool calls on the text-only final step.",
             None,
             BTreeMap::from([
@@ -872,6 +873,7 @@ impl ExecutionGuard {
             Some(concat!(
                 "[HANDOVER HYGIENE CHECK] Review git status --short and git diff --stat. ",
                 "Clean up your temporary files and restore only your own unrequested test changes. ",
+                "Use git restore -- <path> or git checkout -- <path> only if the entire diff is yours. ",
                 "Preserve pre-existing user changes, then summarize."
             )),
             BTreeMap::from([

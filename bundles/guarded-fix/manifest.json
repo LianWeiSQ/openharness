@@ -1,0 +1,21 @@
+{
+  "schema_version": "openharness.bundle.v2",
+  "bundle_id": "guarded-fix",
+  "version": "0.3.0",
+  "domain": "coding",
+  "domain_scope": "coding/strict",
+  "parent_sha256": null,
+  "preset": "guarded-fix",
+  "issuer": "openharness",
+  "created_at_ms": 1767019200000,
+  "gate_summary": null,
+  "files": [
+    {
+      "path": "preset.toml",
+      "role": "preset",
+      "bytes": 358,
+      "sha256": "baa33fa2e1eb9c66df8bfa0a6d69576319980929336339f0a8006369aaceb8de"
+    }
+  ],
+  "bundle_sha256": "b12abe457b9abdc7188565a2f3eb9d4c6ba1368dc970475021d2c60506968ed2"
+}
