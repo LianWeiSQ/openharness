@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ContextPackBuildOptions, ContextPackBuilder, ContextPackInput, TurnLease,
+    bundle_router::{QuarantineEntry, QuarantineStore},
     compaction::{
         CompactionContext, CompactionHysteresisState, ContextBudgetConfig, MicroCompactor,
     },
@@ -200,6 +201,13 @@ pub struct TurnConfig {
     pub command_policy: Option<openharness_tools::CommandPolicy>,
     #[serde(default)]
     pub bundle_manifest_sha256: Option<String>,
+    #[serde(default, rename = "routing", skip_serializing_if = "Option::is_none")]
+    pub bundle_routing: Option<openharness_protocol::BundleRouteTrace>,
+    /// The common tool surface of all host-approved routes.
+    #[serde(skip)]
+    pub(crate) route_disabled_schemas: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) route_offline: bool,
     #[serde(default)]
     pub parent_sha256: Option<String>,
     #[serde(default)]
@@ -319,6 +327,9 @@ impl TurnConfig {
             preset: None,
             command_policy: None,
             bundle_manifest_sha256: None,
+            bundle_routing: None,
+            route_disabled_schemas: BTreeSet::new(),
+            route_offline: false,
             parent_sha256: None,
             strict: false,
             mcp: McpConfig::default(),
@@ -357,6 +368,8 @@ impl TurnStatus {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TurnOutcome {
+    #[serde(default, rename = "routing", skip_serializing_if = "Option::is_none")]
+    pub bundle_routing: Option<openharness_protocol::BundleRouteTrace>,
     pub session_id: String,
     pub turn_id: String,
     pub status: TurnStatus,
@@ -474,7 +487,8 @@ pub fn run_leased_turn_with_exporter(
         redacted_secrets_count: (prompt.count + system.as_ref().map_or(0, |s| s.count)) as u64,
         lease_fencing_token: lease.fencing_token_value(),
         ..Default::default()
-    };
+    }
+    .with_routing(config.bundle_routing.as_ref());
     let mut trace = exporter.start(config, protection.clone());
     let mut seq = 0_u64;
     let mut emit = |method: &str, params: Value| {
@@ -548,6 +562,9 @@ pub fn run_leased_turn_with_exporter(
         }),
     );
 
+    if let Some(route) = &config.bundle_routing {
+        emit("bundle/routed", json!(route));
+    }
     let mut telemetry = crate::WatchdogTurnTelemetry {
         turn_id: config.turn_id.clone(),
         active_bundle_sha256: protection.active_bundle_sha256.clone(),
@@ -1298,12 +1315,33 @@ pub fn run_leased_turn_with_exporter(
         }
     };
     let lineage = protection.lineage();
-    let trajectory = json!({
+    let mut trajectory = json!({
         "lineage":lineage, "watchdog":watchdog,
         "schema_version": "2.0", "engine_type": "openharness",
         "session_id": config.session_id, "turn_id": config.turn_id,
         "usage": usage, "stop_reason": stop_reason, "kernel_protection": protection,
     });
+    if let Some(route) = &config.bundle_routing {
+        trajectory["routing"] = json!(route);
+        if watchdog.degradation_detected
+            && let (Some(sha), Some(parent)) =
+                (&protection.active_bundle_sha256, &protection.parent_sha256)
+        {
+            let entry = QuarantineEntry {
+                bundle_sha256: sha.clone(),
+                parent_sha256: parent.clone(),
+                reasons: watchdog.reasons.clone(),
+                session_id: config.session_id.clone(),
+                turn_id: config.turn_id.clone(),
+                quarantined_at_ms: now_ms(),
+            };
+            store.record_quarantined_bundle(lease, entry)?;
+            emit(
+                "bundle/quarantined",
+                json!({"bundle_sha256":sha,"parent_sha256":parent,"reasons": watchdog.reasons}),
+            );
+        }
+    }
     store
         .append_trajectory_fenced(lease, &redactor.redact_value(&trajectory).0)
         .map_err(|err| format!("cannot persist trajectory: {err}"))?;
@@ -1340,6 +1378,7 @@ pub fn run_leased_turn_with_exporter(
         trace.finish(stop_reason, &final_answer, &protection);
     }
     Ok(TurnOutcome {
+        bundle_routing: config.bundle_routing.clone(),
         session_id: config.session_id.clone(),
         turn_id: config.turn_id.clone(),
         status,

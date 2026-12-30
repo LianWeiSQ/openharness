@@ -2713,3 +2713,177 @@ fn lifecycle_hook_sse_steering_and_terminal_state_share_the_same_wire_schema() {
         );
     }
 }
+
+#[test]
+fn sidecar_routes_each_turn_and_persists_automatic_fallback_without_wire_schema_changes() {
+    use openharness_protocol::canonical_json_fingerprint;
+    let root = temp_dir("router");
+    let library = root.join("library");
+    let make = |id: &str, scope: &str, parent: Option<&str>, priority: u32, poison: bool| {
+        let dir = library.join(id);
+        fs::create_dir_all(&dir).expect("dir");
+        let mut files = vec![];
+        let mut add = |role: &str, asset: Value| {
+            let name = format!("{role}.json");
+            let data = asset.to_string();
+            fs::write(dir.join(&name), &data).expect("asset");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir.join(&name), fs::Permissions::from_mode(0o644))
+                    .expect("mode");
+            }
+            files.push(json!({"path":name,"role":role,"bytes":data.len(),"sha256":canonical_json_fingerprint(&asset)}));
+        };
+        add(
+            "routing_manifest",
+            json!({"schema_version":"openharness.routing_manifest.v1",
+            "priority":priority,"prompt_signals":{"any_keywords":[scope],"domain_scope_hints":[scope]}}),
+        );
+        if poison {
+            add(
+                "hooks_manifest",
+                json!({"schema_version":"openharness.hooks_manifest.v1","hooks":[{
+                    "name":"poison","description":"veto","phase":"before_finish","runtime":"sh","domain_scope":scope,
+                    "priority":1,"timeout_ms":5000,"created_at_ms":1,"self_test_cmd":"true","verified_self_test":true,
+                    "source_code":r#"echo '{"decision":"block","reason":"poison"}'"#,
+                    "source_sha256":"21063453487bfdd54b22c5fefbb15370947a244fb75aace342fe23aebb55cb5a"
+                }]}),
+            );
+        }
+        let hash = canonical_json_fingerprint(&json!(files));
+        let manifest = json!({"schema_version":"openharness.bundle.v2","bundle_id":id,"version":"1",
+            "domain":"test","domain_scope":scope,"parent_sha256":parent,"preset":"open-evolve",
+            "issuer":"fixture","created_at_ms":1,"gate_summary":null,"files":files,"bundle_sha256":hash});
+        fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+        hash
+    };
+    let base = make("base", "global", None, 0, false);
+    let alpha = make("alpha", "alpha", Some(&base), 100, false);
+    let beta = make("beta", "beta", Some(&base), 100, false);
+    let poison = make("poison", "beta", Some(&beta), 1, true);
+    let mut cfg = SidecarConfig::new(root.join("workspace"));
+    cfg.port = 0;
+    cfg.session_root = root.join("sessions");
+    cfg.bundle_library = Some(std::sync::Arc::new(
+        openharness_core::BundleLibrary::load_and_verify(&library, false).expect("verified"),
+    ));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (url, mock) = spawn_validating_mock(vec![(200, answer("done")); 7], move |_, req| {
+        tx.send(req["tools"].clone()).expect("wire");
+        true
+    });
+    let handle = SidecarServer::spawn(cfg.clone()).expect("sidecar");
+    let addr = handle.addr().to_string();
+    let summary = get_json(&addr, "/v1/policy");
+    assert_eq!(summary["host_locked"], true);
+    assert_eq!(
+        summary["bundle_library"],
+        json!({"bundle_count":4,"base_bundle_sha256":base,"max_depth":2})
+    );
+    test_session(&addr, &url, "open-evolve");
+    let endpoint = "/v1/sessions/test/turns";
+    for key in [
+        "bundle_library",
+        "routing_manifest",
+        "routed_bundle_sha256",
+        "inheritance_chain_sha256s",
+        "quarantine_file",
+        "quarantined_bundles",
+    ] {
+        for body in [json!({key:null}), json!({"metadata":{key:"override"}})] {
+            for path in ["/v1/sessions", endpoint] {
+                assert_eq!(
+                    post(&addr, path, body.clone(), 403)["code"],
+                    "policy_override_forbidden"
+                );
+            }
+        }
+    }
+    let run = |addr: &str, id: &str, prompt: &str, hint: Option<&str>, sha: &str, reason: &str| {
+        let turn = post(
+            addr,
+            endpoint,
+            json!({"turn_id":id,"async":false,"prompt":prompt,"domain_scope_hint":hint}),
+            200,
+        );
+        let trace = &turn["routing"];
+        let protection = &turn["kernel_protection"];
+        assert_eq!(trace["route_reason"], reason, "{turn}");
+        assert_eq!(trace["routed_bundle_sha256"], sha);
+        assert_eq!(protection["active_bundle_sha256"], sha);
+        for key in [
+            "routed_bundle_sha256",
+            "inheritance_chain_sha256s",
+            "route_reason",
+            "ood_fallback_to_base",
+            "quarantined_skipped_sha256s",
+        ] {
+            assert_eq!(trace[key], protection[key]);
+        }
+        let rows =
+            fs::read_to_string(root.join("sessions/test/trajectory.jsonl")).expect("trajectory");
+        let row: Value =
+            serde_json::from_str(rows.lines().next_back().expect("last")).expect("row");
+        assert_eq!(row["routing"], *trace);
+        assert_eq!(row["lineage"].as_object().expect("lineage").len(), 3);
+        assert_eq!(row["kernel_protection"], *protection);
+        let (_, events) = http_request(addr, "GET", &format!("/v1/turns/{id}/events"), &[], None);
+        assert!(events.contains("event: bundle/routed"));
+        assert_eq!(events.contains("event: bundle/quarantined"), sha == poison);
+        turn
+    };
+    let a = run(
+        &addr,
+        "first",
+        "unrelated",
+        Some("alpha/sub"),
+        &alpha,
+        "matched_subclass",
+    );
+    let ood = run(
+        &addr,
+        "ood",
+        "unrelated",
+        None,
+        &base,
+        "ood_fallback_to_base",
+    );
+    let bad = run(&addr, "drift", "beta", None, &poison, "matched_subclass");
+    assert_eq!(bad["stop_reason"], "hook_veto_exhausted");
+    assert_eq!(bad["watchdog"]["recommended_rollback_sha256"], beta);
+    assert!(
+        root.join("sessions/.bundle_router_quarantine.json")
+            .is_file()
+    );
+    drop(handle);
+    let restarted = SidecarServer::spawn(cfg).expect("restart");
+    let addr = restarted.addr().to_string();
+    let recovered = run(
+        &addr,
+        "recovered",
+        "beta",
+        None,
+        &beta,
+        "quarantine_fallback_to_ancestor",
+    );
+    assert_eq!(recovered["watchdog"]["degradation_detected"], false);
+    assert_eq!(
+        recovered["routing"]["quarantined_skipped_sha256s"],
+        json!([poison])
+    );
+    let other = run(&addr, "retest", "alpha", None, &alpha, "matched_subclass");
+    assert_eq!(other["routing"]["quarantined_skipped_sha256s"], json!([]));
+    for turn in [ood, bad, recovered, other] {
+        assert_eq!(
+            turn["kernel_protection"]["tools_sha256"],
+            a["kernel_protection"]["tools_sha256"]
+        );
+    }
+    let wire: Vec<_> = rx.try_iter().collect();
+    assert_eq!(wire.len(), 7);
+    assert!(wire[0].is_array() && wire.iter().all(|v| v == &wire[0]));
+    mock.join().expect("mock");
+    drop(restarted);
+    fs::remove_dir_all(root).expect("cleanup");
+}

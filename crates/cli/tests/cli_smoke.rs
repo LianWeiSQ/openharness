@@ -1098,3 +1098,206 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
     assert_eq!(fs::read_dir(library).expect("empty").count(), 0);
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn bundle_library_cli_resolves_routes_and_runs_with_a_locked_workspace_pin() {
+    use openharness_protocol::canonical_json_fingerprint;
+    let root = temp_dir("oo");
+    let library = root.join("library");
+    let make = |id: &str, scope: &str, parent: Option<&str>| {
+        let dir = library.join(id);
+        fs::create_dir_all(&dir).expect("directory");
+        let route = json!({"schema_version":"openharness.routing_manifest.v1",
+            "prompt_signals":{"domain_scope_hints":[scope],"any_keywords":[scope]}});
+        let data = route.to_string();
+        let path = dir.join("routing_manifest.json");
+        fs::write(&path, &data).expect("fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+        }
+        let mut files = json!([{"path":"routing_manifest.json","role":"routing_manifest","bytes":data.len(),
+            "sha256":canonical_json_fingerprint(&route)}]);
+        if scope == "alpha" {
+            use sha2::{Digest, Sha256};
+            let source = "echo alpha";
+            let tools = json!({"schema_version":"openharness.tools_manifest.v1","tools":[{
+                "name":"helper","domain_scope":scope,"description":"fixture","runtime":"sh",
+                "args_schema":{"type":"object"},"source_code":source,"source_sha256":format!("{:x}",Sha256::digest(source)),
+                "self_test_cmd":"true","verified_self_test":true,"created_at_ms":1
+            }]});
+            let path = dir.join("tools_manifest.json");
+            let data = tools.to_string();
+            fs::write(&path, &data).expect("tools");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+            }
+            files.as_array_mut().expect("files").push(json!({"path":"tools_manifest.json",
+                "role":"tools_manifest","bytes":data.len(),"sha256":canonical_json_fingerprint(&tools)}));
+        }
+        let hash = canonical_json_fingerprint(&files);
+        let manifest = json!({"schema_version":"openharness.bundle.v2","bundle_id":id,"version":"1",
+            "domain":"test","domain_scope":scope,"parent_sha256":parent,"preset":"open-evolve",
+            "issuer":"fixture","created_at_ms":1,"gate_summary":null,"files":files,"bundle_sha256":hash});
+        fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+        hash
+    };
+    let base = make("base", "global", None);
+    let child = make("child", "alpha", Some(&base));
+    let other = make("sibling", "beta", Some(&base));
+    let cli = |args: &[&str]| {
+        let out = run_cli(&strings(args));
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        serde_json::from_str::<Value>(&out.stdout).expect("json")
+    };
+    let ws = root.to_str().expect("workspace");
+    let lib = library.to_str().expect("library");
+    let dir = library.join("child");
+    let path = dir.to_str().expect("path");
+    for command in ["run", "serve", "doctor"] {
+        let mut args = vec![
+            command,
+            "--workspace",
+            ws,
+            "--bundle",
+            path,
+            "--bundle-library",
+            lib,
+        ];
+        if command == "run" {
+            args.push("prompt");
+        }
+        let out = run_cli(&strings(&args));
+        assert_eq!(out.exit_code, 2);
+        assert!(out.stderr.contains("mutually exclusive"));
+        let mut strict = vec![
+            command,
+            "--workspace",
+            ws,
+            "--bundle-library",
+            lib,
+            "--strict",
+        ];
+        if command == "run" {
+            strict.push("prompt");
+        }
+        let out = run_cli(&strings(&strict));
+        assert_eq!(out.exit_code, 2);
+        assert!(out.stderr.contains("tools_manifest"));
+    }
+    let doctor = cli(&[
+        "doctor",
+        "--workspace",
+        ws,
+        "--bundle-library",
+        lib,
+        "--format=json",
+    ]);
+    assert_eq!(
+        doctor["bundle_library"],
+        json!({"verified":true,"bundle_count":3,"base_bundle_sha256":base,"max_depth":1})
+    );
+    let verify = cli(&["bundle", "verify", "--bundle", path, "--format=json"]);
+    assert_eq!(verify["has_routing_manifest"], true);
+    let route = cli(&[
+        "bundle",
+        "route",
+        "--library",
+        lib,
+        "--workspace",
+        ws,
+        "--prompt",
+        "example",
+        "--domain-scope-hint",
+        "alpha/sub",
+        "--format=json",
+    ]);
+    assert_eq!(route["score"], 3.0);
+    assert_eq!(route["candidates"].as_array().expect("candidates").len(), 2);
+    assert_eq!(route["routed_bundle_sha256"], child);
+    for reference in ["child", path, &child] {
+        let resolved = cli(&[
+            "bundle",
+            "resolve",
+            "--library",
+            lib,
+            "--bundle",
+            reference,
+            "--format=json",
+        ]);
+        assert_eq!(resolved["resolved"], true);
+        assert_eq!(resolved["inheritance_chain_ids"], json!(["base", "child"]));
+        assert_eq!(resolved["effective_sha256"], route["effective_sha256"]);
+        assert_eq!(resolved["effective_tool_names"], json!(["helper"]));
+        assert_eq!(resolved["effective_preset"], "open-evolve");
+    }
+    let blocked = cli(&[
+        "bundle",
+        "route",
+        "--library",
+        lib,
+        "--workspace",
+        ws,
+        "--prompt",
+        "alpha",
+        "--quarantined",
+        &child,
+        "--quarantined",
+        &other,
+        "--format=json",
+    ]);
+    assert_eq!(blocked["route_reason"], "quarantine_fallback_to_base");
+    assert_eq!(blocked["quarantined_skipped_sha256s"], json!([child]));
+    let file = root.join("quarantine.json");
+    fs::write(&file,json!({"schema_version":"openharness.router_quarantine.v1","entries":[{
+        "bundle_sha256":child,"parent_sha256":base,"session_id":"old","turn_id":"t1","quarantined_at_ms":1,
+        "reasons":["hook_before_finish_veto_exhausted"]
+    }]}).to_string()).expect("ledger");
+    let from_file = cli(&[
+        "bundle",
+        "route",
+        "--library",
+        lib,
+        "--workspace",
+        ws,
+        "--prompt",
+        "alpha",
+        "--quarantine-file",
+        file.to_str().expect("path"),
+        "--format=json",
+    ]);
+    assert_eq!(from_file["quarantined_skipped_sha256s"], json!([child]));
+    let pin = root.join(".openharness.toml");
+    fs::write(&pin, "[bundle]\nlibrary='library'\n").expect("pin");
+    let (url, mock) = model_server(vec![(200, "offline")]);
+    let result = cli(&[
+        "run",
+        "task",
+        "--workspace",
+        ws,
+        "--domain-scope-hint",
+        "alpha",
+        "--format=json",
+        "--provider",
+        "openai",
+        "--model",
+        "offline",
+        "--base-url",
+        &url,
+    ]);
+    mock.join().expect("mock");
+    assert_eq!(result["routing"]["routed_bundle_sha256"], child);
+    assert_eq!(
+        result["kernel_protection"]["inheritance_chain_sha256s"],
+        json!([base, child])
+    );
+    fs::write(&pin, "[bundle]\nlibrary='library'\ndir='library/child'").expect("conflict");
+    assert_eq!(
+        run_cli(&strings(&["doctor", "--workspace", ws])).exit_code,
+        2
+    );
+    fs::remove_dir_all(root).expect("cleanup");
+}

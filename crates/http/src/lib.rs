@@ -57,6 +57,9 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 
 #[derive(Clone, Debug)]
 pub struct SidecarConfig {
+    pub bundle_library: Option<Arc<openharness_core::BundleLibrary>>,
+    pub domain_scope_hint: Option<String>,
+    pub runtime_policy: Option<openharness_core::BundleRuntimePolicy>,
     pub command_policy: Option<CommandPolicy>,
     /// ID and version only. The sidecar never needs the issuer or file inventory.
     pub bundle_identity: Option<(String, String)>,
@@ -101,6 +104,9 @@ impl SidecarConfig {
             preset: Some("open-evolve".into()),
             command_policy: None,
             bundle_identity: None,
+            bundle_library: None,
+            domain_scope_hint: None,
+            runtime_policy: None,
             strict: false,
             parent_sha256: None,
             bundle_manifest_sha256: None,
@@ -118,6 +124,8 @@ impl SidecarConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TurnStateSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<openharness_protocol::BundleRouteTrace>,
     pub turn_id: String,
     pub session_id: String,
     pub status: String,
@@ -206,6 +214,21 @@ impl SharedState {
         )?
         .filter(|p| p.enabled);
         config.experience.validate()?;
+        if let Some(library) = &config.bundle_library {
+            if config.bundle_manifest_sha256.is_some() || config.bundle_identity.is_some() {
+                return Err("bundle and bundle_library are mutually exclusive".into());
+            }
+            library.check_paths(&config.workspace, &config.session_root)?;
+            library
+                .check_tools_policy(
+                    config.strict
+                        || config
+                            .command_policy
+                            .as_ref()
+                            .is_some_and(|p| p.strict_disable_shell),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         if config.strict
             || config
                 .command_policy
@@ -792,7 +815,8 @@ fn parse_turn_events_path(path: &str) -> Option<String> {
 fn policy_summary(config: &SidecarConfig) -> Value {
     let active = config.command_policy.as_ref();
     let mut summary = json!({
-        "enabled": active.is_some(), "host_locked": active.is_some() || config.strict, "strict": config.strict, "preset": config.preset,
+        "enabled": active.is_some(), "host_locked": active.is_some() || config.strict || config.bundle_library.is_some(), "strict": config.strict, "preset": config.preset,
+        "bundle_library":config.bundle_library.as_ref().map(|lib|lib.summary()),
         "profile": null, "strict_disable_shell": false, "disabled_tools": [],
         "default_action": null, "allow_read_rules": [], "ask_remediate_rules": [],
         "denied_resources": [], "bundle": null,
@@ -1080,13 +1104,17 @@ fn handle_submit_turn(
         };
 
     let now = now_ms();
-    if turn_cfg.experience.enabled && turn_cfg.experience.top_k > 0 {
+    if turn_cfg.experience_bank.is_none()
+        && turn_cfg.experience.enabled
+        && turn_cfg.experience.top_k > 0
+    {
         turn_cfg.experience_bank = Some(Arc::clone(state.experience_bank()));
     }
     // The queued snapshot and lifecycle record precede the worker. Scrub both
     // at admission, while core independently accounts for the prompt once.
     let safe_prompt = SecretRedactor::new().redact(&turn_cfg.prompt);
     let initial_snapshot = TurnStateSnapshot {
+        routing: turn_cfg.bundle_routing.clone(),
         turn_id: turn_id.clone(),
         session_id: session_id.to_string(),
         status: "queued".to_string(),
@@ -1107,7 +1135,8 @@ fn handle_submit_turn(
             lease_fencing_token: lease.lease().fencing_token_value(),
             redacted_secrets_count: safe_prompt.count as u64,
             ..Default::default()
-        },
+        }
+        .with_routing(turn_cfg.bundle_routing.as_ref()),
         preset: turn_cfg.preset.clone(),
         context_token_budget: turn_cfg.context_token_budget,
         closeout_status: CloseoutStatus::NotRequired,

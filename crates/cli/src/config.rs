@@ -381,7 +381,8 @@ struct PolicyTemplate {
 #[serde(deny_unknown_fields)]
 struct BundleSettings {
     #[serde(alias = "path", alias = "bundle_dir")]
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+    library: Option<PathBuf>,
 }
 
 fn model_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -431,6 +432,8 @@ fn parse_defaults(text: &str) -> Result<WorkspaceDefaults, String> {
 }
 
 pub(super) struct ClusterSettings {
+    pub library: Option<Arc<openharness_core::BundleLibrary>>,
+    pub runtime_policy: Option<openharness_core::BundleRuntimePolicy>,
     pub strict: bool,
     pub preset: Option<String>,
     pub policy: Option<CommandPolicy>,
@@ -449,9 +452,22 @@ impl ClusterSettings {
         args: &[String],
         defaults: &WorkspaceDefaults,
     ) -> Result<Self, String> {
+        let pin = defaults.bundle.as_ref();
+        if pin.is_some_and(|p| p.dir.is_some() == p.library.is_some()) {
+            return Err("[bundle] requires exactly one of dir or library".into());
+        }
         let dir = flag_value(args, "--bundle")
             .map(PathBuf::from)
-            .or_else(|| defaults.bundle.as_ref().map(|b| workspace.join(&b.dir)));
+            .or_else(|| pin.and_then(|b| b.dir.as_ref()).map(|d| workspace.join(d)));
+        let library_dir = flag_value(args, "--bundle-library")
+            .map(PathBuf::from)
+            .or_else(|| {
+                pin.and_then(|b| b.library.as_ref())
+                    .map(|d| workspace.join(d))
+            });
+        if dir.is_some() && library_dir.is_some() {
+            return Err("--bundle and --bundle-library are mutually exclusive".into());
+        }
         let bundle = dir
             .as_deref()
             .map(VerifiedAssetBundle::load_and_verify)
@@ -494,6 +510,24 @@ impl ClusterSettings {
             .and_then(|b| b.command_policy.clone())
             .or_else(|| defaults.command_policy.clone());
         let policy = CommandPolicy::for_configuration(preset.as_deref(), configured)?;
+        let library = library_dir
+            .as_deref()
+            .map(|path| {
+                openharness_core::BundleLibrary::load_and_verify(
+                    path,
+                    strict || policy.as_ref().is_some_and(|p| p.strict_disable_shell),
+                )
+                .map(Arc::new)
+                .map_err(|e| openharness_tools::redact_secrets(&e.to_string()))
+            })
+            .transpose()?;
+        if let Some(lib) = &library {
+            let sessions = flag_value(args, "--session-root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace.join(".openharness/sessions"));
+            lib.check_paths(workspace, &sessions)?;
+        }
+        let runtime_policy = bundle.as_ref().and_then(|b| b.runtime_policy.clone());
         if let Some(b) = &bundle {
             b.check_tools_policy(policy.as_ref().is_some_and(|p| p.strict_disable_shell))
                 .map_err(|e| e.to_string())?;
@@ -509,6 +543,8 @@ impl ClusterSettings {
             None => (None, None),
         };
         Ok(Self {
+            library,
+            runtime_policy,
             strict,
             preset,
             policy,
@@ -525,6 +561,11 @@ impl ClusterSettings {
     pub fn attach_summary(&self, payload: &mut serde_json::Value) {
         use openharness_tools::CommandTier;
         use serde_json::json;
+        if let Some(lib) = &self.library {
+            let mut summary = lib.summary();
+            summary["verified"] = json!(true);
+            payload["bundle_library"] = summary;
+        }
         if let Some(name) = &self.preset
             && let Ok(preset) = scenario_preset(name)
         {

@@ -536,6 +536,7 @@ dependencies = [
 name = "openharness-core"
 version = "0.3.0"
 dependencies = [
+ "fs2",
  "openharness-protocol",
  "openharness-provider",
  "openharness-session",
