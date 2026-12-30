@@ -61,6 +61,7 @@ pub enum TurnStopReason {
     Completed,
     StepBudgetExhausted,
     OutputTruncated,
+    HookVetoExhausted,
     CloseoutArtifactsMissing,
     AwaitingApproval,
     Cancelled,
@@ -104,6 +105,22 @@ pub struct KernelProtection {
     pub synthesized_tool_scopes_invoked: Vec<String>,
     #[serde(default)]
     pub custom_tool_failures: u64,
+    #[serde(default)]
+    pub lifecycle_hooks_registered: Vec<String>,
+    #[serde(default)]
+    pub hooks_triggered: Vec<String>,
+    #[serde(default)]
+    pub hook_scopes_triggered: Vec<String>,
+    #[serde(default)]
+    pub hook_pre_tool_blocks: u64,
+    #[serde(default)]
+    pub hook_post_tool_warnings: u64,
+    #[serde(default)]
+    pub hook_before_finish_vetoes: u64,
+    #[serde(default)]
+    pub hook_runtime_errors: u64,
+    #[serde(default)]
+    pub hook_veto_exhausted: bool,
 }
 
 impl KernelProtection {

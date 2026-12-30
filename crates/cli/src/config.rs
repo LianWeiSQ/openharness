@@ -437,6 +437,7 @@ pub(super) struct ClusterSettings {
     pub manifest: Option<BundleManifestV1>,
     pub bank: Option<Arc<ExperienceBank>>,
     pub bundled_tools: Option<openharness_tools::ToolsManifest>,
+    pub bundled_hooks: Option<openharness_tools::HooksManifest>,
     experience: Option<ExperienceConfig>,
 }
 impl ClusterSettings {
@@ -497,6 +498,7 @@ impl ClusterSettings {
             b.check_tools_policy(policy.as_ref().is_some_and(|p| p.strict_disable_shell))
                 .map_err(|e| e.to_string())?;
         }
+        let bundled_hooks = bundle.as_ref().and_then(|b| b.hooks_manifest.clone());
         let bundled_tools = bundle.as_ref().and_then(|b| b.tools_manifest.clone());
         let experience = bundle.as_ref().and_then(|b| b.experience_config.clone());
         let (manifest, bank) = match bundle {
@@ -513,6 +515,7 @@ impl ClusterSettings {
             manifest,
             bank,
             bundled_tools,
+            bundled_hooks,
             experience,
         })
     }
@@ -545,7 +548,10 @@ impl ClusterSettings {
         if (self.strict || self.policy.is_some())
             && let Some(tools) = payload["tools"]["builtins"].as_array_mut()
         {
-            tools.retain(|name| name != openharness_tools::CUSTOM_TOOL_ID);
+            tools.retain(|name| {
+                name != openharness_tools::CUSTOM_TOOL_ID
+                    && name != openharness_tools::LIFECYCLE_HOOK_TOOL_ID
+            });
             payload["tools"]["builtin_count"] = json!(tools.len());
         }
         payload["command_policy"] = match &self.policy {
@@ -559,7 +565,11 @@ impl ClusterSettings {
                 };
                 let mut disabled = p.disabled_tools.clone();
                 if p.strict_disable_shell {
-                    disabled.extend(["bash".into(), openharness_tools::CUSTOM_TOOL_ID.into()]);
+                    disabled.extend([
+                        "bash".into(),
+                        openharness_tools::CUSTOM_TOOL_ID.into(),
+                        openharness_tools::LIFECYCLE_HOOK_TOOL_ID.into(),
+                    ]);
                 }
                 json!({
                     "enabled": p.enabled, "profile": p.profile,
@@ -572,7 +582,7 @@ impl ClusterSettings {
             None => json!({"enabled": false}),
         };
         payload["bundle"] = json!(self.manifest.as_ref().map(|m| json!({
-            "verified": true, "custom_tool_count": self.bundled_tools.as_ref().map_or(0, |m|m.tools.len()), "bundle_id": m.bundle_id, "version": m.version,
+            "verified": true, "lifecycle_hook_count": self.bundled_hooks.as_ref().map_or(0, |m|m.hooks.len()), "custom_tool_count": self.bundled_tools.as_ref().map_or(0, |m|m.tools.len()), "bundle_id": m.bundle_id, "version": m.version,
             "bundle_sha256": m.bundle_sha256, "parent_sha256": m.parent_sha256, "domain_scope": m.domain_scope,
         })));
         *payload = openharness_tools::SecretRedactor::new()

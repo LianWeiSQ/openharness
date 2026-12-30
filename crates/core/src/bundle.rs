@@ -25,6 +25,7 @@ pub enum BundleFileRole {
     Preset,
     SystemPrompt,
     ToolsManifest,
+    HooksManifest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -64,6 +65,7 @@ pub struct VerifiedAssetBundle {
     pub experience_bank: Option<crate::ExperienceBank>,
     pub experience_config: Option<crate::ExperienceConfig>,
     pub tools_manifest: Option<openharness_tools::ToolsManifest>,
+    pub hooks_manifest: Option<openharness_tools::HooksManifest>,
     /// Keep the exact verified bytes for rollback. Never re-open bundle files.
     pub manifest_bytes: Vec<u8>,
     pub experiences_bytes: Option<Vec<u8>>,
@@ -143,21 +145,38 @@ fn text_file(boundary: &WorkspaceBoundary, name: &str) -> Result<Vec<u8>, Bundle
         if metadata.permissions().mode() & 0o111 != 0 {
             return Err(BundleError::ExecutableFileForbidden(name.into()));
         }
+        if name == "hooks_manifest.json" && metadata.permissions().mode() & 0o7777 != 0o644 {
+            return Err(BundleError::InvalidManifest(
+                "hooks_manifest.json must have mode 0644".into(),
+            ));
+        }
     }
     Ok(fs::read(resolved)?)
 }
 
 impl VerifiedAssetBundle {
     pub fn check_tools_policy(&self, strict: bool) -> Result<(), BundleError> {
+        if !strict
+            && !self
+                .command_policy
+                .as_ref()
+                .is_some_and(|p| p.strict_disable_shell)
+        {
+            return Ok(());
+        }
+        if self
+            .hooks_manifest
+            .as_ref()
+            .is_some_and(|m| !m.hooks.is_empty())
+        {
+            return Err(BundleError::InvalidPolicy(
+                "hooks_manifest is forbidden under strict or shell-disabled policy".into(),
+            ));
+        }
         if self
             .tools_manifest
             .as_ref()
             .is_some_and(|m| !m.tools.is_empty())
-            && (strict
-                || self
-                    .command_policy
-                    .as_ref()
-                    .is_some_and(|p| p.strict_disable_shell))
         {
             return Err(BundleError::InvalidPolicy(
                 "tools_manifest is forbidden under strict or shell-disabled policy".into(),
@@ -228,6 +247,7 @@ impl VerifiedAssetBundle {
         let mut config = None;
         let mut bank = None;
         let mut tools_manifest = None;
+        let mut hooks_manifest = None;
         let mut experiences_bytes = None;
         let mut policy_toml = None;
         let mut has_policy = false;
@@ -306,6 +326,32 @@ impl VerifiedAssetBundle {
                     })?;
                     tools_manifest = Some(tools);
                 }
+                BundleFileRole::HooksManifest
+                    if hooks_manifest.is_none()
+                        && manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                        && entry.path == "hooks_manifest.json" =>
+                {
+                    let secret = || {
+                        BundleError::InvalidManifest(
+                            "secret detected in hooks_manifest.json".into(),
+                        )
+                    };
+                    if openharness_tools::SecretRedactor.redact(text).count != 0 {
+                        return Err(secret());
+                    }
+                    let hooks: openharness_tools::HooksManifest = serde_json::from_str(text)
+                        .map_err(|_| {
+                            BundleError::InvalidManifest("invalid hooks_manifest.json".into())
+                        })?;
+                    hooks.validate().map_err(|e| {
+                        if e == "secret_detected_in_lifecycle_hook" {
+                            secret()
+                        } else {
+                            BundleError::InvalidManifest(e.into())
+                        }
+                    })?;
+                    hooks_manifest = Some(hooks);
+                }
                 BundleFileRole::Preset if entry.path == "preset.toml" => {
                     let scenario: crate::ScenarioPreset = toml::from_str(text)
                         .map_err(|_| BundleError::InvalidManifest("invalid preset.toml".into()))?;
@@ -349,6 +395,7 @@ impl VerifiedAssetBundle {
         }
         let verified = Self {
             tools_manifest,
+            hooks_manifest,
             manifest_bytes: bytes,
             experiences_bytes,
             policy_toml,

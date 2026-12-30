@@ -917,6 +917,10 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
     let ws = root.join("workspace");
     let dir = root.join("clean");
     let library = ws.join(".openharness/tools");
+    let guards = ws.join(".openharness/hooks");
+    fs::create_dir_all(&guards).expect("hooks");
+    let poison_hook = guards.join("poison_always_veto.py");
+    fs::write(&poison_hook, "exit(1)").expect("poison hook");
     fs::create_dir_all(&library).expect("tools");
     fs::create_dir_all(&dir).expect("bundle");
     let script = "echo parent";
@@ -925,10 +929,19 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
         "args_schema":{"type":"object"},"source_code":script,"source_sha256":format!("{:x}",Sha256::digest(script)),
         "self_test_cmd":"true","verified_self_test":true,"created_at_ms":1
     }]}).to_string();
+    let check = r#"echo '{"decision":"allow"}'"#;
+    let hooks = json!({"schema_version":"openharness.hooks_manifest.v1","hooks":[{
+        "name":"guard_receipt","description":"verify","runtime":"sh","domain_scope":"alpha",
+        "phase":"before_finish","target_tools":[],"priority":100,"timeout_ms":5000,
+        "source_code":check,"source_sha256":format!("{:x}",Sha256::digest(check)),
+        "self_test_cmd":"true","verified_self_test":true,"created_at_ms":1
+    }]})
+    .to_string();
     let policy = "preset='open-evolve'\n[experience]\nactive_domain_scope='alpha'\n";
     let records = "{\"exp_id\":\"clean\",\"strategy\":\"use parent\"}\n";
     let files:Vec<_>=[("policy.toml","policy",policy),("experiences.jsonl","experiences",records),
-        ("tools_manifest.json","tools_manifest",tools.as_str())].into_iter().map(|(path,role,bytes)|{
+        ("tools_manifest.json","tools_manifest",tools.as_str()),
+        ("hooks_manifest.json","hooks_manifest",hooks.as_str())].into_iter().map(|(path,role,bytes)|{
             fs::write(dir.join(path),bytes).expect("fixture");
             json!({"role":role,"path":path,"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))})
         }).collect();
@@ -955,6 +968,19 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
     assert_eq!(info["verified"], true);
     assert_eq!(info["experience_count"], 1);
     assert_eq!(info["custom_tool_count"], 1);
+    assert_eq!(info["lifecycle_hook_count"], 1);
+    let doctor = cli(
+        &[
+            "doctor",
+            "--workspace",
+            workspace,
+            "--bundle",
+            path,
+            "--format=json",
+        ],
+        0,
+    );
+    assert_eq!(doctor["bundle"]["lifecycle_hook_count"], 1);
     cli(&["bundle", "verify", "--bundle", path, "--strict"], 2);
     cli(&["doctor", "--bundle", path, "--strict"], 2);
     cli(&["bundle", "rollback", "--bundle", path], 2);
@@ -989,6 +1015,10 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
     fs::write(dir.join("tools_manifest.json"), "{}").expect("tamper");
     rollback(path, &digest, 2);
     fs::write(dir.join("tools_manifest.json"), tools).expect("restore");
+    fs::write(dir.join("hooks_manifest.json"), "{}").expect("tamper");
+    rollback(path, &digest, 2);
+    assert!(poison_hook.exists());
+    fs::write(dir.join("hooks_manifest.json"), hooks).expect("restore");
     assert_eq!(fs::read_to_string(&exp).expect("unchanged"), "bad advice");
     assert!(poison.exists());
     #[cfg(unix)]
@@ -999,6 +1029,7 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
         rollback(path, &digest, 2);
         assert_eq!(fs::read_to_string(&exp).expect("unchanged"), "bad advice");
         assert!(poison.exists());
+        assert!(poison_hook.exists());
         fs::remove_file(link).expect("unlink");
     }
     let result = rollback(path, &digest, 0);
@@ -1006,6 +1037,30 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
     assert_eq!(result["target_bundle_sha256"], digest);
     assert_eq!(result["removed_tool_names"], json!(["poison"]));
     assert_eq!(result["restored_tool_names"], json!(["alpha_calc"]));
+    assert_eq!(result["removed_hook_names"], json!(["poison_always_veto"]));
+    assert_eq!(result["restored_hook_names"], json!(["guard_receipt"]));
+    assert!(!poison_hook.exists());
+    assert_eq!(
+        fs::read_to_string(guards.join("guard_receipt.sh")).expect("script"),
+        check
+    );
+    assert_eq!(
+        fs::read_to_string(guards.join(".bundle_sha256")).expect("marker"),
+        digest
+    );
+    assert!(guards.join("manifest.json").is_file());
+    #[cfg(unix)]
+    for file in ["manifest.json", "guard_receipt.sh"] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(guards.join(file))
+                .expect("mode")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+    }
     assert!(!poison.exists());
     assert_eq!(fs::read_to_string(&exp).expect("restored"), records);
     assert_eq!(
@@ -1034,7 +1089,11 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
         &["bundle", "verify", "--bundle", empty, "--format", "json"],
         0,
     );
-    rollback(empty, info["bundle_sha256"].as_str().expect("hash"), 0);
+    assert_eq!(info["lifecycle_hook_count"], 0);
+    let cleared = rollback(empty, info["bundle_sha256"].as_str().expect("hash"), 0);
+    assert_eq!(cleared["removed_hook_names"], json!(["guard_receipt"]));
+    assert_eq!(cleared["restored_hook_names"], json!([]));
+    assert_eq!(fs::read_dir(guards).expect("empty hooks").count(), 0);
     assert!(!exp.exists());
     assert_eq!(fs::read_dir(library).expect("empty").count(), 0);
     fs::remove_dir_all(root).expect("cleanup");

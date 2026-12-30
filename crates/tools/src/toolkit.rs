@@ -5,6 +5,8 @@ mod command_boundary;
 pub mod command_policy;
 pub mod custom_tool;
 pub use custom_tool::*;
+pub mod lifecycle_hook;
+pub use lifecycle_hook::*;
 pub mod log_window;
 pub mod mcp;
 pub mod redaction;
@@ -1428,6 +1430,8 @@ pub enum BareTimeoutPolicy {
 #[derive(Clone, Debug)]
 pub struct ToolContext {
     pub allow_custom_tool: bool,
+    pub allow_lifecycle_hooks: bool,
+    pub bundled_hooks: Option<HooksManifest>,
     pub active_domain_scope: Option<String>,
     pub bundled_tools: Option<ToolsManifest>,
     pub bare_timeout_policy: BareTimeoutPolicy,
@@ -1460,6 +1464,8 @@ impl ToolContext {
         let root = root_path(&session_root.into());
         Self {
             allow_custom_tool: false,
+            allow_lifecycle_hooks: false,
+            bundled_hooks: None,
             active_domain_scope: None,
             bundled_tools: None,
             command_policy: None,
@@ -2633,9 +2639,31 @@ impl Toolkit {
         register_builtin_tools(&mut self.registry);
     }
 
+    /// Default model inventory without a host command policy. The registry
+    /// still exposes the complete inventory for governance and diagnostics.
     #[must_use]
     pub fn get_all_tools(&self, execution_mode: &str) -> Vec<ToolSchema> {
-        self.registry.tool_schemas(execution_mode)
+        self.tools_for_policy(execution_mode, None)
+    }
+
+    /// The cluster executor is only available with an active command policy.
+    /// Keep mutually exclusive schemas out of the same provider token budget.
+    #[must_use]
+    pub fn tools_for_policy(
+        &self,
+        execution_mode: &str,
+        policy: Option<&CommandPolicy>,
+    ) -> Vec<ToolSchema> {
+        let mut schemas = self.registry.tool_schemas(execution_mode);
+        schemas.retain(|s| match policy {
+            Some(policy) => {
+                !policy.is_tool_disabled(&s.name)
+                    && (policy.enabled || s.name != CLUSTER_EXEC_TOOL_ID)
+                    && !matches!(s.name.as_str(), CUSTOM_TOOL_ID | LIFECYCLE_HOOK_TOOL_ID)
+            }
+            None => s.name != CLUSTER_EXEC_TOOL_ID,
+        });
+        schemas
     }
 
     #[must_use]
@@ -3227,6 +3255,77 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
         execution_schema: workspace_read.clone(),
     });
     registry.register(ToolDefinition {
+        id: LIFECYCLE_HOOK_TOOL_ID.into(),
+        description: "Manage workspace-scoped control-loop verification hooks (pre_tool_use, post_tool_use, before_finish) without changing the top-level tool schema. Actions: register (requires self_test_cmd exit 0 and valid JSON protocol probe), list, remove.".into(),
+        parameter_schema: json!({
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": ["register", "list", "remove"],
+              "description": "Lifecycle operation on workspace-scoped control-loop hooks."
+            },
+            "name": {
+              "type": "string",
+              "description": "Hook name matching ^[a-z][a-z0-9_-]{1,47}$. Required for register and remove."
+            },
+            "description": {
+              "type": "string",
+              "description": "Concise hook purpose (<= 240 chars). Required for register."
+            },
+            "phase": {
+              "type": "string",
+              "enum": ["pre_tool_use", "post_tool_use", "before_finish"],
+              "description": "Control-loop interception point. Required for register."
+            },
+            "target_tools": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Matched tool IDs or ['*'] for pre_tool_use/post_tool_use (cannot include 'lifecycle_hook'). Must be empty or omitted for before_finish."
+            },
+            "priority": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000,
+              "description": "Deterministic execution priority (ascending; tie-broken by name; default 100)."
+            },
+            "runtime": {
+              "type": "string",
+              "enum": ["python3", "sh"],
+              "description": "Interpreter used to execute the hook script via argv-only execve. Required for register."
+            },
+            "source_code": {
+              "type": "string",
+              "description": "UTF-8 hook script source (<= 32768 bytes). Provide either source_code or script_path on register."
+            },
+            "script_path": {
+              "type": "string",
+              "description": "Workspace-relative path to an existing UTF-8 hook script to import on register (mutually exclusive with source_code)."
+            },
+            "domain_scope": {
+              "type": "string",
+              "description": "Hierarchical scope (e.g. 'chronos_dsl/guardrail' or 'global'). Defaults to active_domain_scope."
+            },
+            "self_test_cmd": {
+              "type": "string",
+              "description": "Mandatory verification command that must exit 0 before hook activation. Required for register."
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 500,
+              "maximum": 15000,
+              "description": "Per-invocation timeout in milliseconds (default 5000, max 15000)."
+            }
+          },
+          "required": ["action"],
+          "additionalProperties": false
+        }),
+        dangerous: true,
+        group: "evolution".into(),
+        execution_scope: ToolExecutionScope::Workspace,
+        execution_schema: exclusive_schema("lifecycle-hook", true, false, false, false, false, None),
+    });
+    registry.register(ToolDefinition {
         id: CUSTOM_TOOL_ID.to_string(),
         description: "Manage and invoke workspace-scoped synthesized tools without changing the top-level tool schema. Actions: register (requires self_test_cmd exit 0), list, invoke, remove.".into(),
         parameter_schema: json!({
@@ -3508,7 +3607,7 @@ pub fn resolve_optional_path(
 }
 
 fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
-    if !matches!(name, "bash" | CUSTOM_TOOL_ID)
+    if !matches!(name, "bash" | CUSTOM_TOOL_ID | LIFECYCLE_HOOK_TOOL_ID)
         && ctx
             .command_policy
             .as_ref()
@@ -3527,6 +3626,7 @@ fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecR
         CLUSTER_EXEC_TOOL_ID => cluster_exec_tool(input, ctx),
         LOG_WINDOW_TOOL_ID => log_window::log_window_tool(input, ctx),
         CUSTOM_TOOL_ID => custom_tool::execute(input, ctx),
+        LIFECYCLE_HOOK_TOOL_ID => lifecycle_hook::execute(input, ctx),
         "bash" => bash_tool(input, ctx),
         WEB_FETCH_TOOL_ID => web_fetch_tool(input).map_err(ToolExecError::from),
         "code_search" => code_search_tool(input, ctx),

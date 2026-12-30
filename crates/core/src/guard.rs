@@ -472,7 +472,11 @@ impl ExecutionGuard {
     /// Evaluates permissions (`allow`/`ask`/`deny`) and consecutive repeated-call doom loop guard.
     pub fn before_tool_call(&mut self, tool_name: &str, input: &Value) -> ToolCallGuardDecision {
         let policy = self.command_policy.as_ref();
-        if (self.strict && tool_name == openharness_tools::CUSTOM_TOOL_ID)
+        if (self.strict
+            && matches!(
+                tool_name,
+                openharness_tools::CUSTOM_TOOL_ID | openharness_tools::LIFECYCLE_HOOK_TOOL_ID
+            ))
             || policy.is_some_and(|p| p.is_tool_disabled(tool_name))
         {
             return ToolCallGuardDecision::PolicyDenied {

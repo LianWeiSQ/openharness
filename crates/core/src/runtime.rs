@@ -184,6 +184,10 @@ pub struct HandoverHygieneConfig {
     pub allow_test_file_edits: bool,
 }
 
+fn default_max_before_finish_vetoes() -> u64 {
+    openharness_tools::DEFAULT_MAX_BEFORE_FINISH_VETOES
+}
+
 const MAX_CONSECUTIVE_TRUNCATIONS: u8 = 2;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -217,6 +221,10 @@ pub struct TurnConfig {
     pub experience_bank: Option<Arc<crate::ExperienceBank>>,
     #[serde(skip)]
     pub bundled_tools: Option<openharness_tools::ToolsManifest>,
+    #[serde(skip)]
+    pub bundled_hooks: Option<openharness_tools::HooksManifest>,
+    #[serde(default = "default_max_before_finish_vetoes")]
+    pub max_before_finish_vetoes_per_turn: u64,
     #[serde(default)]
     pub watchdog: crate::WatchdogConfig,
     #[serde(default)]
@@ -304,6 +312,8 @@ impl TurnConfig {
             experience_store: default_experience_store(),
             experience_bank: None,
             bundled_tools: None,
+            bundled_hooks: None,
+            max_before_finish_vetoes_per_turn: default_max_before_finish_vetoes(),
             watchdog: Default::default(),
             system_prompt: None,
             preset: None,
@@ -538,16 +548,6 @@ pub fn run_leased_turn_with_exporter(
         }),
     );
 
-    // Budget the entire local registry plus remote schemas. A policy may hide a
-    // built-in for this turn, but the next turn can reuse the same ledger with
-    // a different profile. Only the policy-filtered list goes to the model.
-    let mut budget_tools = toolkit.get_all_tools("local");
-    budget_tools.extend(
-        all_tools
-            .iter()
-            .filter(|s| toolkit.registry.get(&s.name).is_none())
-            .cloned(),
-    );
     let mut telemetry = crate::WatchdogTurnTelemetry {
         turn_id: config.turn_id.clone(),
         active_bundle_sha256: protection.active_bundle_sha256.clone(),
@@ -557,6 +557,10 @@ pub fn run_leased_turn_with_exporter(
         ..Default::default()
     };
     let mut consecutive_failures = 0;
+    let mut consecutive_pre_tool_hook_blocks = 0;
+    let max_vetoes = config
+        .max_before_finish_vetoes_per_turn
+        .clamp(1, openharness_tools::MAX_BEFORE_FINISH_VETOES_CAP);
     let mut total_usage = NormalizedUsage::default();
     let mut total_tool_calls = 0_u64;
     let mut failure = None;
@@ -662,7 +666,8 @@ pub fn run_leased_turn_with_exporter(
                 .map(|_| guard.inspect_closeout(&config.workspace));
             let compaction_ctx = CompactionContext {
                 system_prompt: system_prompt.clone(),
-                tools: budget_tools.clone(),
+                // Charge the same frozen tool schemas that the driver will receive.
+                tools: all_tools.clone(),
                 user_constraints: Vec::new(),
                 closeout_spec,
                 closeout_check,
@@ -870,6 +875,23 @@ pub fn run_leased_turn_with_exporter(
                 if final_answer.trim().is_empty() {
                     break 'turn TurnStatus::Incomplete;
                 }
+            } else if cancel_flag.load(Ordering::SeqCst) {
+                break 'turn TurnStatus::Cancelled;
+            } else if let Some(veto) =
+                tools.eval_before_finish_hooks(&final_answer, step, &mut protection, &mut emit)
+            {
+                protection.hook_before_finish_vetoes += 1;
+                let count = protection.hook_before_finish_vetoes;
+                let params = json!({"step":step,"name":veto.name,"message":veto.message,"vetoes":count,"max_vetoes":max_vetoes});
+                if count <= max_vetoes && can_retry {
+                    emit("hook/before_finish_vetoed", params);
+                    steering_messages.push(veto.message);
+                    continue 'turn;
+                }
+                protection.hook_veto_exhausted = true;
+                emit("hook/veto_budget_exhausted", params);
+                terminal_stop_reason = Some(TurnStopReason::HookVetoExhausted);
+                break 'turn TurnStatus::Incomplete;
             }
             break 'turn TurnStatus::Completed;
         }
@@ -881,12 +903,9 @@ pub fn run_leased_turn_with_exporter(
             }
 
             let decision = guard.before_tool_call(&call.name, &call.input);
-            let mut tool_start = None;
-            let tool_result = match decision {
-                ToolCallGuardDecision::Allow => {
-                    tool_start = Some(now_ms());
-                    tools.execute(call, step, &mut protection, &mut emit)?
-                }
+            // Converge direct and approved calls before opening an effect receipt.
+            let denied = match decision {
+                ToolCallGuardDecision::Allow => None,
                 ToolCallGuardDecision::PolicyDenied {
                     tool,
                     code,
@@ -903,12 +922,12 @@ pub fn run_leased_turn_with_exporter(
                     });
                     emit("policy/command_blocked", params.clone());
                     emit("item/toolCall/failed", params);
-                    ToolResult {
+                    Some(ToolResult {
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(reason),
                         metadata: BTreeMap::from([("error_kind".into(), json!(code))]),
-                    }
+                    })
                 }
                 ToolCallGuardDecision::Deny { reason, .. } => {
                     let reason = redactor.redact_str(&reason);
@@ -921,12 +940,12 @@ pub fn run_leased_turn_with_exporter(
                             "error": reason,
                         }),
                     );
-                    ToolResult {
+                    Some(ToolResult {
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(reason),
                         metadata: BTreeMap::from([("permission_denied".to_string(), json!(true))]),
-                    }
+                    })
                 }
                 ToolCallGuardDecision::BlockedRepeatLoop { message, .. } => {
                     emit(
@@ -939,7 +958,7 @@ pub fn run_leased_turn_with_exporter(
                         }),
                     );
                     steering_messages.push(format!("[EXECUTION GUARD] {message}"));
-                    ToolResult {
+                    Some(ToolResult {
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(message),
@@ -947,7 +966,7 @@ pub fn run_leased_turn_with_exporter(
                             "repeat_loop_blocked".to_string(),
                             json!(true),
                         )]),
-                    }
+                    })
                 }
                 ToolCallGuardDecision::Ask {
                     tool,
@@ -993,11 +1012,10 @@ pub fn run_leased_turn_with_exporter(
                             );
                             match guard.check_repeat_loop(&call.name, &call.input) {
                                 ToolCallGuardDecision::Allow => {
-                                    tool_start = Some(now_ms());
                                     if risk.is_some() {
                                         tools.approve_cluster_call(&call.call_id);
                                     }
-                                    tools.execute(call, step, &mut protection, &mut emit)?
+                                    None
                                 }
                                 ToolCallGuardDecision::BlockedRepeatLoop { message, .. } => {
                                     emit(
@@ -1005,7 +1023,7 @@ pub fn run_leased_turn_with_exporter(
                                         json!({"code":"repeat_tool_call_blocked","tool":call.name,"message":message,"step":step}),
                                     );
                                     steering_messages.push(format!("[EXECUTION GUARD] {message}"));
-                                    ToolResult {
+                                    Some(ToolResult {
                                         call_id: call.call_id.clone(),
                                         output: String::new(),
                                         error: Some(message),
@@ -1013,14 +1031,14 @@ pub fn run_leased_turn_with_exporter(
                                             "repeat_loop_blocked".to_string(),
                                             json!(true),
                                         )]),
-                                    }
+                                    })
                                 }
-                                _ => ToolResult {
+                                _ => Some(ToolResult {
                                     call_id: call.call_id.clone(),
                                     output: String::new(),
                                     error: Some("unexpected guard state".to_string()),
                                     metadata: BTreeMap::new(),
-                                },
+                                }),
                             }
                         }
                         ApprovalOutcome::Denied(reason) => {
@@ -1035,7 +1053,7 @@ pub fn run_leased_turn_with_exporter(
                                     "reason": reason,
                                 }),
                             );
-                            ToolResult {
+                            Some(ToolResult {
                                 call_id: call.call_id.clone(),
                                 output: String::new(),
                                 error: Some(format!("Approval denied: {reason}")),
@@ -1043,11 +1061,29 @@ pub fn run_leased_turn_with_exporter(
                                     "approval_denied".to_string(),
                                     json!(true),
                                 )]),
-                            }
+                            })
                         }
                         ApprovalOutcome::Cancelled => break 'turn TurnStatus::Cancelled,
                     }
                 }
+            };
+
+            let mut tool_start = None;
+            let prior_receipt_hits = protection.effect_receipt_hits;
+            let tool_result = if let Some(denied) = denied {
+                denied
+            } else if let Some(blocked) =
+                tools.eval_pre_tool_hooks(call, step, &mut protection, &mut emit)
+            {
+                consecutive_pre_tool_hook_blocks += 1;
+                telemetry.max_consecutive_hook_pre_tool_blocks = telemetry
+                    .max_consecutive_hook_pre_tool_blocks
+                    .max(consecutive_pre_tool_hook_blocks);
+                blocked
+            } else {
+                consecutive_pre_tool_hook_blocks = 0;
+                tool_start = Some(now_ms());
+                tools.execute(call, step, &mut protection, &mut emit)?
             };
 
             if tool_start.is_some()
@@ -1059,6 +1095,16 @@ pub fn run_leased_turn_with_exporter(
             total_tool_calls += 1;
             let succeeded = tool_result.error.is_none();
             if tool_start.is_some() {
+                if protection.effect_receipt_hits == prior_receipt_hits {
+                    tools.eval_post_tool_hooks(
+                        call,
+                        &tool_result,
+                        step,
+                        &mut protection,
+                        &mut emit,
+                        &mut steering_messages,
+                    );
+                }
                 if call.name == "bash" {
                     telemetry.bash_calls += 1;
                     telemetry.bash_failures += u64::from(!succeeded);
@@ -1105,6 +1151,9 @@ pub fn run_leased_turn_with_exporter(
                 trace.tool(step, call, &tool_result, &folded, start, end);
             }
             let mut tool_msg = ChatMessage::new(Role::Tool, folded.projected_content.clone());
+            if tool_result.metadata.contains_key("hook_blocked") {
+                tool_msg.metadata.extend(tool_result.metadata.clone());
+            }
             tool_msg.name = Some(call.name.clone());
             tool_msg.tool_call_id = Some(call.call_id.clone());
             tool_msg
@@ -1214,6 +1263,10 @@ pub fn run_leased_turn_with_exporter(
     usage["duration_s"] = json!(started.elapsed().as_secs_f64());
     usage["turns"] = json!(steps_completed);
     usage["tool_calls"] = json!(total_tool_calls);
+    telemetry.hook_pre_tool_blocks = protection.hook_pre_tool_blocks;
+    telemetry.hook_runtime_errors = protection.hook_runtime_errors;
+    telemetry.hook_before_finish_vetoes = protection.hook_before_finish_vetoes;
+    telemetry.before_finish_veto_exhausted = protection.hook_veto_exhausted;
     telemetry.status = status;
     telemetry.stop_reason = stop_reason;
     telemetry.steps = steps_completed;
@@ -1227,14 +1280,23 @@ pub fn run_leased_turn_with_exporter(
         .iter()
         .filter(|w| w.code == "inspection_loop_detected")
         .count() as u64;
-    let mut window = store
-        .load_watchdog_state(lease)
-        .map_err(|e| format!("cannot load watchdog state: {e}"))?;
-    let watchdog =
-        crate::RollbackWatchdog::new(config.watchdog.clone()).assess(&telemetry, &mut window);
-    store
-        .save_watchdog_state(lease, &window)
-        .map_err(|e| format!("cannot persist watchdog state: {e}"))?;
+    let watchdog = if config.watchdog.enabled {
+        let mut window = store
+            .load_watchdog_state(lease)
+            .map_err(|e| format!("cannot load watchdog state: {e}"))?;
+        let assessment =
+            crate::RollbackWatchdog::new(config.watchdog.clone()).assess(&telemetry, &mut window);
+        store
+            .save_watchdog_state(lease, &window)
+            .map_err(|e| format!("cannot persist watchdog state: {e}"))?;
+        assessment
+    } else {
+        openharness_protocol::WatchdogAssessment {
+            health_score: 1.0,
+            evaluated_at_step: steps_completed,
+            ..Default::default()
+        }
+    };
     let lineage = protection.lineage();
     let trajectory = json!({
         "lineage":lineage, "watchdog":watchdog,

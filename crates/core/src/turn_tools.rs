@@ -6,6 +6,7 @@ use openharness_protocol::{KernelProtection, ToolCall, ToolResult, ToolSchema};
 use openharness_session::{EffectInvocation, FileSessionStore, SessionLease};
 use openharness_tools::{
     BareTimeoutPolicy, CLUSTER_EXEC_TOOL_ID, CUSTOM_TOOL_ID, CommandPolicyDecision,
+    HookDecisionKind, HookInvocation, HookPhase, LIFECYCLE_HOOK_TOOL_ID, MAX_HOOK_MESSAGE_CHARS,
     NormalizedClusterCommand, SecretRedactor, ToolContext, Toolkit, WorkspaceBoundary,
     mcp::{
         McpTransport, RemoteMcpServerConfig, RemoteMcpToolDescriptor, bridge_tool_output,
@@ -45,6 +46,8 @@ impl<'a> TurnTools<'a> {
             && config.command_policy.is_none()
             && config.permission_ruleset == openharness_protocol::PermissionRuleset::Full;
         ctx.allow_custom_tool = full_workspace;
+        ctx.allow_lifecycle_hooks = full_workspace;
+        ctx.bundled_hooks.clone_from(&config.bundled_hooks);
         ctx.allow_workspace_delete = full_workspace;
         ctx.active_domain_scope
             .clone_from(&config.experience.active_domain_scope);
@@ -59,6 +62,17 @@ impl<'a> TurnTools<'a> {
             });
             openharness_tools::mount_workspace_tools(&config.workspace, manifest, &digest)
                 .map_err(|e| format!("cannot mount workspace tools: {e}"))?;
+        }
+        if ctx.allow_lifecycle_hooks
+            && (ctx.bundled_hooks.is_some() || config.bundle_manifest_sha256.is_some())
+        {
+            let empty = openharness_tools::HooksManifest::default();
+            let manifest = ctx.bundled_hooks.as_ref().unwrap_or(&empty);
+            let digest = config.bundle_manifest_sha256.clone().unwrap_or_else(|| {
+                openharness_protocol::canonical_json_fingerprint(&json!(manifest))
+            });
+            openharness_tools::mount_workspace_hooks(&config.workspace, manifest, &digest)
+                .map_err(|e| format!("cannot mount workspace hooks: {e}"))?;
         }
         ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
         ctx.command_policy.clone_from(&config.command_policy);
@@ -111,20 +125,23 @@ impl<'a> TurnTools<'a> {
     }
 
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        let mut schemas = self.toolkit.get_all_tools("local");
+        let mut schemas = self
+            .toolkit
+            .tools_for_policy("local", self.ctx.command_policy.as_ref());
         schemas.extend(
             self.remote
                 .values()
+                .filter(|t| {
+                    !self
+                        .ctx
+                        .command_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.is_tool_disabled(&t.descriptor.dynamic_name))
+                })
                 .map(|t| mcp_tool_definition(&t.descriptor, "mcp").tool_schema()),
         );
         schemas.retain(|s| s.name != CUSTOM_TOOL_ID || self.ctx.allow_custom_tool);
-        schemas.retain(|s| match &self.ctx.command_policy {
-            Some(policy) => {
-                !policy.is_tool_disabled(&s.name)
-                    && (policy.enabled || s.name != CLUSTER_EXEC_TOOL_ID)
-            }
-            None => s.name != CLUSTER_EXEC_TOOL_ID,
-        });
+        schemas.retain(|s| s.name != LIFECYCLE_HOOK_TOOL_ID || self.ctx.allow_lifecycle_hooks);
         schemas.sort_by(|a, b| a.name.cmp(&b.name));
         schemas
     }
@@ -175,7 +192,7 @@ impl<'a> TurnTools<'a> {
                 result.output
             ));
         }
-        sanitize_result(&mut result, call.name == CUSTOM_TOOL_ID);
+        sanitize_result(&mut result, &call.name);
         result
     }
 
@@ -208,6 +225,22 @@ impl<'a> TurnTools<'a> {
         );
         if call.name == CUSTOM_TOOL_ID {
             custom_tool_event(call, step, &result, protection, emit);
+        } else if call.name == LIFECYCLE_HOOK_TOOL_ID && result.error.is_none() {
+            let field = |key: &str| result.metadata.get(key).and_then(Value::as_str);
+            if let (Some(action @ ("registered" | "removed")), Some(name)) =
+                (field("lifecycle_hook_event"), field("lifecycle_hook_name"))
+            {
+                if action == "registered" {
+                    record(&mut protection.lifecycle_hooks_registered, name);
+                }
+                emit(
+                    &format!("lifecycle_hook/{action}"),
+                    json!({
+                        "step":step, "call_id":call.call_id, "name":name, "phase":field("lifecycle_hook_phase"),
+                        "domain_scope":field("lifecycle_hook_scope"), "runtime":field("runtime"), "source_sha256":field("source_sha256")
+                    }),
+                );
+            }
         }
         let method = if result.error.is_some() {
             "item/toolCall/failed"
@@ -336,11 +369,6 @@ fn custom_tool_event(
     ) else {
         return;
     };
-    let record = |values: &mut Vec<String>, v: &str| {
-        if !values.iter().any(|s| s == v) {
-            values.push(v.into());
-        }
-    };
     let mut payload = json!({"step":step, "call_id":call.call_id, "name": name});
     match action {
         "registered" => {
@@ -362,7 +390,13 @@ fn custom_tool_event(
     emit(&format!("custom_tool/{action}"), payload);
 }
 
-fn sanitize_result(result: &mut ToolResult, custom: bool) {
+fn record(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|s| s == value) {
+        values.push(value.into());
+    }
+}
+
+fn sanitize_result(result: &mut ToolResult, name: &str) {
     let redactor = SecretRedactor::new();
     let mut count = result
         .metadata
@@ -377,7 +411,18 @@ fn sanitize_result(result: &mut ToolResult, custom: bool) {
     // Avoid persisting backend-specific governance metadata (which may echo raw inputs).
     result.metadata.retain(|key, _| {
         key == "returncode"
-            || (custom
+            || (name == LIFECYCLE_HOOK_TOOL_ID
+                && matches!(
+                    key.as_str(),
+                    "lifecycle_hook_event"
+                        | "lifecycle_hook_name"
+                        | "lifecycle_hook_scope"
+                        | "lifecycle_hook_phase"
+                        | "source_sha256"
+                        | "runtime"
+                        | "error_kind"
+                ))
+            || (name == CUSTOM_TOOL_ID
                 && matches!(
                     key.as_str(),
                     "custom_tool_event"
@@ -391,4 +436,174 @@ fn sanitize_result(result: &mut ToolResult, custom: bool) {
     result
         .metadata
         .insert("redaction_count".into(), json!(count));
+}
+
+pub(crate) struct HookFeedback {
+    pub message: String,
+    pub name: String,
+    runtime_error: bool,
+}
+
+/// Record even successful checks. Only post-tool hooks may produce more than
+/// one feedback item, since the veto phases stop at the first rejection.
+fn hook_feedback(
+    attempts: Vec<HookInvocation>,
+    phase: HookPhase,
+    step: u64,
+    call: Option<&ToolCall>,
+    protection: &mut KernelProtection,
+    emit: &mut impl FnMut(&str, Value),
+) -> Vec<HookFeedback> {
+    let mut feedback = Vec::new();
+    for attempt in attempts {
+        let name = attempt.name;
+        record(&mut protection.hooks_triggered, &name);
+        record(&mut protection.hook_scopes_triggered, &attempt.domain_scope);
+        let runtime_error = attempt.output.is_none();
+        let detail = if let Some(output) = attempt.output {
+            if phase == HookPhase::PostToolUse
+                && let Some(warning) = output.append_warning.filter(|s| !s.trim().is_empty())
+            {
+                warning
+            } else if output.decision == HookDecisionKind::Block {
+                let text = [output.reason, output.suggestion]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if text.is_empty() {
+                    if phase == HookPhase::PostToolUse {
+                        continue;
+                    }
+                    "Verification failed".into()
+                } else {
+                    text
+                }
+            } else {
+                continue;
+            }
+        } else {
+            protection.hook_runtime_errors += 1;
+            emit(
+                "hook/runtime_error",
+                json!({
+                    "step":step, "call_id":call.map(|c| &c.call_id), "name":name, "phase":phase,
+                    "domain_scope":attempt.domain_scope, "error_kind":"lifecycle_hook_runtime_error"
+                }),
+            );
+            "Hook execution or integrity check failed".into()
+        };
+        let prefix = match phase {
+            HookPhase::PreToolUse => "LIFECYCLE HOOK BLOCKED",
+            HookPhase::PostToolUse => "POST_TOOL_HOOK_WARNING",
+            HookPhase::BeforeFinish => "BEFORE_FINISH HOOK BLOCKED",
+        };
+        let message = SecretRedactor
+            .redact_str(&format!("[{prefix}: {name}] {detail}"))
+            .chars()
+            .take(MAX_HOOK_MESSAGE_CHARS)
+            .collect();
+        feedback.push(HookFeedback {
+            name,
+            message,
+            runtime_error,
+        });
+    }
+    feedback
+}
+
+impl TurnTools<'_> {
+    pub fn eval_pre_tool_hooks(
+        &self,
+        call: &ToolCall,
+        step: u64,
+        protection: &mut KernelProtection,
+        emit: &mut impl FnMut(&str, Value),
+    ) -> Option<ToolResult> {
+        let checks = openharness_tools::evaluate_pre_tool_hooks(&self.ctx, step, call);
+        let block = hook_feedback(
+            checks,
+            HookPhase::PreToolUse,
+            step,
+            Some(call),
+            protection,
+            emit,
+        )
+        .into_iter()
+        .next()?;
+        protection.hook_pre_tool_blocks += 1;
+        let kind = if block.runtime_error {
+            "lifecycle_hook_runtime_error"
+        } else {
+            "lifecycle_hook_blocked"
+        };
+        emit(
+            "hook/pre_tool_blocked",
+            json!({
+                "step":step, "call_id":call.call_id, "tool_id":call.name, "name":block.name,
+                "error_kind":kind,"message":block.message
+            }),
+        );
+        Some(ToolResult {
+            call_id: call.call_id.clone(),
+            output: String::new(),
+            error: Some(block.message),
+            metadata: BTreeMap::from([
+                ("hook_blocked".into(), json!(true)),
+                ("hook_name".into(), json!(block.name)),
+                ("hook_phase".into(), json!("pre_tool_use")),
+                ("error_kind".into(), json!(kind)),
+            ]),
+        })
+    }
+
+    pub fn eval_post_tool_hooks(
+        &self,
+        call: &ToolCall,
+        result: &ToolResult,
+        step: u64,
+        protection: &mut KernelProtection,
+        emit: &mut impl FnMut(&str, Value),
+        steering: &mut Vec<String>,
+    ) {
+        let checks = openharness_tools::evaluate_post_tool_hooks(&self.ctx, step, call, result);
+        for warning in hook_feedback(
+            checks,
+            HookPhase::PostToolUse,
+            step,
+            Some(call),
+            protection,
+            emit,
+        ) {
+            protection.hook_post_tool_warnings += 1;
+            emit(
+                "hook/post_tool_warning",
+                json!({
+                    "step":step,"call_id":call.call_id,"tool_id":call.name,"name":warning.name,"message":warning.message
+                }),
+            );
+            steering.push(warning.message);
+        }
+    }
+
+    pub fn eval_before_finish_hooks(
+        &self,
+        text: &str,
+        step: u64,
+        protection: &mut KernelProtection,
+        emit: &mut impl FnMut(&str, Value),
+    ) -> Option<HookFeedback> {
+        let checks = openharness_tools::evaluate_before_finish_hooks(&self.ctx, step, text);
+        hook_feedback(
+            checks,
+            HookPhase::BeforeFinish,
+            step,
+            None,
+            protection,
+            emit,
+        )
+        .into_iter()
+        .next()
+    }
 }

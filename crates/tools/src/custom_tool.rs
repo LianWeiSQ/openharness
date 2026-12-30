@@ -27,9 +27,9 @@ pub const MAX_CUSTOM_TOOL_SOURCE_BYTES: usize = 32 * 1024;
 pub const MAX_CUSTOM_TOOLS_PER_WORKSPACE: usize = 32;
 pub const DEFAULT_CUSTOM_TOOL_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_CUSTOM_TOOL_TIMEOUT_MS: u64 = 60_000;
-const MANIFEST: &str = "manifest.json";
-const MARKER: &str = ".bundle_sha256";
-const BOUNDARY: &str = "workspace_boundary_denied";
+pub(crate) const MANIFEST: &str = "manifest.json";
+pub(crate) const MARKER: &str = ".bundle_sha256";
+pub(crate) const BOUNDARY: &str = "workspace_boundary_denied";
 const INVALID: &str = "invalid_custom_tool_args";
 const INTEGRITY: &str = "custom_tool_integrity_mismatch";
 const SECRET: &str = "secret_detected_in_custom_tool";
@@ -42,14 +42,14 @@ pub enum CustomToolRuntime {
 }
 
 impl CustomToolRuntime {
-    fn interpreter(self) -> &'static str {
+    pub(crate) fn interpreter(self) -> &'static str {
         match self {
             Self::Python3 => "python3",
             Self::Sh => "sh",
         }
     }
 
-    fn extension(self) -> &'static str {
+    pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Python3 => "py",
             Self::Sh => "sh",
@@ -89,11 +89,11 @@ impl Default for ToolsManifest {
     }
 }
 
-fn digest(data: &[u8]) -> String {
+pub(crate) fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     static BUILTINS: LazyLock<Toolkit> = LazyLock::new(Toolkit::with_builtins);
     (2..=48).contains(&name.len())
         && name.as_bytes()[0].is_ascii_lowercase()
@@ -188,7 +188,7 @@ impl ToolsManifest {
     }
 }
 
-fn check_path(path: &Path, directory: bool) -> io::Result<bool> {
+pub(crate) fn check_path(path: &Path, directory: bool) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) if (directory && m.is_dir()) || (!directory && m.is_file()) => Ok(true),
         Ok(_) => Err(io::Error::other(BOUNDARY)),
@@ -197,7 +197,7 @@ fn check_path(path: &Path, directory: bool) -> io::Result<bool> {
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::File::create_new(path)?;
     #[cfg(unix)]
     {
@@ -210,14 +210,15 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Serialize read/modify/write across sessions and CLI processes. The lock must
 /// live outside the directory replaced when switching bundles.
-struct Workspace {
-    root: PathBuf,
+pub(crate) struct Workspace {
+    pub(crate) root: PathBuf,
     tools: PathBuf,
+    pub(crate) hooks: PathBuf,
     _lock: fs::File,
 }
 
 impl Workspace {
-    fn lock(root: &Path) -> io::Result<Self> {
+    pub(crate) fn lock(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
         #[cfg(unix)]
         let lock = fs::File::open(&root)?;
@@ -232,9 +233,12 @@ impl Workspace {
         let tools = root.join(DEFAULT_TOOLS_DIR);
         check_path(&root.join(".openharness"), true)?;
         check_path(&tools, true)?;
+        let hooks = root.join(crate::DEFAULT_HOOKS_DIR);
+        check_path(&hooks, true)?;
         Ok(Self {
             root,
             tools,
+            hooks,
             _lock: lock,
         })
     }
@@ -278,13 +282,13 @@ impl Workspace {
 
 /// Prepare all bytes before publication. Keep displaced files until every
 /// rename succeeds so a failed install can unwind in reverse order.
-struct Update {
-    stage: PathBuf,
-    changes: Vec<(PathBuf, Option<PathBuf>)>,
+pub(crate) struct Update {
+    pub(crate) stage: PathBuf,
+    pub(crate) changes: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
 impl Update {
-    fn new(root: &Path) -> io::Result<Self> {
+    pub(crate) fn new(root: &Path) -> io::Result<Self> {
         let base = root.join(".openharness");
         fs::create_dir_all(&base)?;
         let stage = base.join(format!(
@@ -302,7 +306,7 @@ impl Update {
         })
     }
 
-    fn file(&mut self, target: PathBuf, bytes: Option<&[u8]>) -> io::Result<()> {
+    pub(crate) fn file(&mut self, target: PathBuf, bytes: Option<&[u8]>) -> io::Result<()> {
         let existed = check_path(&target, false)?;
         let source = if let Some(data) = bytes {
             let path = self.stage.join(format!("new-{}", self.changes.len()));
@@ -318,7 +322,7 @@ impl Update {
         Ok(())
     }
 
-    fn commit(mut self) -> io::Result<()> {
+    pub(crate) fn commit(mut self) -> io::Result<()> {
         let mut undo = Vec::new();
         let result = (|| {
             for (i, (target, source)) in self.changes.iter().enumerate() {
@@ -390,44 +394,58 @@ pub fn mount_workspace_tools(root: &Path, manifest: &ToolsManifest, sha: &str) -
     ws.prepare(Some(manifest), Some(sha))?.commit()
 }
 
-/// Restore exactly the verified asset bytes, leaving session state untouched.
-pub fn restore_workspace_assets(
-    root: &Path,
-    tools: Option<&ToolsManifest>,
-    sha: &str,
-    experiences: Option<&[u8]>,
-    manifest: &[u8],
-    settings: Option<&[u8]>,
-) -> io::Result<BTreeSet<String>> {
-    let ws = Workspace::lock(root)?;
-    let mut removed = BTreeSet::new();
-    if ws.tools.exists() {
-        for entry in fs::read_dir(&ws.tools)? {
+fn script_names(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    if dir.try_exists()? {
+        for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             if matches!(path.extension().and_then(|s| s.to_str()), Some("py" | "sh"))
                 && let Some(name) = path.file_stem().and_then(|s| s.to_str())
             {
-                removed.insert(name.to_owned());
+                names.insert(name.to_owned());
             }
         }
-        if let Ok(old) = ws.read() {
-            removed.extend(old.tools.into_iter().map(|t| t.name));
-        }
+    }
+    Ok(names)
+}
+
+/// Restore exactly the verified asset bytes, leaving session state untouched.
+pub fn restore_workspace_assets(
+    root: &Path,
+    tools: Option<&ToolsManifest>,
+    hooks: Option<&crate::HooksManifest>,
+    sha: &str,
+    experiences: Option<&[u8]>,
+    manifest: &[u8],
+    settings: Option<&[u8]>,
+) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let ws = Workspace::lock(root)?;
+    let mut removed = script_names(&ws.tools)?;
+    if let Ok(old) = ws.read() {
+        removed.extend(old.tools.into_iter().map(|t| t.name));
     }
     for t in tools.into_iter().flat_map(|m| &m.tools) {
         removed.remove(&t.name);
     }
+    let mut removed_hooks = script_names(&ws.hooks)?;
+    if let Ok(old) = ws.read_hooks() {
+        removed_hooks.extend(old.hooks.into_iter().map(|h| h.name));
+    }
+    for h in hooks.into_iter().flat_map(|m| &m.hooks) {
+        removed_hooks.remove(&h.name);
+    }
     let mut update = ws.prepare(tools, Some(sha))?;
+    ws.prepare_hooks(&mut update, hooks, hooks.map(|_| sha))?;
     update.file(ws.root.join(".openharness/experiences.jsonl"), experiences)?;
     if let Some(data) = settings {
         update.file(ws.root.join(".openharness.toml"), Some(data))?;
     }
     update.file(ws.root.join(".openharness/manifest.json"), Some(manifest))?;
     update.commit()?;
-    Ok(removed)
+    Ok((removed, removed_hooks))
 }
 
-fn io_error(e: io::Error) -> ToolExecError {
+pub(crate) fn io_error(e: io::Error) -> ToolExecError {
     if e.to_string() == BOUNDARY {
         ToolExecError::policy(BOUNDARY)
     } else {
@@ -435,7 +453,7 @@ fn io_error(e: io::Error) -> ToolExecError {
     }
 }
 
-fn can_modify(scope: &str, active: Option<&str>) -> bool {
+pub(crate) fn can_modify(scope: &str, active: Option<&str>) -> bool {
     active.is_none_or(|a| {
         a == "global" || a == scope || scope.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
     })
