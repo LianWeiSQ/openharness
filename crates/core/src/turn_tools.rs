@@ -74,8 +74,15 @@ impl<'a> TurnTools<'a> {
             let digest = config.bundle_manifest_sha256.clone().unwrap_or_else(|| {
                 openharness_protocol::canonical_json_fingerprint(&json!(manifest))
             });
-            openharness_tools::mount_workspace_tools(&config.workspace, manifest, &digest)
-                .map_err(|e| format!("cannot mount workspace tools: {e}"))?;
+            openharness_tools::mount_workspace_tools_for_turn(
+                &config.workspace,
+                manifest,
+                &digest,
+                config.route_has_tool_tombstones,
+            )
+            .map_err(|e| format!("cannot mount workspace tools: {e}"))?;
+            ctx.agent_options
+                .insert("tools_mount_sha256".into(), digest.into());
         }
         if (ctx.allow_lifecycle_hooks || routed)
             && (ctx.bundled_hooks.is_some() || config.bundle_manifest_sha256.is_some())
@@ -91,6 +98,8 @@ impl<'a> TurnTools<'a> {
             });
             openharness_tools::mount_workspace_hooks(&config.workspace, manifest, &digest)
                 .map_err(|e| format!("cannot mount workspace hooks: {e}"))?;
+            ctx.agent_options
+                .insert("hooks_mount_sha256".into(), digest.into());
         }
         // Freeze once after mounting. Routed turns share one library-wide schema.
         let expose_custom_tool_in_slim = surface == ToolSurface::Slim

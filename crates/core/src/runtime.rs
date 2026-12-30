@@ -246,6 +246,8 @@ pub struct TurnConfig {
     #[serde(skip)]
     pub(crate) route_has_custom_tools: bool,
     #[serde(skip)]
+    pub(crate) route_has_tool_tombstones: bool,
+    #[serde(skip)]
     pub(crate) route_offline: bool,
     #[serde(default)]
     pub parent_sha256: Option<String>,
@@ -384,6 +386,7 @@ impl TurnConfig {
             bundle_routing: None,
             route_disabled_schemas: BTreeSet::new(),
             route_has_custom_tools: false,
+            route_has_tool_tombstones: false,
             route_offline: false,
             parent_sha256: None,
             strict: false,

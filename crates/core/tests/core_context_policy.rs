@@ -201,6 +201,36 @@ fn context_pack_long_session_build_stays_within_regression_budget() {
 }
 
 #[test]
+fn provider_context_preserves_tool_lines_through_2000_characters() {
+    let builder = ContextPackBuilder::new(Some(ContextPackBuildOptions {
+        trace_only: false,
+        ..Default::default()
+    }));
+    assert_eq!(
+        openharness_core::ToolOutputFoldConfig::default().max_line_chars,
+        2000
+    );
+    for name in ["read", "bash"] {
+        for width in [400, 1500, 2000, 2001] {
+            let line = "é".repeat(width);
+            let mut message = chat(Role::Tool, &line);
+            message.name = Some(name.into());
+            let pack = builder.build(ContextPackInput {
+                messages: vec![message],
+                ..Default::default()
+            });
+            let content = &pack.messages[0].content;
+            if width <= 2000 {
+                assert_eq!(content, &line);
+            } else {
+                assert_eq!(content.chars().count(), 2000);
+                assert!(content.ends_with("… [line truncated]"));
+            }
+        }
+    }
+}
+
+#[test]
 fn provider_context_previews_large_tool_results_without_losing_the_transcript() {
     let full_tool_output = (0..24)
         .map(|index| format!("line-{index}: {}", "x".repeat(96)))
@@ -222,6 +252,7 @@ fn provider_context_previews_large_tool_results_without_losing_the_transcript() 
     assert!(preview.content.len() <= 500);
     assert!(preview.content.contains("line-0:"));
     assert!(preview.content.contains("line-23:"));
+    assert!(preview.content.contains("… [line truncated]"));
     assert!(preview.content.contains("tool-output lines omitted"));
     assert_ne!(preview.content, full_tool_output);
     let trace = pack
@@ -1465,7 +1496,7 @@ fn core_context_policy_fixture() -> Result<Value, Box<dyn Error>> {
             "config": to_value(load_context_budget_options(
                 Some(&json!({
                     "compaction": {"auto": false, "prune": false, "reserved": 16},
-                    "context_budget": {"strategy": "compact", "input_safety_margin_tokens": 8},
+                    "context_budget": {"strategy": "compact", "input_safety_margin_tokens": 8, "tool_context_line_max_chars": 240},
                 })),
                 Some(&model),
             )?)?,

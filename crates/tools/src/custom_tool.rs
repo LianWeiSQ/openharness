@@ -373,6 +373,17 @@ impl Update {
         Ok(())
     }
 
+    // Empty mounts defer their marker until the first successful registration.
+    pub(crate) fn ensure_marker(&mut self, dir: &Path, sha: Option<&Value>) -> ToolExecResult<()> {
+        let marker = dir.join(MARKER);
+        if let Some(Value::String(sha)) = sha
+            && !check_path(&marker, false).map_err(io_error)?
+        {
+            self.file(marker, Some(sha.as_bytes())).map_err(io_error)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit(mut self) -> io::Result<()> {
         let mut undo = Vec::new();
         let result = (|| {
@@ -434,7 +445,20 @@ pub fn sync_workspace_tools(root: &Path, manifest: &ToolsManifest) -> io::Result
 
 /// An unchanged mount preserves tools registered since the start of this bundle.
 pub fn mount_workspace_tools(root: &Path, manifest: &ToolsManifest, sha: &str) -> io::Result<()> {
+    mount_workspace_tools_for_turn(root, manifest, sha, false)
+}
+
+/// Explicit tombstones need an auditable empty registry even in a fresh workspace.
+pub fn mount_workspace_tools_for_turn(
+    root: &Path,
+    manifest: &ToolsManifest,
+    sha: &str,
+    tombstones: bool,
+) -> io::Result<()> {
     let ws = Workspace::lock(root)?;
+    if !tombstones && manifest.tools.is_empty() && !check_path(&ws.tools, true)? {
+        return manifest.validate().map_err(io::Error::other);
+    }
     let marker = ws.tools.join(MARKER);
     if check_path(&marker, false)?
         && fs::read_to_string(marker)? == sha
@@ -721,6 +745,7 @@ fn register(
             }
         }
         let mut update = Update::new(&ws.root).map_err(io_error)?;
+        update.ensure_marker(&ws.tools, ctx.agent_options.get("tools_mount_sha256"))?;
         if let Some(previous) = old_file {
             update
                 .file(ws.tools.join(previous), None)
