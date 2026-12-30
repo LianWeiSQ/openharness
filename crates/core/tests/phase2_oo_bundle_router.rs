@@ -570,6 +570,20 @@ fn all_three_manifest_modes_and_ledger_symlinks_fail_safely() {
             0o600, 0o640, 0o664, 0o444, 0o666, 0o662, 0o1644, 0o2644, 0o4644, 0o755, 0o644,
         ] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
+            let actual_mode = fs::metadata(&path)
+                .expect("stat manifest")
+                .permissions()
+                .mode()
+                & 0o7777;
+            // chmod can silently clear S_ISGID when the file inherits a group
+            // the test user does not belong to, as in macOS /tmp.
+            if mode == 0o2644 && actual_mode != mode {
+                continue;
+            }
+            assert_eq!(
+                actual_mode, mode,
+                "{name} manifest requested {mode:#o}, got {actual_mode:#o}"
+            );
             let result = f.load();
             if mode & 0o111 != 0 {
                 assert!(matches!(
