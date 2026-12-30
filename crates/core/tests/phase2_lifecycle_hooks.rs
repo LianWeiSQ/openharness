@@ -739,6 +739,30 @@ fn hook_bundles_verify_digests_policy_and_manifest_invariants() {
 }
 
 #[test]
+fn empty_bundle_retains_first_registrations_across_turns() {
+    let ws = Workspace::new();
+    let mut cfg = ws.config("empty");
+    cfg.bundle_manifest_sha256 = Some("a".repeat(64));
+    cfg.bundled_tools = Some(Default::default());
+    ws.run(&cfg, vec![finish("done")]);
+    assert!(!ws.0.join(".openharness").exists());
+    cfg.turn_id = "register".into();
+    let tool = json!({"action":"register","name":"calc","description":"local check",
+        "runtime":"sh","source_code":"echo ok","self_test_cmd":"true","args_schema":{"type":"object"}});
+    ws.run(
+        &cfg,
+        vec![
+            call("custom_tool", tool),
+            call(HOOK, register("hot", "before_finish", ALLOW)),
+        ],
+    );
+    cfg.turn_id = "reuse".into();
+    let (out, _, _) = ws.run(&cfg, vec![finish("done")]);
+    assert_eq!(out.kernel_protection.hooks_triggered, ["hot"]);
+    assert!(ws.0.join(".openharness/tools/calc.sh").is_file());
+}
+
+#[test]
 fn same_digest_preserves_hot_hooks_and_switching_to_empty_removes_every_script() {
     let ws = Workspace::new();
     let mut cfg = ws.config("first");

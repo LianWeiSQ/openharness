@@ -3748,10 +3748,11 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
         (read_text_checked(&target)?, None)
     };
     ctx.remember_read(&target);
+    let max_numbered_line = MAX_LINE_LENGTH - "00001| ".len();
     if ctx.defer_read_folding
         && (text.len() > MAX_READ_BYTES
             || text.lines().count() > DEFAULT_READ_LIMIT
-            || text.lines().any(|line| line.len() > MAX_LINE_LENGTH))
+            || text.lines().any(|line| line.len() > max_numbered_line))
     {
         // Keep line offsets identical to the source, including the trailing
         // newline. A caller's explicit range still bounds the selected text.
@@ -4082,7 +4083,7 @@ fn cluster_exec_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<Tool
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 const MIN_AGENT_TIMEOUT_MS: u64 = 500;
-const TURN_WALLCLOCK_SAFETY_MARGIN_MS: u64 = 15_000;
+const TURN_WALLCLOCK_SAFETY_MARGIN_MS: u64 = 25_000;
 
 pub fn validate_timeouts(
     default_bash_timeout_ms: Option<u64>,
@@ -4174,10 +4175,15 @@ fn cap_timeout_to_turn_deadline(
         .turn_timeout_ms
         .map(|total| (total / 4).min(TURN_WALLCLOCK_SAFETY_MARGIN_MS))
         .unwrap_or(TURN_WALLCLOCK_SAFETY_MARGIN_MS);
-    let available_ms = remaining_ms
+    let mut available_ms = remaining_ms
         .saturating_sub(margin_ms)
         .max(MIN_AGENT_TIMEOUT_MS)
         .min(remaining_ms);
+    if ctx.turn_timeout_ms.is_some_and(|total| {
+        total >= 60_000 && u128::from(remaining_ms) * 100 <= u128::from(total) * 45
+    }) {
+        available_ms = available_ms.min(DEFAULT_BASH_TIMEOUT_MS);
+    }
     if available_ms < requested_ms {
         Ok((available_ms, "turn_budget_capped", true))
     } else {
@@ -4224,7 +4230,7 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
                     err.metadata.insert("turn_budget_capped".into(), json!(true));
                     format!(" (capped by remaining turn wall-clock budget to {secs}).\nAvoid unbounded brute-force loops; if you already have a locally verified result, write the target deliverable file immediately and finish.")
                 } else {
-                    format!(" (limit {secs}).\nAvoid unbounded brute-force search loops; if you already have a locally verified result, write the target deliverable file first.\nIf a legitimate test suite needs more time, rerun with an explicit `timeout_sec` (e.g. `timeout_sec: 120`).")
+                    format!(" (limit {secs}).\nAvoid unbounded brute-force loops. If you already have a locally verified result, write the target deliverable file, run the verifier, and finish immediately.\nIf a test suite needs more time, use the tool's `timeout_sec` argument instead of the shell `timeout` command.")
                 };
                 err.message.push_str(&guidance);
             }

@@ -297,6 +297,9 @@ pub fn sync_workspace_hooks(root: &Path, manifest: &HooksManifest) -> io::Result
 
 pub fn mount_workspace_hooks(root: &Path, manifest: &HooksManifest, sha: &str) -> io::Result<()> {
     let ws = Workspace::lock(root)?;
+    if manifest.hooks.is_empty() && !check_path(&ws.hooks, true)? {
+        return manifest.validate().map_err(io::Error::other);
+    }
     let marker = ws.hooks.join(MARKER);
     if check_path(&marker, false)?
         && fs::read_to_string(marker)? == sha
@@ -475,6 +478,7 @@ fn register(
         check_script(ws, &staged, &hook, true)?;
         hook.verified_self_test = true;
         let mut update = Update::new(&ws.root).map_err(io_error)?;
+        update.ensure_marker(&ws.hooks, ctx.agent_options.get("hooks_mount_sha256"))?;
         if let Some(name) = previous {
             update.file(ws.hooks.join(name), None).map_err(io_error)?;
         }

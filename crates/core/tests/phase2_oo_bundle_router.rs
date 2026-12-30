@@ -607,6 +607,31 @@ fn all_three_manifest_modes_and_ledger_symlinks_fail_safely() {
 }
 
 #[test]
+fn fresh_workspace_records_explicit_tool_tombstones_without_mounting_empty_hooks() {
+    let f = Fixture::new();
+    let base = f.node("base", "global", None, json!({"tools":[tool("global")]}));
+    let sha = f.node(
+        "child",
+        "a",
+        Some(&base),
+        json!({"route":{
+            "disabled_inherited_tools":["helper"], "prompt_signals":{"any_keywords":["alpha"]}
+        }}),
+    );
+    f.run(&f.load().expect("library"), "first", "alpha");
+    let tools = f.0.join(".openharness/tools");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(tools.join("manifest.json")).expect("tools"))
+            .expect("json");
+    assert_eq!(manifest["tools"], json!([]));
+    assert_eq!(
+        fs::read_to_string(tools.join(".bundle_sha256")).expect("marker"),
+        sha
+    );
+    assert!(!f.0.join(".openharness/hooks").exists());
+}
+
+#[test]
 fn watchdog_persists_quarantine_switches_workspaces_and_never_quarantines_base() {
     let f = Fixture::new();
     let base = f.node(
@@ -815,6 +840,7 @@ fn routed_permission_and_budget_caps_survive_explicit_overrides() {
     assert_eq!(turn.max_before_finish_vetoes_per_turn, 1);
     let (root, _) = f.run(&library, "default", "other");
     let (child, _) = f.run(&library, "locked", "inspect");
+    assert!(!f.0.join(".openharness").exists());
     assert_eq!(
         root.kernel_protection.tools_sha256,
         child.kernel_protection.tools_sha256

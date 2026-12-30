@@ -1086,6 +1086,8 @@ fn bash_timeout_terminates_hung_subprocess_promptly_with_diagnostics() -> Result
     assert_eq!(result.metadata["timed_out"], json!(true));
     assert_eq!(result.metadata["timeout_ms"], json!(150));
     assert!(error.contains("timeout_sec") && error.contains("deliverable"));
+    assert!(error.contains("run the verifier, and finish immediately"));
+    assert!(error.lines().all(|line| line.chars().count() < 200));
 
     let pid = result.metadata["pid"]
         .as_u64()
@@ -1285,15 +1287,22 @@ fn bash_timeout_honors_explicit_units_and_reserves_turn_closeout_time() -> Resul
         assert_eq!(result.metadata["timeout_ms"], expected);
     }
     ctx.turn_timeout_ms = Some(180_000);
-    ctx.turn_deadline = Some(Instant::now() + Duration::from_secs(25));
-    let capped = toolkit.execute(
-        "bash",
-        json!({"command":"true","timeout_sec":120}),
-        "long",
-        &mut ctx,
-    );
-    assert!((9_000..=10_000).contains(&capped.metadata["timeout_ms"].as_u64().expect("cap")));
-    assert_eq!(capped.metadata["timeout_source"], "turn_budget_capped");
+    for (remaining, expected) in [
+        (90, 64_000..=65_000),
+        (81, 30_000..=30_000),
+        (35, 9_000..=10_000),
+        (25, 500..=500),
+    ] {
+        ctx.turn_deadline = Some(Instant::now() + Duration::from_secs(remaining));
+        let capped = toolkit.execute(
+            "bash",
+            json!({"command":"true","timeout_sec":120}),
+            "long",
+            &mut ctx,
+        );
+        assert!(expected.contains(&capped.metadata["timeout_ms"].as_u64().expect("cap")));
+        assert_eq!(capped.metadata["timeout_source"], "turn_budget_capped");
+    }
     ctx.turn_timeout_ms = Some(1000);
     ctx.turn_deadline = Some(Instant::now() + Duration::from_secs(1));
     let capped = toolkit.execute("bash", json!({"command":"sleep 30"}), "short", &mut ctx);

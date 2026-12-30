@@ -1166,6 +1166,7 @@ impl BundleLibrary {
         turn.parent_sha256
             .clone_from(&b.leaf.manifest.parent_sha256);
         turn.bundled_tools.clone_from(&b.tools_manifest);
+        turn.route_has_tool_tombstones = !b.disabled_tool_names.is_empty();
         turn.bundled_hooks.clone_from(&b.hooks_manifest);
         let enabled = turn.experience.enabled;
         turn.experience.clone_from(&b.experience_config);

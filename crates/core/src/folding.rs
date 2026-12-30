@@ -22,7 +22,7 @@ pub const DEFAULT_FOLD_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_FOLD_MAX_LINES: usize = 200;
 pub const DEFAULT_FOLD_HEAD_LINES: usize = 40;
 pub const DEFAULT_FOLD_TAIL_LINES: usize = 20;
-pub const DEFAULT_FOLD_MAX_LINE_CHARS: usize = 240;
+pub const DEFAULT_FOLD_MAX_LINE_CHARS: usize = 2000;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ToolOutputFoldConfig {
