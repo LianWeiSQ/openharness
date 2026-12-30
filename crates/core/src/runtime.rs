@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use openharness_protocol::{
@@ -191,6 +191,43 @@ fn default_max_before_finish_vetoes() -> u64 {
 
 const MAX_CONSECUTIVE_TRUNCATIONS: u8 = 2;
 
+/// A projection of the tools allowed by the host's permissions and command policy.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSurface {
+    /// Four workspace primitives plus list/invoke for mounted tools. Hooks run in the loop.
+    Slim,
+    /// All policy-eligible tools, including registration when permitted.
+    Full,
+}
+
+impl ToolSurface {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slim => "slim",
+            Self::Full => "full",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slim" => Some(Self::Slim),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn for_preset(preset: Option<&str>) -> Self {
+        match preset.map(crate::presets::canonical_preset_name) {
+            Some("open-evolve" | "coding-sandbox") => Self::Slim,
+            _ => Self::Full,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TurnConfig {
     #[serde(default)]
@@ -206,6 +243,8 @@ pub struct TurnConfig {
     /// The common tool surface of all host-approved routes.
     #[serde(skip)]
     pub(crate) route_disabled_schemas: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) route_has_custom_tools: bool,
     #[serde(skip)]
     pub(crate) route_offline: bool,
     #[serde(default)]
@@ -237,6 +276,12 @@ pub struct TurnConfig {
     pub watchdog: crate::WatchdogConfig,
     #[serde(default)]
     pub preset: Option<String>,
+    #[serde(default)]
+    pub tool_surface: Option<ToolSurface>,
+    #[serde(default)]
+    pub default_bash_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub turn_timeout_ms: Option<u64>,
     /// Only the embedding host may configure executable MCP servers.
     #[serde(skip)]
     pub mcp: McpConfig,
@@ -267,6 +312,12 @@ fn default_permission_ruleset() -> PermissionRuleset {
 }
 
 impl TurnConfig {
+    #[must_use]
+    pub fn effective_tool_surface(&self) -> ToolSurface {
+        self.tool_surface
+            .unwrap_or_else(|| ToolSurface::for_preset(self.preset.as_deref()))
+    }
+
     /// Resolve explicit provider settings over preset defaults for CLI and sidecar callers.
     pub fn sync_generation(&mut self, provider: &mut openharness_provider::ProviderRequestConfig) {
         provider.max_output_tokens = provider
@@ -325,10 +376,14 @@ impl TurnConfig {
             watchdog: Default::default(),
             system_prompt: None,
             preset: None,
+            tool_surface: None,
+            default_bash_timeout_ms: None,
+            turn_timeout_ms: None,
             command_policy: None,
             bundle_manifest_sha256: None,
             bundle_routing: None,
             route_disabled_schemas: BTreeSet::new(),
+            route_has_custom_tools: false,
             route_offline: false,
             parent_sha256: None,
             strict: false,
@@ -477,7 +532,16 @@ pub fn run_leased_turn_with_exporter(
     if let Some(policy) = &config.command_policy {
         policy.validate()?;
     }
-    let started = std::time::Instant::now();
+    openharness_tools::validate_timeouts(config.default_bash_timeout_ms, config.turn_timeout_ms)?;
+    let started = Instant::now();
+    let turn_deadline = config
+        .turn_timeout_ms
+        .map(|ms| {
+            started
+                .checked_add(Duration::from_millis(ms))
+                .ok_or("turn_timeout_ms exceeds clock range")
+        })
+        .transpose()?;
     let prompt = redactor.redact(&config.prompt);
     let system = config.system_prompt.as_deref().map(|s| redactor.redact(s));
     let mut protection = KernelProtection {
@@ -540,10 +604,11 @@ pub fn run_leased_turn_with_exporter(
         .append_message_fenced(session, &user_msg, &config.turn_id, user_index, lease)
         .map_err(|err| format!("failed to persist user message: {err}"))?;
 
-    let mut tools = TurnTools::new(config, store, lease, toolkit).inspect_err(|_| {
-        session.status = SessionStatus::Stop;
-        let _ = store.save_state_fenced(session, Some(&config.turn_id), lease);
-    })?;
+    let mut tools =
+        TurnTools::new(config, store, lease, toolkit, turn_deadline).inspect_err(|_| {
+            session.status = SessionStatus::Stop;
+            let _ = store.save_state_fenced(session, Some(&config.turn_id), lease);
+        })?;
     let all_tools = tools.schemas();
     protection.tools_sha256 = Some(openharness_protocol::canonical_json_fingerprint(&json!(
         all_tools

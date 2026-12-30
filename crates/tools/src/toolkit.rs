@@ -29,7 +29,7 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
     process::Command,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use openharness_protocol::{
@@ -1430,11 +1430,17 @@ pub enum BareTimeoutPolicy {
 #[derive(Clone, Debug)]
 pub struct ToolContext {
     pub allow_custom_tool: bool,
+    pub allow_custom_tool_mutations: bool,
     pub allow_lifecycle_hooks: bool,
+    /// Direct model calls only. The control loop evaluates mounted hooks independently.
+    pub allow_lifecycle_hook_tool: bool,
     pub bundled_hooks: Option<HooksManifest>,
     pub active_domain_scope: Option<String>,
     pub bundled_tools: Option<ToolsManifest>,
     pub bare_timeout_policy: BareTimeoutPolicy,
+    pub default_bash_timeout_ms: u64,
+    pub turn_deadline: Option<Instant>,
+    pub turn_timeout_ms: Option<u64>,
     pub command_policy: Option<CommandPolicy>,
     pub approved_cluster_exec_call_ids: BTreeSet<String>,
     pub session_id: String,
@@ -1464,12 +1470,17 @@ impl ToolContext {
         let root = root_path(&session_root.into());
         Self {
             allow_custom_tool: false,
+            allow_custom_tool_mutations: true,
             allow_lifecycle_hooks: false,
+            allow_lifecycle_hook_tool: true,
             bundled_hooks: None,
             active_domain_scope: None,
             bundled_tools: None,
             command_policy: None,
             bare_timeout_policy: BareTimeoutPolicy::LegacyMilliseconds,
+            default_bash_timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
+            turn_deadline: None,
+            turn_timeout_ms: None,
             approved_cluster_exec_call_ids: BTreeSet::new(),
             session_id: String::new(),
             session_root: root.clone(),
@@ -3395,8 +3406,8 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
             "type": "object", "required": ["command"],
             "properties": {
                 "command": {"type":"string","description":"Shell command to execute inside the workspace."},
-                "timeout_sec": {"type":"integer","description":"Timeout in SECONDS (default 120, range 1..=600). Prefer this over timeout_ms."},
-                "timeout_ms": {"type":"integer","description":"Timeout in MILLISECONDS (default 120000, range 500..=600000). Use timeout_sec unless millisecond precision is needed."},
+                "timeout_sec": {"type":"integer","description":"Timeout in SECONDS (default 30, range 1..=600). Prefer this over timeout_ms."},
+                "timeout_ms": {"type":"integer","description":"Timeout in MILLISECONDS (default 30000, range 500..=600000). Use timeout_sec unless millisecond precision is needed."},
                 "workdir": {"type":"string","description":"Relative working directory inside the workspace."},
                 "description": {"type":"string","description":"Short summary of what this command checks or runs."}
             }
@@ -4068,13 +4079,30 @@ fn cluster_exec_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<Tool
     Ok(out)
 }
 
-const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
-const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
+pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 const MIN_AGENT_TIMEOUT_MS: u64 = 500;
+const TURN_WALLCLOCK_SAFETY_MARGIN_MS: u64 = 15_000;
+
+pub fn validate_timeouts(
+    default_bash_timeout_ms: Option<u64>,
+    turn_timeout_ms: Option<u64>,
+) -> Result<(), String> {
+    if default_bash_timeout_ms
+        .is_some_and(|ms| !(MIN_AGENT_TIMEOUT_MS..=MAX_BASH_TIMEOUT_MS).contains(&ms))
+    {
+        return Err("default_bash_timeout_ms must be in 500..=600000".into());
+    }
+    if turn_timeout_ms.is_some_and(|ms| ms < 1_000) {
+        return Err("turn_timeout_ms must be at least 1000".into());
+    }
+    Ok(())
+}
 
 fn resolve_bash_timeout_ms(
     input: &Value,
     policy: BareTimeoutPolicy,
+    default_ms: u64,
 ) -> ToolExecResult<(u64, &'static str)> {
     if let Some(value) = input
         .get("timeout_sec")
@@ -4110,7 +4138,51 @@ fn resolve_bash_timeout_ms(
             return Ok((ms.min(MAX_BASH_TIMEOUT_MS), "timeout_ms"));
         }
     }
-    Ok((DEFAULT_BASH_TIMEOUT_MS, "default"))
+    Ok((
+        default_ms.clamp(MIN_AGENT_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS),
+        "default",
+    ))
+}
+
+fn cap_timeout_to_turn_deadline(
+    requested_ms: u64,
+    source: &'static str,
+    ctx: &ToolContext,
+) -> ToolExecResult<(u64, &'static str, bool)> {
+    let Some(deadline) = ctx.turn_deadline else {
+        return Ok((requested_ms, source, false));
+    };
+    let remaining_ms = u64::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    if remaining_ms == 0 {
+        return Err(ToolExecError {
+            message: "Command timed out before launch because the turn wall-clock budget is exhausted (subprocess was not spawned, terminated immediately). Write any verified deliverable now and conclude.".into(),
+            error_kind: Some("command_timeout"),
+            metadata: BTreeMap::from([
+                ("timed_out".into(), json!(true)),
+                ("timeout_ms".into(), json!(0)),
+                ("turn_budget_capped".into(), json!(true)),
+            ]),
+        });
+    }
+    // Reserve time for a final model step, scaling the margin down on short turns.
+    let margin_ms = ctx
+        .turn_timeout_ms
+        .map(|total| (total / 4).min(TURN_WALLCLOCK_SAFETY_MARGIN_MS))
+        .unwrap_or(TURN_WALLCLOCK_SAFETY_MARGIN_MS);
+    let available_ms = remaining_ms
+        .saturating_sub(margin_ms)
+        .max(MIN_AGENT_TIMEOUT_MS)
+        .min(remaining_ms);
+    if available_ms < requested_ms {
+        Ok((available_ms, "turn_budget_capped", true))
+    } else {
+        Ok((requested_ms, source, false))
+    }
 }
 
 fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
@@ -4122,7 +4194,8 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
         return Err(ToolExecError::policy("shell_disabled_by_command_policy"));
     }
     let command = string_arg(&input, "command")?;
-    let (timeout, source) = resolve_bash_timeout_ms(&input, ctx.bare_timeout_policy)?;
+    let (requested_ms, source) =
+        resolve_bash_timeout_ms(&input, ctx.bare_timeout_policy, ctx.default_bash_timeout_ms)?;
     let workdir = optional_string_arg(&input, "workdir")?;
     let description = optional_string_arg(&input, "description")?.unwrap_or_default();
     if !benchmark_mode_allows_shell_command(ctx)
@@ -4135,10 +4208,26 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let runtime = LocalWorkspaceRuntime::new(&ctx.session_root)
         .with_boundary_config(ctx.boundary_config.clone())
         .with_env_policy(ctx.subprocess_env_policy.clone());
+    let (timeout, source, turn_capped) = cap_timeout_to_turn_deadline(requested_ms, source, ctx)?;
     let command_result = runtime
         .run_command_detailed(&command, workdir.as_deref(), timeout)
         .map_err(|mut err| {
             err.metadata.insert("timeout_source".into(), json!(source));
+            if err.error_kind == Some("command_timeout") {
+                let secs = if timeout % 1000 == 0 {
+                    format!("{}s", timeout / 1000)
+                } else {
+                    format!("{:.1}s", timeout as f64 / 1000.0)
+                };
+                // Keep each instruction below the context pack's per-line clipping limit.
+                let guidance = if turn_capped {
+                    err.metadata.insert("turn_budget_capped".into(), json!(true));
+                    format!(" (capped by remaining turn wall-clock budget to {secs}).\nAvoid unbounded brute-force loops; if you already have a locally verified result, write the target deliverable file immediately and finish.")
+                } else {
+                    format!(" (limit {secs}).\nAvoid unbounded brute-force search loops; if you already have a locally verified result, write the target deliverable file first.\nIf a legitimate test suite needs more time, rerun with an explicit `timeout_sec` (e.g. `timeout_sec: 120`).")
+                };
+                err.message.push_str(&guidance);
+            }
             err
         })?;
     let combined = format!("{}{}", command_result.stdout, command_result.stderr)
@@ -4155,6 +4244,11 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let title = display_path(&ctx.session_root, Path::new(&command_result.cwd));
     let mut output = ToolOutput::new(title, output_text);
     output.metadata.insert("timeout_ms".into(), json!(timeout));
+    if turn_capped {
+        output
+            .metadata
+            .insert("turn_budget_capped".into(), json!(true));
+    }
     output
         .metadata
         .insert("timeout_source".into(), json!(source));

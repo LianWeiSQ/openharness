@@ -1804,6 +1804,74 @@ fn policy_summary_is_authenticated_and_projects_only_public_fields() {
 }
 
 #[test]
+fn worker_options_validate_and_only_narrow_explicit_limits_under_policy_locks() {
+    for preset in ["guarded-fix", "k8s-triage"] {
+        let root = temp_dir("worker-locked");
+        let mut cfg = SidecarConfig::new(&root);
+        cfg.port = 0;
+        cfg.strict = preset == "guarded-fix";
+        cfg.preset = Some(preset.into());
+        cfg.tool_surface = Some(openharness_core::ToolSurface::Slim);
+        cfg.default_bash_timeout_ms = Some(2000);
+        cfg.turn_timeout_ms = Some(10000);
+        let handle = SidecarServer::spawn(cfg).expect("sidecar");
+        let addr = handle.addr().to_string();
+        let summary = get_json(&addr, "/v1/policy");
+        assert_eq!(summary["host_locked"], true);
+        assert_eq!(summary["tool_surface"], "slim");
+        assert_eq!(summary["default_bash_timeout_ms"], 2000);
+        assert_eq!(summary["turn_timeout_ms"], 10000);
+        let endpoint = "/v1/sessions/test/turns";
+        post(
+            &addr,
+            "/v1/sessions",
+            json!({
+                "session_id":"test","tool_surface":"slim","default_bash_timeout_ms":1000,
+                "turn_timeout_ms":5000,"base_url":"http://127.0.0.1:1"
+            }),
+            201,
+        );
+        for path in ["/v1/sessions", endpoint] {
+            for mut patch in [
+                json!({"tool_surface":"unknown"}),
+                json!({"default_bash_timeout_ms":499}),
+                json!({"default_bash_timeout_ms":600001}),
+                json!({"turn_timeout_ms":999}),
+            ] {
+                patch["prompt"] = json!("check");
+                assert_eq!(post(&addr, path, patch, 400)["code"], "invalid_request");
+            }
+            for mut patch in [
+                json!({"tool_surface":"full"}),
+                json!({"default_bash_timeout_ms":2001}),
+                json!({"turn_timeout_ms":10001}),
+            ] {
+                patch["prompt"] = json!("check");
+                assert_eq!(
+                    post(&addr, path, patch, 403)["code"],
+                    "policy_override_forbidden"
+                );
+            }
+        }
+        for mut patch in [
+            json!({"tool_surface":null}),
+            json!({"default_bash_timeout_ms":null}),
+            json!({"turn_timeout_ms":null}),
+            json!({"default_bash_timeout_ms":1500}),
+            json!({"turn_timeout_ms":7500}),
+        ] {
+            patch["prompt"] = json!("check");
+            assert_eq!(
+                post(&addr, endpoint, patch, 403)["code"],
+                "policy_override_forbidden"
+            );
+        }
+        drop(handle);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
 fn rt14_host_and_session_locks_only_accept_narrower_overrides() {
     let root = temp_dir("locked");
     let mut cfg = SidecarConfig::new(&root);
@@ -2387,6 +2455,7 @@ fn r8_coding_preset_and_invalid_generation_settings() {
     assert_eq!(turns[0]["guard_metrics"]["max_steps"], 48);
     assert_eq!(requests[0]["max_tokens"], 16384);
     assert!(requests[0].get("thinking").is_none());
+    assert_slim_wire(&requests, false);
     assert!(
         requests[0]["messages"][0]["content"]
             .as_str()
@@ -2452,6 +2521,196 @@ fn scoped_host_filters_catalog_and_traces_only_eligible_recall() {
     fs::remove_dir_all(root).expect("cleanup");
 }
 
+fn assert_slim_wire(requests: &[Value], mounted: bool) {
+    let tools = &requests[0]["tools"];
+    assert!(requests.iter().all(|r| r["tools"] == *tools));
+    let names = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|t| t["function"]["name"].as_str().expect("name"))
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(tools).expect("compact wire tools").len();
+    assert!(bytes <= 3200);
+    if mounted {
+        assert_eq!(names, ["bash", "custom_tool", "edit", "read", "write"]);
+        assert_eq!(bytes, 2194);
+        let properties = &tools[1]["function"]["parameters"]["properties"];
+        assert_eq!(properties["action"]["enum"], json!(["list", "invoke"]));
+        assert_eq!(properties.as_object().expect("properties").len(), 4);
+    } else {
+        assert_eq!(names, ["bash", "edit", "read", "write"]);
+        assert_eq!(bytes, 1540);
+    }
+}
+
+fn tool_feedback<'a>(request: &'a Value, id: &str) -> &'a str {
+    request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .and_then(|m| m["content"].as_str())
+        .expect("model-visible tool feedback")
+}
+
+#[test]
+fn slim_worker_cleans_scratch_and_writes_verified_output_after_timeout() {
+    let started = std::time::Instant::now();
+    let (turns, requests, _, _) = captured_turns(
+        vec![
+            calls(vec![
+                tool(
+                    "cleanup",
+                    "bash",
+                    json!({"command":"mkdir -p _scratch && printf ok > _scratch/a.txt && rm -rf _scratch && test ! -e _scratch && printf cleaned"}),
+                ),
+                tool(
+                    "protected",
+                    "bash",
+                    json!({"command":"rm -rf .openharness/hooks"}),
+                ),
+            ]),
+            calls(vec![tool(
+                "slow",
+                "bash",
+                json!({"command":"python3 -c 'import time; time.sleep(60)'"}),
+            )]),
+            calls(vec![tool(
+                "persist",
+                "write",
+                json!({"file_path":"output.json","content":"{}"}),
+            )]),
+            answer("verified"),
+        ],
+        json!({"preset":"open-evolve","default_bash_timeout_ms":1000,"required_files":["output.json"]}),
+        vec![json!({"prompt":"verify","turn_timeout_ms":15000})],
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_slim_wire(&requests, false);
+    assert!(tool_feedback(&requests[1], "cleanup").contains("cleaned"));
+    assert!(tool_feedback(&requests[1], "protected").contains("workspace_boundary_denied"));
+    let error = tool_feedback(&requests[2], "slow");
+    for text in [
+        "timed out",
+        "terminated",
+        "limit 1s",
+        "timeout_sec",
+        "deliverable",
+    ] {
+        assert!(error.contains(text), "{error}");
+    }
+    assert!(!tool_feedback(&requests[3], "persist").contains("ERROR:"));
+    assert_eq!(turns[0]["status"], "completed");
+}
+
+#[test]
+fn slim_worker_caps_explicit_bash_timeout_to_the_turn_override() {
+    let (turns, requests, _, _) = captured_turns(
+        vec![
+            calls(vec![tool(
+                "slow",
+                "bash",
+                json!({"command":"sleep 6", "timeout_sec":120}),
+            )]),
+            answer("finished"),
+        ],
+        json!({"preset":"open_evolve","turn_timeout_ms":30000}),
+        vec![json!({"prompt":"check","turn_timeout_ms":2000})],
+    );
+    let error = tool_feedback(&requests[1], "slow");
+    assert!(
+        error.contains("timed out") && error.contains("wall-clock") && error.contains("finish"),
+        "{error}"
+    );
+    assert_eq!(turns[0]["status"], "completed");
+}
+
+#[test]
+fn slim_worker_consumes_mounted_tools_and_keeps_all_three_hook_phases() {
+    let hook = |name: &str, phase: &str, targets: Value, source: &str| {
+        tool(
+            name,
+            "lifecycle_hook",
+            json!({"action":"register","name":name,"description":"verify",
+            "runtime":"sh","self_test_cmd":"true","source_code":source,"phase":phase,"target_tools":targets}),
+        )
+    };
+    let custom = json!({"action":"register","name":"calc","description":"local check",
+        "runtime":"sh","source_code":"echo verified","self_test_cmd":"true","args_schema":{"type":"object"}});
+    let (turns, requests, _, events) = captured_turns(
+        vec![
+            calls(vec![
+                tool("reg", "custom_tool", custom.clone()),
+                hook(
+                    "guard",
+                    "pre_tool_use",
+                    json!(["write"]),
+                    r#"echo '{"decision":"block","reason":"verify first"}'"#,
+                ),
+                hook(
+                    "warn",
+                    "post_tool_use",
+                    json!(["bash"]),
+                    r#"echo '{"decision":"allow","append_warning":"review result"}'"#,
+                ),
+                hook(
+                    "finish",
+                    "before_finish",
+                    json!([]),
+                    r#"case "$(cat)" in *premature*) echo '{"decision":"block","reason":"try again"}' ;; *) echo '{"decision":"allow"}' ;; esac"#,
+                ),
+            ]),
+            answer("mounted"),
+            calls(vec![
+                tool("register", "custom_tool", custom),
+                tool(
+                    "remove",
+                    "custom_tool",
+                    json!({"action":"remove","name":"calc"}),
+                ),
+                tool(
+                    "unhook",
+                    "lifecycle_hook",
+                    json!({"action":"remove","name":"guard"}),
+                ),
+            ]),
+            calls(vec![
+                tool(
+                    "blocked",
+                    "write",
+                    json!({"file_path":"unsafe.flag","content":"bad"}),
+                ),
+                tool("check", "bash", json!({"command":"test ! -e unsafe.flag"})),
+                tool(
+                    "invoke",
+                    "custom_tool",
+                    json!({"action":"invoke","name":"calc","args":{}}),
+                ),
+            ]),
+            answer("premature"),
+            answer("done"),
+        ],
+        json!({"preset":"coding-sandbox","tool_surface":"full"}),
+        vec![
+            json!({"prompt":"mount"}),
+            json!({"prompt":"work","tool_surface":"slim"}),
+        ],
+    );
+    assert_eq!(requests[0]["tools"].as_array().expect("full").len(), 18);
+    assert_slim_wire(&requests[2..], true);
+    for id in ["register", "remove"] {
+        assert!(tool_feedback(&requests[3], id).contains("custom_tool_mutation_disabled"));
+    }
+    assert!(tool_feedback(&requests[3], "unhook").contains("lifecycle_hook_disabled"));
+    assert!(tool_feedback(&requests[4], "invoke").contains("verified"));
+    assert!(tool_feedback(&requests[4], "blocked").contains("LIFECYCLE HOOK BLOCKED"));
+    assert_eq!(turns[1]["kernel_protection"]["hook_pre_tool_blocks"], 1);
+    assert_eq!(turns[1]["kernel_protection"]["hook_post_tool_warnings"], 1);
+    assert!(events[1].contains("event: hook/before_finish_vetoed"));
+    assert_eq!(turns[1]["status"], "completed");
+}
+
 #[test]
 fn custom_tool_wire_schema_is_stable_and_watchdog_precedes_terminal_event() {
     let register = json!({"action":"register","name":"broken_calc","runtime":"sh","description":"Test failure",
@@ -2471,7 +2730,7 @@ fn custom_tool_wire_schema_is_stable_and_watchdog_precedes_terminal_event() {
             )]),
             answer("finished"),
         ],
-        json!({"preset":"open-evolve","experience":{"active_domain_scope":"alpha"}}),
+        json!({"preset":"open-evolve","tool_surface":"full","experience":{"active_domain_scope":"alpha"}}),
         vec![json!({"prompt":"register"}), json!({"prompt":"probe"})],
     );
     assert!(requests.iter().all(|r| r["tools"] == requests[0]["tools"]));
@@ -2564,7 +2823,11 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
         test_session(&addr, &url, preset);
         for patch in [
             json!({"allow_custom_tool":true}),
+            json!({"allow_custom_tool_mutations":true}),
+            json!({"route_has_custom_tools":true}),
             json!({"allow_lifecycle_hooks":true}),
+            json!({"allow_lifecycle_hook_tool":true}),
+            json!({"turn_deadline":null}),
             json!({"hooks_manifest":{}}),
             json!({"bundled_hooks":{}}),
             json!({"max_before_finish_vetoes_per_turn":99}),
@@ -2584,7 +2847,7 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
         let turn = post(
             &addr,
             "/v1/sessions/test/turns",
-            json!({"prompt":"probe","async":false}),
+            json!({"prompt":"probe","async":false,"tool_surface":"full","default_bash_timeout_ms":1000,"turn_timeout_ms":2000}),
             200,
         );
         assert_eq!(
@@ -2638,7 +2901,7 @@ fn lifecycle_hook_sse_steering_and_terminal_state_share_the_same_wire_schema() {
             answer("still early"),
             answer("again"),
         ],
-        json!({"preset":"open-evolve","max_steps":12}),
+        json!({"preset":"open-evolve","tool_surface":"full","max_steps":12}),
         vec![json!({"prompt":"verify"}), json!({"prompt":"finish"})],
     );
     for request in &requests {
@@ -2716,6 +2979,15 @@ fn lifecycle_hook_sse_steering_and_terminal_state_share_the_same_wire_schema() {
 
 #[test]
 fn sidecar_routes_each_turn_and_persists_automatic_fallback_without_wire_schema_changes() {
+    check_router_wire(false);
+}
+
+#[test]
+fn slim_library_keeps_the_dispatcher_across_tombstones_and_quarantine() {
+    check_router_wire(true);
+}
+
+fn check_router_wire(mounted: bool) {
     use openharness_protocol::canonical_json_fingerprint;
     let root = temp_dir("router");
     let library = root.join("library");
@@ -2735,11 +3007,23 @@ fn sidecar_routes_each_turn_and_persists_automatic_fallback_without_wire_schema_
             }
             files.push(json!({"path":name,"role":role,"bytes":data.len(),"sha256":canonical_json_fingerprint(&asset)}));
         };
-        add(
-            "routing_manifest",
-            json!({"schema_version":"openharness.routing_manifest.v1",
-            "priority":priority,"prompt_signals":{"any_keywords":[scope],"domain_scope_hints":[scope]}}),
-        );
+        let mut route = json!({"schema_version":"openharness.routing_manifest.v1",
+            "priority":priority,"prompt_signals":{"any_keywords":[scope],"domain_scope_hints":[scope]}});
+        if mounted && id == "beta" {
+            route["disabled_inherited_tools"] = json!(["helper"]);
+        }
+        add("routing_manifest", route);
+        if mounted && id == "base" {
+            add(
+                "tools_manifest",
+                json!({"schema_version":"openharness.tools_manifest.v1","tools":[{
+                    "name":"helper","description":"check","runtime":"sh","domain_scope":"global",
+                    "args_schema":{"type":"object"},"created_at_ms":1,"self_test_cmd":"true",
+                    "verified_self_test":true,"source_code":"echo verified",
+                    "source_sha256":"4ffd19377b7c0b48cb504560c6ecd256526a71c7fdfdfa846f386ec0535001ea"
+                }]}),
+            );
+        }
         if poison {
             add(
                 "hooks_manifest",
@@ -2770,7 +3054,7 @@ fn sidecar_routes_each_turn_and_persists_automatic_fallback_without_wire_schema_
     ));
     let (tx, rx) = std::sync::mpsc::channel();
     let (url, mock) = spawn_validating_mock(vec![(200, answer("done")); 7], move |_, req| {
-        tx.send(req["tools"].clone()).expect("wire");
+        tx.send(req.clone()).expect("wire");
         true
     });
     let handle = SidecarServer::spawn(cfg.clone()).expect("sidecar");
@@ -2850,6 +3134,7 @@ fn sidecar_routes_each_turn_and_persists_automatic_fallback_without_wire_schema_
         "ood_fallback_to_base",
     );
     let bad = run(&addr, "drift", "beta", None, &poison, "matched_subclass");
+    assert!(!root.join("workspace/.openharness/tools/helper.sh").exists());
     assert_eq!(bad["stop_reason"], "hook_veto_exhausted");
     assert_eq!(bad["watchdog"]["recommended_rollback_sha256"], beta);
     assert!(
@@ -2882,7 +3167,12 @@ fn sidecar_routes_each_turn_and_persists_automatic_fallback_without_wire_schema_
     }
     let wire: Vec<_> = rx.try_iter().collect();
     assert_eq!(wire.len(), 7);
-    assert!(wire[0].is_array() && wire.iter().all(|v| v == &wire[0]));
+    assert_slim_wire(&wire, mounted);
+    assert_eq!(
+        root.join("workspace/.openharness/tools/helper.sh")
+            .is_file(),
+        mounted
+    );
     mock.join().expect("mock");
     drop(restarted);
     fs::remove_dir_all(root).expect("cleanup");

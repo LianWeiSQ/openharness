@@ -26,6 +26,16 @@ pub struct ScenarioPreset {
     pub check_git_hygiene: bool,
 }
 
+const OPEN_EVOLVE_SYSTEM_PROMPT: &str = "\
+Explore the workspace and verify assumptions with local evidence. Prefer focused changes and run relevant local checks. Keep credentials private and never push to a remote.
+
+For one-off calculations or probes, prefer inline stdin/heredocs (such as `python3 - <<'PY'`) instead of creating temporary files; if a scratch file or subdirectory is needed, keep it under a relative path inside the workspace (never `/tmp`) and remove it before finishing. Use `timeout_sec` when a bash command legitimately needs longer than the 30s default. Once local verification confirms a valid solution, write the target deliverable file immediately before doing optional follow-up analysis. Only run `git status --short` and `git diff --stat` when the workspace is a Git repository (`.git` exists); otherwise verify the target deliverable files directly. Preserve the user's work, restore only changes you introduced, and report verification results concisely.";
+
+const CODING_SANDBOX_SYSTEM_PROMPT: &str = "\
+Work inside the isolated coding workspace. Gather context with parallel read-only calls where possible. Make small, focused incremental edits, one function or hunk at a time. Use `timeout_sec` for bash commands that legitimately need longer than the 30s default. Verify the fix with focused tests such as `pytest -k 'pattern'`.
+
+For reproduction or debug scripts, prefer `python3 -c` or a heredoc (`python3 - <<'PY'`) instead of writing to `/tmp`; if you create a scratch file inside a relative workspace subdirectory, remove it before finishing. Once local checks confirm a valid fix or deliverable, persist it immediately before any optional follow-up search. Unless asked to add or change tests, restore your own temporary changes to test files. Preserve pre-existing user changes. Before answering, check `git status --short` and `git diff --stat` when `.git` exists; otherwise inspect the target deliverable files directly. Leave only the requested changes and report what you verified.";
+
 pub static PRESETS: LazyLock<Vec<ScenarioPreset>> = LazyLock::new(|| {
     fn parse(source: &str, prompt: Option<&str>) -> ScenarioPreset {
         let mut p: ScenarioPreset = toml::from_str(source).expect("embedded preset");
@@ -35,9 +45,7 @@ pub static PRESETS: LazyLock<Vec<ScenarioPreset>> = LazyLock::new(|| {
     vec![
         parse(
             include_str!("../../../bundles/open-evolve/preset.toml"),
-            Some(include_str!(
-                "../../../bundles/open-evolve/system_prompt.txt"
-            )),
+            Some(OPEN_EVOLVE_SYSTEM_PROMPT),
         ),
         parse(
             include_str!("../../../bundles/repo-doctor/preset.toml"),
@@ -65,9 +73,7 @@ pub static PRESETS: LazyLock<Vec<ScenarioPreset>> = LazyLock::new(|| {
         ),
         parse(
             include_str!("../../../bundles/coding-sandbox/preset.toml"),
-            Some(include_str!(
-                "../../../bundles/coding-sandbox/system_prompt.txt"
-            )),
+            Some(CODING_SANDBOX_SYSTEM_PROMPT),
         ),
     ]
 });
@@ -76,12 +82,16 @@ pub fn builtin_presets() -> &'static [ScenarioPreset] {
     PRESETS.as_slice()
 }
 
-pub fn scenario_preset(name: &str) -> Result<&'static ScenarioPreset, String> {
-    let name = match name {
+pub(crate) fn canonical_preset_name(name: &str) -> &str {
+    match name {
         "open_evolve" | "default" => "open-evolve",
         "coding_sandbox" | "swe-bench" | "swe_bench" => "coding-sandbox",
         _ => name,
-    };
+    }
+}
+
+pub fn scenario_preset(name: &str) -> Result<&'static ScenarioPreset, String> {
+    let name = canonical_preset_name(name);
     PRESETS
         .iter()
         .find(|p| p.name == name)
@@ -180,6 +190,45 @@ impl TurnConfig {
             }
         }
         manager
+    }
+}
+
+#[test]
+fn tool_surface_follows_worker_presets_unless_explicitly_overridden() {
+    use crate::ToolSurface::{Full, Slim};
+    let mut turn = TurnConfig::new(".", "session", "turn", "work");
+    assert_eq!(turn.effective_tool_surface(), Full);
+    for name in [
+        "open-evolve",
+        "open_evolve",
+        "default",
+        "coding-sandbox",
+        "coding_sandbox",
+        "swe-bench",
+        "swe_bench",
+    ] {
+        turn.apply_preset(name).expect("worker");
+        assert_eq!(turn.effective_tool_surface(), Slim);
+        assert!(
+            turn.system_prompt
+                .as_deref()
+                .expect("prompt")
+                .contains("timeout_sec")
+        );
+    }
+    turn.tool_surface = Some(Full);
+    assert_eq!(turn.effective_tool_surface(), Full);
+    turn.tool_surface = None;
+    for name in [
+        "repo-doctor",
+        "guarded-fix",
+        "log-triage",
+        "k8s-triage",
+        "gpu-doctor",
+        "airgap-diag",
+    ] {
+        turn.apply_preset(name).expect("preset");
+        assert_eq!(turn.effective_tool_surface(), Full);
     }
 }
 

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use openharness_core::{
-    ExperienceConfig, FallbackModel, HttpModelDriver, TaskComplexity, TurnConfig, apply_endpoint,
-    parse_ruleset, scenario_preset,
+    ExperienceConfig, FallbackModel, HttpModelDriver, TaskComplexity, ToolSurface, TurnConfig,
+    apply_endpoint, parse_ruleset, scenario_preset,
 };
 use openharness_protocol::{PermissionAction, PermissionManager, permission_rule};
 use openharness_provider::normalize_thinking_option;
@@ -26,6 +26,9 @@ struct Rule {
 struct Options {
     domain_scope_hint: Option<String>,
     preset: Option<String>,
+    tool_surface: Option<ToolSurface>,
+    default_bash_timeout_ms: Option<u64>,
+    turn_timeout_ms: Option<u64>,
     command_policy_profile: Option<String>,
     allowed_namespaces: Option<Vec<String>>,
     trace_id: Option<String>,
@@ -132,6 +135,10 @@ impl Options {
             };
         }
         let options: Self = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+        openharness_tools::validate_timeouts(
+            options.default_bash_timeout_ms,
+            options.turn_timeout_ms,
+        )?;
         if options
             .domain_scope_hint
             .as_deref()
@@ -222,9 +229,13 @@ fn policy_layer(
     if [
         "bundled_tools",
         "allow_custom_tool",
+        "allow_custom_tool_mutations",
+        "route_has_custom_tools",
         "tools_manifest",
         "bundled_hooks",
         "allow_lifecycle_hooks",
+        "allow_lifecycle_hook_tool",
+        "turn_deadline",
         "hooks_manifest",
         "max_before_finish_vetoes_per_turn",
         "bundle",
@@ -323,7 +334,40 @@ fn policy_layer(
     Ok(active)
 }
 
-fn check_host(config: &SidecarConfig, options: &Options) -> Result<(), OptionsError> {
+fn check_host(
+    config: &SidecarConfig,
+    options: &Options,
+    command_policy_active: bool,
+    inherited: &BTreeMap<String, Value>,
+) -> Result<(), OptionsError> {
+    // With a policy lock, explicit limits may only narrow at each layer.
+    // Preset defaults remain overridable, including Full for verified libraries.
+    if config.strict || command_policy_active || config.bundle_library.is_some() {
+        let widened = |key: &str, host: Option<u64>, requested: Option<u64>| {
+            requested.zip(host).is_some_and(|(ms, limit)| ms > limit)
+                || inherited
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|limit| requested.is_none_or(|ms| ms > limit))
+        };
+        if (config.tool_surface == Some(ToolSurface::Slim)
+            && options.tool_surface == Some(ToolSurface::Full))
+            || (inherited.get("tool_surface").is_some_and(|s| s == "slim")
+                && options.tool_surface != Some(ToolSurface::Slim))
+            || widened(
+                "default_bash_timeout_ms",
+                config.default_bash_timeout_ms,
+                options.default_bash_timeout_ms,
+            )
+            || widened(
+                "turn_timeout_ms",
+                config.turn_timeout_ms,
+                options.turn_timeout_ms,
+            )
+        {
+            return Err(OptionsError::PolicyOverride);
+        }
+    }
     if config.bundle_library.is_some()
         && (options.permission_rules.is_some()
             || options
@@ -384,9 +428,10 @@ pub(super) fn session_defaults(
     config: &SidecarConfig,
     body: &Value,
 ) -> Result<BTreeMap<String, Value>, OptionsError> {
-    policy_layer(config.command_policy.clone(), body)?;
-    let options = Options::parse(body, &BTreeMap::new())?;
-    check_host(config, &options)?;
+    let policy = policy_layer(config.command_policy.clone(), body)?;
+    let inherited = BTreeMap::new();
+    let options = Options::parse(body, &inherited)?;
+    check_host(config, &options, policy.is_some(), &inherited)?;
     let redactor = openharness_tools::SecretRedactor::new();
     let mut metadata: BTreeMap<String, Value> =
         serde_json::from_value(redactor.redact_value(&json!(options)).0)
@@ -413,8 +458,13 @@ pub(super) fn prepare_turn(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| OptionsError::Invalid("missing required field `prompt`".into()))?;
     let options = Options::parse(body, &session.metadata)?;
-    check_host(config, &options)?;
+    check_host(config, &options, policy.is_some(), &session.metadata)?;
     let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
+    turn.tool_surface = options.tool_surface.or(config.tool_surface);
+    turn.default_bash_timeout_ms = options
+        .default_bash_timeout_ms
+        .or(config.default_bash_timeout_ms);
+    turn.turn_timeout_ms = options.turn_timeout_ms.or(config.turn_timeout_ms);
     turn.experience.clone_from(&config.experience);
     turn.trace_id = options.trace_id;
     turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();

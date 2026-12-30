@@ -115,6 +115,9 @@ Options:\n  \
   --port <port>           Bind port (default: 8787)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
+  --tool-surface <slim|full>    Override the preset's model tool list\n  \
+  --default-bash-timeout-ms <ms>  Default bash timeout (500..=600000, default 30000)\n  \
+  --turn-timeout-ms <ms>  Cap bash calls by remaining turn time (minimum 1000)\n  \
   --strict                Default to guarded-fix approval mode\n  \
   --preset <name>         open-evolve (default) | repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
   --context-budget <n>    Input token budget\n  \
@@ -142,6 +145,9 @@ fn run_help() -> String {
 Options:\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
   --session-root <dir>    Durable session ledger directory\n  \
+  --tool-surface <slim|full>    Override the preset's model tool list\n  \
+  --default-bash-timeout-ms <ms>  Default bash timeout (500..=600000, default 30000)\n  \
+  --turn-timeout-ms <ms>  Cap bash calls by remaining turn time (minimum 1000)\n  \
   --strict                Default to guarded-fix approval mode\n  \
   --preset <name>         open-evolve (default) | repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
   --context-budget <n>    Input token budget\n  \
@@ -183,6 +189,9 @@ fn doctor_help() -> String {
 Options:\n  \
   --format <text|json>    Output format (default: text)\n  \
   --workspace <dir>       Workspace root directory (default: current directory)\n  \
+  --tool-surface <slim|full>    Override the preset's model tool list\n  \
+  --default-bash-timeout-ms <ms>  Default bash timeout (500..=600000, default 30000)\n  \
+  --turn-timeout-ms <ms>  Cap bash calls by remaining turn time (minimum 1000)\n  \
   --strict                Default to guarded-fix approval mode\n  \
   --preset <name>         Inspect a specific scenario preset\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
@@ -220,6 +229,9 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.domain_scope_hint = flag_value(args, "--domain-scope-hint");
     cfg.runtime_policy = settings.cluster.runtime_policy;
     cfg.strict = settings.cluster.strict;
+    cfg.tool_surface = settings.cluster.tool_surface;
+    cfg.default_bash_timeout_ms = settings.cluster.default_bash_timeout_ms;
+    cfg.turn_timeout_ms = settings.cluster.turn_timeout_ms;
     if cfg.strict {
         cfg.permission_ruleset = openharness_protocol::PermissionRuleset::PlanOnly;
     }
@@ -363,6 +375,9 @@ fn cmd_run(args: &[String]) -> CliOutput {
         return CliOutput::err(2, format!("{e}\n"));
     }
     turn_cfg.strict = settings.cluster.strict;
+    turn_cfg.tool_surface = settings.cluster.tool_surface;
+    turn_cfg.default_bash_timeout_ms = settings.cluster.default_bash_timeout_ms;
+    turn_cfg.turn_timeout_ms = settings.cluster.turn_timeout_ms;
     turn_cfg.parent_sha256 = settings
         .cluster
         .manifest
@@ -615,7 +630,7 @@ fn cmd_doctor(args: &[String]) -> CliOutput {
 workspace: {}\n\
 telemetry: configured={} langfuse_host={}\n\
 provider: {} (model={}, wire_api={}, api_key_configured={})\n\
-tools: {} built-in ({})\n\
+tools: {} built-in ({}), tool_surface={}\n\
 mcp: configured={} valid={} servers={}\n\
 guard: default_complexity={} engineering_steps={} warn_threshold={} repeat_threshold={} inspection_threshold={}\n\
 context_pack: fold_max_bytes={} fold_max_lines={}\n",
@@ -637,6 +652,7 @@ context_pack: fold_max_bytes={} fold_max_lines={}\n",
                     .collect::<Vec<_>>()
                     .join(", "))
                 .unwrap_or_default(),
+            payload["tool_surface"].as_str().unwrap_or_default(),
             mcp["configured"].as_bool().unwrap_or(false),
             mcp["valid"].as_bool().unwrap_or(true),
             mcp["server_count"].as_u64().unwrap_or(0),
@@ -800,6 +816,10 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
         ("init" | "run" | "serve" | "doctor" | "session", "--workspace")
         | ("init" | "run" | "serve" | "doctor", "--preset")
+        | (
+            "run" | "serve" | "doctor",
+            "--tool-surface" | "--default-bash-timeout-ms" | "--turn-timeout-ms",
+        )
         | ("run" | "serve" | "doctor", "--bundle" | "--bundle-library" | "--domain-scope-hint")
         | ("init", "--namespace")
         | ("session" | "run" | "serve", "--session-root")
@@ -898,6 +918,16 @@ fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
             .filter(|v| !v.trim().is_empty() && (inline.is_some() || !v.starts_with('-')))
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag {
+            "--tool-surface" if openharness_core::ToolSurface::parse(value).is_none() => {
+                return Err("invalid --tool-surface (expected slim or full)".into());
+            }
+            "--default-bash-timeout-ms" | "--turn-timeout-ms" => {
+                let ms = value.parse().map_err(|_| format!("invalid {flag}"))?;
+                openharness_tools::validate_timeouts(
+                    (flag == "--default-bash-timeout-ms").then_some(ms),
+                    (flag == "--turn-timeout-ms").then_some(ms),
+                )?;
+            }
             "--domain-scope-hint" if !openharness_protocol::valid_domain_scope(value) => {
                 return Err("invalid --domain-scope-hint".into());
             }

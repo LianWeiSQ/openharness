@@ -494,7 +494,7 @@ fn register(
 }
 
 pub(super) fn execute(mut input: Value, ctx: &ToolContext) -> ToolExecResult<ToolOutput> {
-    if !enabled(ctx) {
+    if !enabled(ctx) || !ctx.allow_lifecycle_hook_tool {
         return Err(ToolExecError::policy("lifecycle_hook_disabled"));
     }
     let ws = Workspace::lock(&ctx.session_root).map_err(io_error)?;

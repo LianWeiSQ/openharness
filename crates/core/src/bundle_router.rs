@@ -1,7 +1,8 @@
 //! Immutable verified bundle trees, bounded routing signals and session-local quarantine.
 use crate::{
     BUNDLE_MANIFEST_SCHEMA_VERSION, BundleError, BundleRuntimePolicy, ExperienceBank,
-    ExperienceConfig, PermissionRuleset, VerifiedAssetBundle, parse_ruleset, scenario_preset,
+    ExperienceConfig, PermissionRuleset, ToolSurface, VerifiedAssetBundle, parse_ruleset,
+    scenario_preset,
 };
 use openharness_protocol::{
     BundleRouteReason, BundleRouteTrace, canonical_json_fingerprint, domain_scope_allows,
@@ -1098,16 +1099,36 @@ impl BundleLibrary {
         let host = turn.command_policy.clone();
         b.check_tools_policy(turn.strict || host.as_ref().is_some_and(|p| p.strict_disable_shell))
             .map_err(|e| e.to_string())?;
-        // Intersect schemas across the tree. Per-route execution still goes
-        // through its own command policy, permissions and workspace dispatcher.
+        // Keep the dispatcher schema stable even on leaves that tombstone every tool.
+        turn.route_has_custom_tools = self.bundles.values().any(|bundle| {
+            bundle
+                .tools_manifest
+                .as_ref()
+                .is_some_and(|m| !m.tools.is_empty())
+        });
+        // Intersect schemas across the tree. A mixed library (e.g. open-evolve
+        // with a repo-doctor child) also needs a common default projection.
+        let can_apply = |bundle: &EffectiveBundle, required: &PermissionRuleset| {
+            rank(required) >= rank(&turn.permission_ruleset)
+                && (host.is_none() || bundle.command_policy.is_some())
+        };
         for bundle in self.bundles.values() {
             let policy = bundle.command_policy.as_ref().or(host.as_ref());
             let disabled = &mut turn.route_disabled_schemas;
-            let scoped = bundle
+            let required = bundle
                 .preset
                 .as_deref()
                 .and_then(|name| scenario_preset(name).ok())
-                .is_some_and(|p| p.permission_ruleset != "full");
+                .and_then(|p| parse_ruleset(&p.permission_ruleset));
+            let preset = if required.as_ref().is_some_and(|r| can_apply(bundle, r)) {
+                bundle.preset.as_deref()
+            } else {
+                turn.preset.as_deref()
+            };
+            if ToolSurface::for_preset(preset) == ToolSurface::Slim {
+                turn.tool_surface.get_or_insert(ToolSurface::Slim);
+            }
+            let scoped = required.is_some_and(|r| r != PermissionRuleset::Full);
             if policy.is_some() || scoped {
                 disabled.extend([CUSTOM_TOOL_ID.to_owned(), LIFECYCLE_HOOK_TOOL_ID.to_owned()]);
             }
@@ -1132,10 +1153,7 @@ impl BundleLibrary {
         if let Some(name) = &b.preset {
             let required = parse_ruleset(&scenario_preset(name)?.permission_ruleset)
                 .expect("validated preset");
-            if rank(&required) >= rank(&turn.permission_ruleset)
-                && (host.is_none() || b.command_policy.is_some())
-                && turn.preset.as_ref() != Some(name)
-            {
+            if can_apply(b, &required) && turn.preset.as_ref() != Some(name) {
                 turn.system_prompt = None;
                 turn.apply_preset(name)?;
             }

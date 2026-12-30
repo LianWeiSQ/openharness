@@ -45,6 +45,9 @@ fn doctor_json_reports_version_tools_mcp_and_guard_defaults_without_secrets() {
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["binary"], "openharness");
     assert_eq!(payload["preset"], "open-evolve");
+    assert_eq!(payload["tool_surface"], "slim");
+    assert_eq!(payload["default_bash_timeout_ms"], 30000);
+    assert!(payload["turn_timeout_ms"].is_null());
     assert_eq!(payload["guard_defaults"]["max_steps"], 48);
     assert_eq!(payload["permission_ruleset"], "full");
     assert_eq!(
@@ -63,6 +66,65 @@ fn doctor_json_reports_version_tools_mcp_and_guard_defaults_without_secrets() {
     // Must never echo any API key value
     assert!(!out.stdout.contains("sk-"));
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn worker_flags_override_workspace_defaults_and_validate_before_launch() {
+    let root = temp_dir("worker-options");
+    let path = root.to_str().expect("path");
+    let config = root.join(".openharness.toml");
+    fs::write(
+        &config,
+        "tool_surface='full'\ndefault_bash_timeout_ms=1234\nturn_timeout_ms=2000\n",
+    )
+    .expect("settings");
+    let inspect = |extra: &[&str]| {
+        let mut args = strings(&["doctor", "--workspace", path, "--format", "json"]);
+        args.extend(strings(extra));
+        let out = run_cli(&args);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        serde_json::from_str::<Value>(&out.stdout).expect("doctor")
+    };
+    let defaults = inspect(&[]);
+    assert_eq!(defaults["tool_surface"], "full");
+    assert_eq!(defaults["default_bash_timeout_ms"], 1234);
+    assert_eq!(defaults["turn_timeout_ms"], 2000);
+    let explicit = inspect(&[
+        "--tool-surface=slim",
+        "--default-bash-timeout-ms",
+        "500",
+        "--turn-timeout-ms=1000",
+    ]);
+    assert_eq!(explicit["tool_surface"], "slim");
+    assert_eq!(explicit["default_bash_timeout_ms"], 500);
+    assert_eq!(explicit["turn_timeout_ms"], 1000);
+    assert_eq!(
+        explicit["tools"]["builtin_count"],
+        defaults["tools"]["builtin_count"]
+    );
+    for command in ["doctor", "run", "serve"] {
+        for flag in [
+            "--tool-surface=lite",
+            "--default-bash-timeout-ms=499",
+            "--default-bash-timeout-ms=600001",
+            "--turn-timeout-ms=999",
+        ] {
+            let out = run_cli(&strings(&[command, "--workspace", path, flag, "--help"]));
+            assert_eq!(out.exit_code, 2, "{command} {flag}");
+        }
+    }
+    for text in [
+        "tool_surface='other'",
+        "turn_timeout_ms=0",
+        "default_bash_timeout_ms=601000",
+    ] {
+        fs::write(&config, text).expect("settings");
+        assert_eq!(
+            run_cli(&strings(&["doctor", "--workspace", path])).exit_code,
+            2
+        );
+    }
+    fs::remove_dir_all(root).expect("cleanup");
 }
 
 #[test]

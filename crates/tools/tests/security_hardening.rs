@@ -1085,6 +1085,7 @@ fn bash_timeout_terminates_hung_subprocess_promptly_with_diagnostics() -> Result
     assert_eq!(result.metadata["error_kind"], json!("command_timeout"));
     assert_eq!(result.metadata["timed_out"], json!(true));
     assert_eq!(result.metadata["timeout_ms"], json!(150));
+    assert!(error.contains("timeout_sec") && error.contains("deliverable"));
 
     let pid = result.metadata["pid"]
         .as_u64()
@@ -1232,7 +1233,7 @@ fn r7_bash_timeout_units_and_legacy_compatibility() -> Result<(), Box<dyn Error>
         (json!({"timeout_ms":500}), 500, "timeout_ms"),
         (json!({"timeout":601}), 601, "timeout_ms"),
         (json!({"timeout_sec":601}), 600000, "timeout_sec"),
-        (json!({}), 120000, "default"),
+        (json!({}), 30000, "default"),
     ] {
         args["command"] = json!("printf ok");
         let result = toolkit.execute("bash", args, "units", &mut ctx);
@@ -1261,6 +1262,132 @@ fn r7_bash_timeout_units_and_legacy_compatibility() -> Result<(), Box<dyn Error>
         assert!(bad.error.is_some());
     }
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_timeout_honors_explicit_units_and_reserves_turn_closeout_time() -> Result<(), Box<dyn Error>>
+{
+    let root = unique_temp_dir("oh-turn-timeout")?;
+    let toolkit = Toolkit::with_builtins();
+    let mut ctx = ToolContext::new(&root);
+    ctx.default_bash_timeout_ms = 1000;
+    ctx.bare_timeout_policy = openharness_tools::BareTimeoutPolicy::AutoSecondsWhenSmall;
+    for (mut args, expected) in [
+        (json!({}), 1000),
+        (json!({"timeout":120}), 120000),
+        (json!({"timeout_sec":120}), 120000),
+        (json!({"timeout_ms":1500}), 1500),
+    ] {
+        args["command"] = json!("printf ok");
+        let result = toolkit.execute("bash", args, "override", &mut ctx);
+        assert_eq!(result.metadata["timeout_ms"], expected);
+    }
+    ctx.turn_timeout_ms = Some(180_000);
+    ctx.turn_deadline = Some(Instant::now() + Duration::from_secs(25));
+    let capped = toolkit.execute(
+        "bash",
+        json!({"command":"true","timeout_sec":120}),
+        "long",
+        &mut ctx,
+    );
+    assert!((9_000..=10_000).contains(&capped.metadata["timeout_ms"].as_u64().expect("cap")));
+    assert_eq!(capped.metadata["timeout_source"], "turn_budget_capped");
+    ctx.turn_timeout_ms = Some(1000);
+    ctx.turn_deadline = Some(Instant::now() + Duration::from_secs(1));
+    let capped = toolkit.execute("bash", json!({"command":"sleep 30"}), "short", &mut ctx);
+    let error = capped.error.expect("timeout");
+    assert!(
+        error.contains("timed out")
+            && error.contains("terminated")
+            && error.contains("wall-clock")
+            && error.contains("finish"),
+        "{error}"
+    );
+    assert_eq!(capped.metadata["turn_budget_capped"], true);
+    assert_eq!(capped.metadata["error_kind"], "command_timeout");
+    assert!((500..=750).contains(&capped.metadata["timeout_ms"].as_u64().expect("cap")));
+    ctx.turn_deadline = Some(Instant::now());
+    let expired = toolkit.execute(
+        "bash",
+        json!({"command":"touch spawned"}),
+        "expired",
+        &mut ctx,
+    );
+    assert!(expired.error.expect("expired").contains("before launch"));
+    assert_eq!(expired.metadata["timed_out"], true);
+    assert_eq!(expired.metadata["turn_budget_capped"], true);
+    assert_eq!(expired.metadata["timeout_ms"], 0);
+    assert!(!root.join("spawned").exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_deletion_is_independent_of_missing_tmpdir() -> Result<(), Box<dyn Error>> {
+    // Isolate TMPDIR from other tests and put protected names above the workspace.
+    let probe = "OPENHARNESS_TEST_DELETE_ROOT";
+    let Some(root) = std::env::var_os(probe).map(PathBuf::from) else {
+        let base = unique_temp_dir("oh-delete")?;
+        let root = base.join(".git/.openharness/ws");
+        fs::create_dir_all(&root)?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "workspace_deletion_is_independent_of_missing_tmpdir",
+            ])
+            .env(probe, &root)
+            .env("TMPDIR", base.join("missing"))
+            .status()?;
+        fs::remove_dir_all(base)?;
+        assert!(status.success());
+        return Ok(());
+    };
+    assert!(!std::env::temp_dir().exists());
+    fs::create_dir_all(root.join(".openharness/hooks"))?;
+    fs::write(root.join(".openharness/hooks/guard.sh"), "guard")?;
+    std::os::unix::fs::symlink(".openharness", root.join("hidden"))?;
+    std::os::unix::fs::symlink("../outside", root.join("escape"))?;
+    std::os::unix::fs::symlink("..", root.join("external"))?;
+    let toolkit = Toolkit::with_builtins();
+    let mut ctx = ToolContext::new(&root);
+    ctx.allow_workspace_delete = true;
+    let mut run =
+        |command: &str| toolkit.execute("bash", json!({"command":command}), "delete", &mut ctx);
+    let ok =
+        run("mkdir -p _scratch sub/tmp && printf ok > _scratch/a.txt && rm -rf _scratch ./sub/tmp");
+    assert_eq!(ok.metadata["returncode"], 0, "{ok:?}");
+    assert!(!root.join("_scratch").exists() && !root.join("sub/tmp").exists());
+    for cmd in [
+        "rm -rf .openharness",
+        "rm -rf .openharness/hooks",
+        "unlink .openharness/hooks/guard.sh",
+        "rm -rf hidden",
+        "rm -rf hidden/hooks",
+        "rm -rf escape",
+        "rm -rf external",
+        "rm -rf .git",
+        "rm -rf sub/../sub",
+        "rm -rf $TMPDIR/x",
+    ] {
+        assert_eq!(
+            run(cmd).metadata["error_kind"],
+            "workspace_boundary_denied",
+            "{cmd}"
+        );
+    }
+    let absolute = format!("rm -rf '{}'", root.join("sub").display());
+    assert_eq!(
+        run(&absolute).metadata["error_kind"],
+        "workspace_boundary_denied"
+    );
+    assert_eq!(
+        run("rm -rf .env").metadata["error_kind"],
+        "sensitive_file_denied"
+    );
+    assert!(root.join(".openharness/hooks/guard.sh").exists());
     Ok(())
 }
 
@@ -1399,6 +1526,33 @@ fn custom(root: &Path, input: serde_json::Value) -> openharness_protocol::ToolRe
     let mut ctx = ToolContext::new(root);
     ctx.allow_custom_tool = true;
     Toolkit::with_builtins().execute("custom_tool", input, "call", &mut ctx)
+}
+
+#[test]
+#[cfg(unix)]
+fn slim_discovery_requires_a_valid_regular_workspace_manifest() -> Result<(), Box<dyn Error>> {
+    use openharness_tools::workspace_has_custom_tools;
+    use std::os::unix::fs::symlink;
+    let root = unique_temp_dir("oh-discovery")?;
+    assert!(!workspace_has_custom_tools(&root));
+    assert_eq!(fs::read_dir(&root)?.count(), 0);
+    assert!(custom(&root, registration()).error.is_none());
+    assert!(workspace_has_custom_tools(&root));
+    let dir = root.join(".openharness/tools");
+    let path = dir.join("manifest.json");
+    let original = root.join("original.json");
+    fs::rename(&path, &original)?;
+    symlink(&original, &path)?;
+    assert!(!workspace_has_custom_tools(&root));
+    fs::remove_file(&path)?;
+    fs::write(&path, "broken")?;
+    assert!(!workspace_has_custom_tools(&root));
+    fs::rename(&original, &path)?;
+    fs::rename(&dir, root.join("elsewhere"))?;
+    symlink(root.join("elsewhere"), &dir)?;
+    assert!(!workspace_has_custom_tools(&root));
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
