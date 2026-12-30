@@ -480,7 +480,7 @@ class OpenHarnessClient:
         return list(resp.get("sessions", []))
 
     def get_session(self, session_id: str) -> dict[str, Any]:
-        """Fetches full session ledger state, artifacts, and executions."""
+        """Fetch the ledger, artifacts, executions, lineage and latest_watchdog."""
         sid = urllib.parse.quote(session_id, safe="")
         return self._request_json("GET", f"/v1/sessions/{sid}")
 
@@ -537,7 +537,7 @@ class OpenHarnessClient:
         return self._request_json("POST", f"/v1/sessions/{sid}/turns", payload=body)
 
     def get_turn(self, turn_id: str) -> dict[str, Any]:
-        """Returns the current `TurnStateSnapshot` (`GET /v1/turns/{turn_id}`)."""
+        """Return the turn snapshot including kernel_protection and watchdog."""
         tid = urllib.parse.quote(turn_id, safe="")
         return self._request_json("GET", f"/v1/turns/{tid}")
 

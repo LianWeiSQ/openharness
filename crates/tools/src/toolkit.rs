@@ -3,6 +3,8 @@
 pub mod boundary;
 mod command_boundary;
 pub mod command_policy;
+pub mod custom_tool;
+pub use custom_tool::*;
 pub mod log_window;
 pub mod mcp;
 pub mod redaction;
@@ -14,7 +16,7 @@ pub use log_window::LOG_WINDOW_TOOL_ID;
 pub use redaction::*;
 pub use subprocess::{
     DEFAULT_SUBPROCESS_MAX_CAPTURE_BYTES, SubprocessEnvPolicy, SubprocessError, SubprocessOutput,
-    is_default_sensitive_env_var, run_command_bounded,
+    is_default_sensitive_env_var, run_command_bounded, run_command_bounded_with_stdin,
 };
 
 use std::{
@@ -1425,6 +1427,9 @@ pub enum BareTimeoutPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ToolContext {
+    pub allow_custom_tool: bool,
+    pub active_domain_scope: Option<String>,
+    pub bundled_tools: Option<ToolsManifest>,
     pub bare_timeout_policy: BareTimeoutPolicy,
     pub command_policy: Option<CommandPolicy>,
     pub approved_cluster_exec_call_ids: BTreeSet<String>,
@@ -1454,6 +1459,9 @@ impl ToolContext {
     pub fn new(session_root: impl Into<PathBuf>) -> Self {
         let root = root_path(&session_root.into());
         Self {
+            allow_custom_tool: false,
+            active_domain_scope: None,
+            bundled_tools: None,
             command_policy: None,
             bare_timeout_policy: BareTimeoutPolicy::LegacyMilliseconds,
             approved_cluster_exec_call_ids: BTreeSet::new(),
@@ -3219,6 +3227,69 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
         execution_schema: workspace_read.clone(),
     });
     registry.register(ToolDefinition {
+        id: CUSTOM_TOOL_ID.to_string(),
+        description: "Manage and invoke workspace-scoped synthesized tools without changing the top-level tool schema. Actions: register (requires self_test_cmd exit 0), list, invoke, remove.".into(),
+        parameter_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["register", "list", "invoke", "remove"],
+                    "description": "Lifecycle operation on workspace-scoped synthesized tools."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Tool name matching ^[a-z][a-z0-9_-]{1,47}$. Required for register, invoke, and remove."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Concise tool purpose (<= 240 chars). Required for register."
+                },
+                "runtime": {
+                    "type": "string",
+                    "enum": ["python3", "sh"],
+                    "description": "Interpreter used to execute the script without shell interpolation. Required for register."
+                },
+                "source_code": {
+                    "type": "string",
+                    "description": "UTF-8 script source (<= 32768 bytes). Provide either source_code or script_path on register."
+                },
+                "script_path": {
+                    "type": "string",
+                    "description": "Workspace-relative path to an existing UTF-8 script to import on register (mutually exclusive with source_code)."
+                },
+                "args_schema": {
+                    "type": "object",
+                    "description": "JSON Schema object (must have type='object') describing accepted invoke args. Required for register."
+                },
+                "domain_scope": {
+                    "type": "string",
+                    "description": "Hierarchical scope (e.g. 'chronos_dsl/v1' or 'global'). Defaults to active_domain_scope."
+                },
+                "self_test_cmd": {
+                    "type": "string",
+                    "description": "Mandatory verification command that must exit 0 before registration succeeds. Required for register."
+                },
+                "args": {
+                    "type": "object",
+                    "description": "JSON object passed to the synthesized tool on invoke (delivered via stdin and OPENHARNESS_TOOL_ARGS_JSON)."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 60000,
+                    "description": "Execution timeout in milliseconds (default 10000, max 60000)."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+        dangerous: true,
+        group: "evolution".into(),
+        execution_scope: ToolExecutionScope::Workspace,
+        execution_schema: exclusive_schema("custom-tool", true, false, false, false, false, None),
+    });
+    registry.register(ToolDefinition {
         id: "bash".to_string(),
         description: "Run a shell command in the workspace.".to_string(),
         parameter_schema: json!({
@@ -3437,7 +3508,7 @@ pub fn resolve_optional_path(
 }
 
 fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
-    if name != "bash"
+    if !matches!(name, "bash" | CUSTOM_TOOL_ID)
         && ctx
             .command_policy
             .as_ref()
@@ -3455,6 +3526,7 @@ fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecR
         "ls" => ls_tool(input, ctx),
         CLUSTER_EXEC_TOOL_ID => cluster_exec_tool(input, ctx),
         LOG_WINDOW_TOOL_ID => log_window::log_window_tool(input, ctx),
+        CUSTOM_TOOL_ID => custom_tool::execute(input, ctx),
         "bash" => bash_tool(input, ctx),
         WEB_FETCH_TOOL_ID => web_fetch_tool(input).map_err(ToolExecError::from),
         "code_search" => code_search_tool(input, ctx),

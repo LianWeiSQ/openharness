@@ -909,3 +909,133 @@ fn r3_cli_length_exits_incomplete() {
     server.join().expect("mock");
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
+    use sha2::{Digest, Sha256};
+    let root = temp_dir("rollback");
+    let ws = root.join("workspace");
+    let dir = root.join("clean");
+    let library = ws.join(".openharness/tools");
+    fs::create_dir_all(&library).expect("tools");
+    fs::create_dir_all(&dir).expect("bundle");
+    let script = "echo parent";
+    let tools=json!({"schema_version":"openharness.tools_manifest.v1","tools":[{
+        "name":"alpha_calc","description":"calculate","runtime":"sh","domain_scope":"alpha",
+        "args_schema":{"type":"object"},"source_code":script,"source_sha256":format!("{:x}",Sha256::digest(script)),
+        "self_test_cmd":"true","verified_self_test":true,"created_at_ms":1
+    }]}).to_string();
+    let policy = "preset='open-evolve'\n[experience]\nactive_domain_scope='alpha'\n";
+    let records = "{\"exp_id\":\"clean\",\"strategy\":\"use parent\"}\n";
+    let files:Vec<_>=[("policy.toml","policy",policy),("experiences.jsonl","experiences",records),
+        ("tools_manifest.json","tools_manifest",tools.as_str())].into_iter().map(|(path,role,bytes)|{
+            fs::write(dir.join(path),bytes).expect("fixture");
+            json!({"role":role,"path":path,"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))})
+        }).collect();
+    let digest = openharness_protocol::canonical_json_fingerprint(&json!(files));
+    let m = json!({"schema_version":"openharness.bundle.v2","bundle_id":"parent","version":"1","domain":"alpha",
+        "domain_scope":"alpha","parent_sha256":null,"preset":"open-evolve","issuer":"test","created_at_ms":1,
+        "gate_summary":null,"files":files,"bundle_sha256":digest});
+    fs::write(dir.join("manifest.json"), m.to_string()).expect("manifest");
+    let cli = |args: &[&str], code: i32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+            .args(args)
+            .output()
+            .expect("cli");
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if code == 0 {
+            serde_json::from_slice::<Value>(&out.stdout).expect("json")
+        } else {
+            Value::Null
+        }
+    };
+    let path = dir.to_str().expect("dir");
+    let workspace = ws.to_str().expect("workspace");
+    let info = cli(&["bundle", "verify", "--bundle", path, "--format=json"], 0);
+    assert_eq!(info["verified"], true);
+    assert_eq!(info["experience_count"], 1);
+    assert_eq!(info["custom_tool_count"], 1);
+    cli(&["bundle", "verify", "--bundle", path, "--strict"], 2);
+    cli(&["doctor", "--bundle", path, "--strict"], 2);
+    cli(&["bundle", "rollback", "--bundle", path], 2);
+    let poison = library.join("poison.py");
+    fs::write(&poison, "poison").expect("poison");
+    fs::write(library.join("alpha_calc.sh"), "exit 2").expect("drift");
+    let exp = ws.join(".openharness/experiences.jsonl");
+    fs::write(&exp, "bad advice").expect("drift");
+    fs::write(
+        ws.join(".openharness.toml"),
+        "model='offline'\n[bundle]\ndir='child'\n",
+    )
+    .expect("settings");
+    let rollback = |target: &str, sha: &str, code: i32| {
+        cli(
+            &[
+                "bundle",
+                "rollback",
+                "--workspace",
+                workspace,
+                "--to-bundle",
+                target,
+                "--expected-sha256",
+                sha,
+                "--format",
+                "json",
+            ],
+            code,
+        )
+    };
+    rollback(path, &"f".repeat(64), 2);
+    fs::write(dir.join("tools_manifest.json"), "{}").expect("tamper");
+    rollback(path, &digest, 2);
+    fs::write(dir.join("tools_manifest.json"), tools).expect("restore");
+    assert_eq!(fs::read_to_string(&exp).expect("unchanged"), "bad advice");
+    assert!(poison.exists());
+    #[cfg(unix)]
+    {
+        // Even an invalid last destination must leave earlier assets intact.
+        let link = ws.join(".openharness/manifest.json");
+        std::os::unix::fs::symlink(dir.join("manifest.json"), &link).expect("symlink");
+        rollback(path, &digest, 2);
+        assert_eq!(fs::read_to_string(&exp).expect("unchanged"), "bad advice");
+        assert!(poison.exists());
+        fs::remove_file(link).expect("unlink");
+    }
+    let result = rollback(path, &digest, 0);
+    assert_eq!(result["rolled_back"], true);
+    assert_eq!(result["target_bundle_sha256"], digest);
+    assert_eq!(result["removed_tool_names"], json!(["poison"]));
+    assert_eq!(result["restored_tool_names"], json!(["alpha_calc"]));
+    assert!(!poison.exists());
+    assert_eq!(fs::read_to_string(&exp).expect("restored"), records);
+    assert_eq!(
+        fs::read_to_string(library.join("alpha_calc.sh")).expect("restored"),
+        script
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".openharness/manifest.json")).expect("manifest"),
+        m.to_string()
+    );
+    let settings: toml::Table =
+        toml::from_str(&fs::read_to_string(ws.join(".openharness.toml")).expect("settings"))
+            .expect("config");
+    assert_eq!(settings["model"].as_str(), Some("offline"));
+    assert_eq!(
+        settings["bundle"]["dir"].as_str(),
+        dir.canonicalize().expect("bundle").to_str()
+    );
+    assert_eq!(
+        settings["experience"]["active_domain_scope"].as_str(),
+        Some("alpha")
+    );
+    let empty = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bundles/open-evolve");
+    let empty = empty.to_str().expect("path");
+    let info = cli(
+        &["bundle", "verify", "--bundle", empty, "--format", "json"],
+        0,
+    );
+    rollback(empty, info["bundle_sha256"].as_str().expect("hash"), 0);
+    assert!(!exp.exists());
+    assert_eq!(fs::read_dir(library).expect("empty").count(), 0);
+    fs::remove_dir_all(root).expect("cleanup");
+}

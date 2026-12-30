@@ -54,9 +54,10 @@ pub struct ApprovalRequestRecord {
 }
 
 /// Stable machine-readable reason a turn stopped or yielded for approval.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStopReason {
+    #[default]
     Completed,
     StepBudgetExhausted,
     OutputTruncated,
@@ -93,6 +94,59 @@ pub struct KernelProtection {
     pub failover_used: bool,
     pub recalled_experiences: Vec<RecalledExperience>,
     pub experience_recall_latency_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_sha256: Option<String>,
+    #[serde(default)]
+    pub synthesized_tools_registered: Vec<String>,
+    #[serde(default)]
+    pub synthesized_tools_invoked: Vec<String>,
+    #[serde(default)]
+    pub synthesized_tool_scopes_invoked: Vec<String>,
+    #[serde(default)]
+    pub custom_tool_failures: u64,
+}
+
+impl KernelProtection {
+    pub fn lineage(&self) -> Value {
+        serde_json::json!({
+            "active_bundle_sha256": self.active_bundle_sha256,
+            "parent_sha256": self.parent_sha256,
+            "domain_scope": self.domain_scope,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct WatchdogAssessment {
+    pub health_score: f64,
+    pub degradation_detected: bool,
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_rollback_sha256: Option<String>,
+    pub window_turns_evaluated: usize,
+    pub evaluated_at_step: u64,
+}
+
+pub fn valid_domain_scope(scope: &str) -> bool {
+    (1..=64).contains(&scope.len())
+        && scope.as_bytes()[0].is_ascii_alphanumeric()
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_-".contains(&b))
+}
+
+/// A scoped session inherits records from complete ancestor segments only.
+pub fn domain_scope_allows(record_scope: &str, active_scope: Option<&str>) -> bool {
+    let Some(active) = active_scope.filter(|s| *s != "global") else {
+        return true;
+    };
+    record_scope == "global"
+        || record_scope == active
+        || (!record_scope.is_empty()
+            && active
+                .strip_prefix(record_scope)
+                .is_some_and(|s| s.starts_with('/')))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

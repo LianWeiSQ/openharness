@@ -53,20 +53,12 @@ impl Default for ExperienceConfig {
     }
 }
 
-pub(crate) fn valid_scope(scope: &str) -> bool {
-    (1..=64).contains(&scope.len())
-        && scope.as_bytes()[0].is_ascii_alphanumeric()
-        && scope
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_-".contains(&b))
-}
-
 impl ExperienceConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self
             .active_domain_scope
             .as_deref()
-            .is_some_and(|s| !valid_scope(s))
+            .is_some_and(|s| !openharness_protocol::valid_domain_scope(s))
         {
             return Err("invalid active_domain_scope".into());
         }
@@ -108,16 +100,7 @@ impl ExperienceRecord {
     }
 
     pub fn in_scope(&self, active: Option<&str>) -> bool {
-        let Some(active) = active.filter(|s| *s != "global") else {
-            return true;
-        };
-        let scope = self.effective_domain_scope();
-        scope == "global"
-            || scope == active
-            || (!scope.is_empty()
-                && active
-                    .strip_prefix(scope)
-                    .is_some_and(|s| s.starts_with('/')))
+        openharness_protocol::domain_scope_allows(self.effective_domain_scope(), active)
     }
 
     // Both the catalog and the model projection read these decoded fields.

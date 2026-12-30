@@ -371,6 +371,7 @@ pub struct GuardMetricsSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct ExecutionGuard {
+    pub(crate) strict: bool,
     pub command_policy: Option<CommandPolicy>,
     config: ExecutionGuardConfig,
     budget: StepBudget,
@@ -403,6 +404,7 @@ impl ExecutionGuard {
             budget_exhausted: false,
             permissions,
             command_policy: None,
+            strict: false,
             tool_call_count: 0,
             patch_seen: false,
             inspection_streak: 0,
@@ -470,7 +472,9 @@ impl ExecutionGuard {
     /// Evaluates permissions (`allow`/`ask`/`deny`) and consecutive repeated-call doom loop guard.
     pub fn before_tool_call(&mut self, tool_name: &str, input: &Value) -> ToolCallGuardDecision {
         let policy = self.command_policy.as_ref();
-        if policy.is_some_and(|p| p.is_tool_disabled(tool_name)) {
+        if (self.strict && tool_name == openharness_tools::CUSTOM_TOOL_ID)
+            || policy.is_some_and(|p| p.is_tool_disabled(tool_name))
+        {
             return ToolCallGuardDecision::PolicyDenied {
                 tool: tool_name.into(),
                 code: "tool_disabled_by_command_policy".into(),

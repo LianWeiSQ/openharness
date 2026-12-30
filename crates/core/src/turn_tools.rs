@@ -5,8 +5,8 @@ use crate::TurnConfig;
 use openharness_protocol::{KernelProtection, ToolCall, ToolResult, ToolSchema};
 use openharness_session::{EffectInvocation, FileSessionStore, SessionLease};
 use openharness_tools::{
-    BareTimeoutPolicy, CLUSTER_EXEC_TOOL_ID, CommandPolicyDecision, NormalizedClusterCommand,
-    SecretRedactor, ToolContext, Toolkit, WorkspaceBoundary,
+    BareTimeoutPolicy, CLUSTER_EXEC_TOOL_ID, CUSTOM_TOOL_ID, CommandPolicyDecision,
+    NormalizedClusterCommand, SecretRedactor, ToolContext, Toolkit, WorkspaceBoundary,
     mcp::{
         McpTransport, RemoteMcpServerConfig, RemoteMcpToolDescriptor, bridge_tool_output,
         build_tool_descriptors_from_values, discover_mcp_server_tools, mcp_json_rpc,
@@ -41,9 +41,25 @@ impl<'a> TurnTools<'a> {
         // ExecutionGuard owns authorization. ToolContext keeps the strict workspace
         // boundary, sensitive-file rules and subprocess environment policy.
         ctx.dangerously_skip_permissions = true;
-        ctx.allow_workspace_delete = !config.strict
+        let full_workspace = !config.strict
             && config.command_policy.is_none()
             && config.permission_ruleset == openharness_protocol::PermissionRuleset::Full;
+        ctx.allow_custom_tool = full_workspace;
+        ctx.allow_workspace_delete = full_workspace;
+        ctx.active_domain_scope
+            .clone_from(&config.experience.active_domain_scope);
+        ctx.bundled_tools.clone_from(&config.bundled_tools);
+        if ctx.allow_custom_tool
+            && (ctx.bundled_tools.is_some() || config.bundle_manifest_sha256.is_some())
+        {
+            let empty = openharness_tools::ToolsManifest::default();
+            let manifest = ctx.bundled_tools.as_ref().unwrap_or(&empty);
+            let digest = config.bundle_manifest_sha256.clone().unwrap_or_else(|| {
+                openharness_protocol::canonical_json_fingerprint(&json!(manifest))
+            });
+            openharness_tools::mount_workspace_tools(&config.workspace, manifest, &digest)
+                .map_err(|e| format!("cannot mount workspace tools: {e}"))?;
+        }
         ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
         ctx.command_policy.clone_from(&config.command_policy);
         // ContextPack persists and folds the full redacted read once.
@@ -101,6 +117,7 @@ impl<'a> TurnTools<'a> {
                 .values()
                 .map(|t| mcp_tool_definition(&t.descriptor, "mcp").tool_schema()),
         );
+        schemas.retain(|s| s.name != CUSTOM_TOOL_ID || self.ctx.allow_custom_tool);
         schemas.retain(|s| match &self.ctx.command_policy {
             Some(policy) => {
                 !policy.is_tool_disabled(&s.name)
@@ -149,7 +166,8 @@ impl<'a> TurnTools<'a> {
             self.toolkit
                 .execute(&call.name, call.input.clone(), &call.call_id, &mut self.ctx)
         };
-        if let Some(code) = result.metadata.get("returncode").and_then(Value::as_i64)
+        if result.error.is_none()
+            && let Some(code) = result.metadata.get("returncode").and_then(Value::as_i64)
             && code != 0
         {
             result.error = Some(format!(
@@ -157,7 +175,7 @@ impl<'a> TurnTools<'a> {
                 result.output
             ));
         }
-        sanitize_result(&mut result);
+        sanitize_result(&mut result, call.name == CUSTOM_TOOL_ID);
         result
     }
 
@@ -188,6 +206,9 @@ impl<'a> TurnTools<'a> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         );
+        if call.name == CUSTOM_TOOL_ID {
+            custom_tool_event(call, step, &result, protection, emit);
+        }
         let method = if result.error.is_some() {
             "item/toolCall/failed"
         } else {
@@ -296,7 +317,52 @@ fn canonical_remediate_args(cmd: &NormalizedClusterCommand) -> Value {
     })
 }
 
-fn sanitize_result(result: &mut ToolResult) {
+fn custom_tool_event(
+    call: &ToolCall,
+    step: u64,
+    result: &ToolResult,
+    protection: &mut KernelProtection,
+    emit: &mut impl FnMut(&str, Value),
+) {
+    let ok = result.error.is_none();
+    if !ok {
+        protection.custom_tool_failures += 1;
+    }
+    let field = |key: &str| result.metadata.get(key).and_then(Value::as_str);
+    let (Some(action), Some(name), Some(scope)) = (
+        field("custom_tool_event"),
+        field("custom_tool_name"),
+        field("custom_tool_scope"),
+    ) else {
+        return;
+    };
+    let record = |values: &mut Vec<String>, v: &str| {
+        if !values.iter().any(|s| s == v) {
+            values.push(v.into());
+        }
+    };
+    let mut payload = json!({"step":step, "call_id":call.call_id, "name": name});
+    match action {
+        "registered" => {
+            record(&mut protection.synthesized_tools_registered, name);
+            payload["runtime"] = json!(field("runtime"));
+            payload["source_sha256"] = json!(field("source_sha256"));
+            payload["domain_scope"] = json!(scope);
+        }
+        "invoked" => {
+            record(&mut protection.synthesized_tools_invoked, name);
+            record(&mut protection.synthesized_tool_scopes_invoked, scope);
+            payload["domain_scope"] = json!(scope);
+            payload["ok"] = json!(ok);
+            payload["returncode"] = json!(result.metadata.get("returncode"));
+        }
+        "removed" => {}
+        _ => return,
+    }
+    emit(&format!("custom_tool/{action}"), payload);
+}
+
+fn sanitize_result(result: &mut ToolResult, custom: bool) {
     let redactor = SecretRedactor::new();
     let mut count = result
         .metadata
@@ -309,7 +375,19 @@ fn sanitize_result(result: &mut ToolResult) {
         *text = report.redacted;
     }
     // Avoid persisting backend-specific governance metadata (which may echo raw inputs).
-    result.metadata.retain(|key, _| key == "returncode");
+    result.metadata.retain(|key, _| {
+        key == "returncode"
+            || (custom
+                && matches!(
+                    key.as_str(),
+                    "custom_tool_event"
+                        | "custom_tool_name"
+                        | "custom_tool_scope"
+                        | "source_sha256"
+                        | "runtime"
+                        | "error_kind"
+                ))
+    });
     result
         .metadata
         .insert("redaction_count".into(), json!(count));

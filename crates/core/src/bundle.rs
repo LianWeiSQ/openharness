@@ -24,6 +24,7 @@ pub enum BundleFileRole {
     Rbac,
     Preset,
     SystemPrompt,
+    ToolsManifest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -62,6 +63,11 @@ pub struct VerifiedAssetBundle {
     pub command_policy: Option<openharness_tools::CommandPolicy>,
     pub experience_bank: Option<crate::ExperienceBank>,
     pub experience_config: Option<crate::ExperienceConfig>,
+    pub tools_manifest: Option<openharness_tools::ToolsManifest>,
+    /// Keep the exact verified bytes for rollback. Never re-open bundle files.
+    pub manifest_bytes: Vec<u8>,
+    pub experiences_bytes: Option<Vec<u8>>,
+    pub policy_toml: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,6 +148,24 @@ fn text_file(boundary: &WorkspaceBoundary, name: &str) -> Result<Vec<u8>, Bundle
 }
 
 impl VerifiedAssetBundle {
+    pub fn check_tools_policy(&self, strict: bool) -> Result<(), BundleError> {
+        if self
+            .tools_manifest
+            .as_ref()
+            .is_some_and(|m| !m.tools.is_empty())
+            && (strict
+                || self
+                    .command_policy
+                    .as_ref()
+                    .is_some_and(|p| p.strict_disable_shell))
+        {
+            return Err(BundleError::InvalidPolicy(
+                "tools_manifest is forbidden under strict or shell-disabled policy".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn load_and_verify(bundle_dir: &Path) -> Result<Self, BundleError> {
         let boundary = WorkspaceBoundary::new(bundle_dir);
         let bytes = text_file(&boundary, "manifest.json")?;
@@ -154,10 +178,19 @@ impl VerifiedAssetBundle {
                     .get_or_insert_with(|| manifest.domain.clone());
             }
             BUNDLE_MANIFEST_SCHEMA_VERSION => {
+                let fields: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        BundleError::InvalidManifest("invalid manifest.json".into())
+                    })?;
+                if fields.len() != 12 {
+                    return Err(BundleError::InvalidManifest(
+                        "expected 12 manifest fields".into(),
+                    ));
+                }
                 if !manifest
                     .domain_scope
                     .as_deref()
-                    .is_some_and(crate::experience::valid_scope)
+                    .is_some_and(openharness_protocol::valid_domain_scope)
                 {
                     return Err(BundleError::InvalidManifest("invalid domain_scope".into()));
                 }
@@ -194,6 +227,9 @@ impl VerifiedAssetBundle {
         let mut policy = None;
         let mut config = None;
         let mut bank = None;
+        let mut tools_manifest = None;
+        let mut experiences_bytes = None;
+        let mut policy_toml = None;
         let mut has_policy = false;
         for entry in &manifest.files {
             let data = text_file(&boundary, &entry.path)?;
@@ -213,6 +249,7 @@ impl VerifiedAssetBundle {
             match entry.role {
                 BundleFileRole::Policy if !has_policy && entry.path == "policy.toml" => {
                     has_policy = true;
+                    policy_toml = Some(text.to_owned());
                     let file: PolicyFile = toml::from_str(text)
                         .map_err(|_| BundleError::InvalidPolicy("invalid policy.toml".into()))?;
                     if file.preset.is_some() && preset.is_some() && preset != file.preset {
@@ -241,6 +278,33 @@ impl VerifiedAssetBundle {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     bank = Some(ExperienceBank::from_records(records));
+                    experiences_bytes = Some(data);
+                }
+                BundleFileRole::ToolsManifest
+                    if tools_manifest.is_none()
+                        && manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                        && entry.path == "tools_manifest.json" =>
+                {
+                    let secret = || {
+                        BundleError::InvalidManifest(
+                            "secret detected in tools_manifest.json".into(),
+                        )
+                    };
+                    if openharness_tools::SecretRedactor::new().redact(text).count != 0 {
+                        return Err(secret());
+                    }
+                    let tools: openharness_tools::ToolsManifest = serde_json::from_str(text)
+                        .map_err(|_| {
+                            BundleError::InvalidManifest("invalid tools_manifest.json".into())
+                        })?;
+                    tools.validate().map_err(|e| {
+                        if e == "secret_detected_in_custom_tool" {
+                            secret()
+                        } else {
+                            BundleError::InvalidManifest(e.into())
+                        }
+                    })?;
+                    tools_manifest = Some(tools);
                 }
                 BundleFileRole::Preset if entry.path == "preset.toml" => {
                     let scenario: crate::ScenarioPreset = toml::from_str(text)
@@ -283,13 +347,19 @@ impl VerifiedAssetBundle {
             }
             experience.active_domain_scope = Some(scope.clone());
         }
-        Ok(Self {
+        let verified = Self {
+            tools_manifest,
+            manifest_bytes: bytes,
+            experiences_bytes,
+            policy_toml,
             root: boundary.canonical_root().to_owned(),
             manifest,
             command_policy,
             experience_bank: bank,
             experience_config: config,
-        })
+        };
+        verified.check_tools_policy(false)?;
+        Ok(verified)
     }
 }
 

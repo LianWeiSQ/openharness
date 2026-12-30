@@ -27,6 +27,14 @@ pub use effect_receipts::*;
 pub use lease::*;
 pub use wal::*;
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WatchdogTurnSummary {
+    pub turn_id: String,
+    pub active_bundle_sha256: Option<String>,
+    pub health_score: f64,
+    pub reasons: Vec<String>,
+}
+
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 pub const SESSION_STORE_METADATA_KEY: &str = "session_store";
 pub const TRACE_METADATA_KEY: &str = "agent_trace";
@@ -466,6 +474,45 @@ impl FileSessionStore {
         ensure_store_lease_session(session_id, lease)?;
         self.lease_manager().fenced_write(lease, |_guard| {
             self.append_part(session_id, run_id, part_type, options)
+        })
+    }
+
+    pub fn load_watchdog_state(
+        &self,
+        lease: &SessionLease,
+    ) -> SessionResult<Vec<WatchdogTurnSummary>> {
+        self.lease_manager().fenced_write(lease, |_| {
+            let path = self
+                .session_dir(&lease.session_id)
+                .join("watchdog_state.json");
+            if path.is_symlink() {
+                return Err("invalid watchdog state path".into());
+            }
+            match fs::read(path) {
+                Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    pub fn save_watchdog_state(
+        &self,
+        lease: &SessionLease,
+        window: &[WatchdogTurnSummary],
+    ) -> SessionResult<()> {
+        self.lease_manager().fenced_write(lease, |_| {
+            let path = self
+                .session_dir(&lease.session_id)
+                .join("watchdog_state.json");
+            let tmp =
+                path.with_extension(format!("{}-{}.tmp", lease.fencing_token_value(), now_ms()));
+            let file = fs::File::create_new(&tmp)?;
+            serde_json::to_writer(&file, window)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(tmp, path)?;
+            Ok(())
         })
     }
 

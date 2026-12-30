@@ -436,6 +436,7 @@ pub(super) struct ClusterSettings {
     pub policy: Option<CommandPolicy>,
     pub manifest: Option<BundleManifestV1>,
     pub bank: Option<Arc<ExperienceBank>>,
+    pub bundled_tools: Option<openharness_tools::ToolsManifest>,
     experience: Option<ExperienceConfig>,
 }
 impl ClusterSettings {
@@ -471,6 +472,9 @@ impl ClusterSettings {
         });
         let strict_flag = args.iter().any(|arg| arg == "--strict");
         let strict = strict_flag || defaults.strict;
+        if let Some(b) = &bundle {
+            b.check_tools_policy(strict).map_err(|e| e.to_string())?;
+        }
         let requested = flag_value(args, "--preset")
             .or_else(|| locked.clone())
             .or_else(|| {
@@ -489,6 +493,11 @@ impl ClusterSettings {
             .and_then(|b| b.command_policy.clone())
             .or_else(|| defaults.command_policy.clone());
         let policy = CommandPolicy::for_configuration(preset.as_deref(), configured)?;
+        if let Some(b) = &bundle {
+            b.check_tools_policy(policy.as_ref().is_some_and(|p| p.strict_disable_shell))
+                .map_err(|e| e.to_string())?;
+        }
+        let bundled_tools = bundle.as_ref().and_then(|b| b.tools_manifest.clone());
         let experience = bundle.as_ref().and_then(|b| b.experience_config.clone());
         let (manifest, bank) = match bundle {
             Some(b) => (
@@ -503,6 +512,7 @@ impl ClusterSettings {
             policy,
             manifest,
             bank,
+            bundled_tools,
             experience,
         })
     }
@@ -532,6 +542,12 @@ impl ClusterSettings {
             payload["context_pack_defaults"]["fold_max_bytes"] = json!(preset.fold_max_bytes);
             payload["context_pack_defaults"]["fold_max_lines"] = json!(preset.fold_max_lines);
         }
+        if (self.strict || self.policy.is_some())
+            && let Some(tools) = payload["tools"]["builtins"].as_array_mut()
+        {
+            tools.retain(|name| name != openharness_tools::CUSTOM_TOOL_ID);
+            payload["tools"]["builtin_count"] = json!(tools.len());
+        }
         payload["command_policy"] = match &self.policy {
             Some(p) => {
                 let ids = |tier| {
@@ -541,10 +557,14 @@ impl ClusterSettings {
                         .map(|r| r.id.as_str())
                         .collect::<Vec<_>>()
                 };
+                let mut disabled = p.disabled_tools.clone();
+                if p.strict_disable_shell {
+                    disabled.extend(["bash".into(), openharness_tools::CUSTOM_TOOL_ID.into()]);
+                }
                 json!({
                     "enabled": p.enabled, "profile": p.profile,
                     "strict_disable_shell": p.strict_disable_shell,
-                    "disabled_tools": p.disabled_tools, "default_action": p.default_action,
+                    "disabled_tools": disabled, "default_action": p.default_action,
                     "allow_read_rules": ids(CommandTier::AllowRead),
                     "ask_remediate_rules": ids(CommandTier::AskRemediate),
                 })
@@ -552,7 +572,7 @@ impl ClusterSettings {
             None => json!({"enabled": false}),
         };
         payload["bundle"] = json!(self.manifest.as_ref().map(|m| json!({
-            "verified": true, "bundle_id": m.bundle_id, "version": m.version,
+            "verified": true, "custom_tool_count": self.bundled_tools.as_ref().map_or(0, |m|m.tools.len()), "bundle_id": m.bundle_id, "version": m.version,
             "bundle_sha256": m.bundle_sha256, "parent_sha256": m.parent_sha256, "domain_scope": m.domain_scope,
         })));
         *payload = openharness_tools::SecretRedactor::new()

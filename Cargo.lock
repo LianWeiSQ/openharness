@@ -528,6 +528,7 @@ dependencies = [
  "openharness-tools",
  "serde",
  "serde_json",
+ "sha2",
  "toml",
 ]
 
@@ -595,6 +596,7 @@ dependencies = [
 name = "openharness-tools"
 version = "0.3.0"
 dependencies = [
+ "fs2",
  "openharness-protocol",
  "regex",
  "reqwest",
