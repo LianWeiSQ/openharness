@@ -1,7 +1,7 @@
 //! All provider-selected calls pass through this boundary after approval.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
-use crate::TurnConfig;
+use crate::{ToolSurface, TurnConfig};
 use openharness_protocol::{KernelProtection, ToolCall, ToolResult, ToolSchema};
 use openharness_session::{EffectInvocation, FileSessionStore, SessionLease};
 use openharness_tools::{
@@ -16,6 +16,8 @@ use openharness_tools::{
 };
 use serde_json::{Value, json};
 
+const SLIM_CORE_TOOLS: &[&str] = &["bash", "edit", "read", "write"];
+
 struct RemoteTool<'a> {
     descriptor: RemoteMcpToolDescriptor,
     server: &'a RemoteMcpServerConfig,
@@ -28,6 +30,7 @@ pub(crate) struct TurnTools<'a> {
     lease: &'a SessionLease,
     toolkit: &'a Toolkit,
     ctx: ToolContext,
+    expose_custom_tool_in_slim: bool,
     remote: BTreeMap<String, RemoteTool<'a>>,
 }
 
@@ -37,6 +40,7 @@ impl<'a> TurnTools<'a> {
         store: &'a FileSessionStore,
         lease: &'a SessionLease,
         toolkit: &'a Toolkit,
+        turn_deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let mut ctx = ToolContext::new(&config.workspace);
         // ExecutionGuard owns authorization. ToolContext keeps the strict workspace
@@ -45,8 +49,11 @@ impl<'a> TurnTools<'a> {
         let full_workspace = !config.strict
             && config.command_policy.is_none()
             && config.permission_ruleset == openharness_protocol::PermissionRuleset::Full;
+        let surface = config.effective_tool_surface();
         ctx.allow_custom_tool = full_workspace;
+        ctx.allow_custom_tool_mutations = full_workspace && surface == ToolSurface::Full;
         ctx.allow_lifecycle_hooks = full_workspace;
+        ctx.allow_lifecycle_hook_tool = full_workspace && surface == ToolSurface::Full;
         ctx.bundled_hooks.clone_from(&config.bundled_hooks);
         ctx.allow_workspace_delete = full_workspace;
         ctx.active_domain_scope
@@ -85,7 +92,24 @@ impl<'a> TurnTools<'a> {
             openharness_tools::mount_workspace_hooks(&config.workspace, manifest, &digest)
                 .map_err(|e| format!("cannot mount workspace hooks: {e}"))?;
         }
+        // Freeze once after mounting. Routed turns share one library-wide schema.
+        let expose_custom_tool_in_slim = surface == ToolSurface::Slim
+            && ctx.allow_custom_tool
+            && !config.route_disabled_schemas.contains(CUSTOM_TOOL_ID)
+            && if routed {
+                config.route_has_custom_tools
+            } else {
+                ctx.bundled_tools
+                    .as_ref()
+                    .is_some_and(|m| !m.tools.is_empty())
+                    || openharness_tools::workspace_has_custom_tools(&config.workspace)
+            };
         ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
+        ctx.default_bash_timeout_ms = config
+            .default_bash_timeout_ms
+            .unwrap_or(openharness_tools::DEFAULT_BASH_TIMEOUT_MS);
+        ctx.turn_deadline = turn_deadline;
+        ctx.turn_timeout_ms = config.turn_timeout_ms;
         ctx.command_policy.clone_from(&config.command_policy);
         // ContextPack persists and folds the full redacted read once.
         ctx.defer_read_folding = true;
@@ -132,6 +156,7 @@ impl<'a> TurnTools<'a> {
             lease,
             toolkit,
             ctx,
+            expose_custom_tool_in_slim,
             remote,
         })
     }
@@ -140,6 +165,12 @@ impl<'a> TurnTools<'a> {
         let mut schemas = self
             .toolkit
             .tools_for_policy("local", self.ctx.command_policy.as_ref());
+        if self.config.effective_tool_surface() == ToolSurface::Slim {
+            schemas.retain(|s| SLIM_CORE_TOOLS.contains(&s.name.as_str()));
+            if self.expose_custom_tool_in_slim {
+                schemas.push(openharness_tools::slim_custom_tool_schema());
+            }
+        }
         schemas.extend(
             self.remote
                 .values()
@@ -153,7 +184,7 @@ impl<'a> TurnTools<'a> {
                 .map(|t| mcp_tool_definition(&t.descriptor, "mcp").tool_schema()),
         );
         schemas.retain(|s| s.name != CUSTOM_TOOL_ID || self.ctx.allow_custom_tool);
-        schemas.retain(|s| s.name != LIFECYCLE_HOOK_TOOL_ID || self.ctx.allow_lifecycle_hooks);
+        schemas.retain(|s| s.name != LIFECYCLE_HOOK_TOOL_ID || self.ctx.allow_lifecycle_hook_tool);
         schemas.retain(|s| !self.config.route_disabled_schemas.contains(&s.name));
         schemas.sort_by(|a, b| a.name.cmp(&b.name));
         schemas
@@ -424,6 +455,15 @@ fn sanitize_result(result: &mut ToolResult, name: &str) {
     // Avoid persisting backend-specific governance metadata (which may echo raw inputs).
     result.metadata.retain(|key, _| {
         key == "returncode"
+            || (name == "bash"
+                && matches!(
+                    key.as_str(),
+                    "error_kind"
+                        | "timeout_ms"
+                        | "timeout_source"
+                        | "timed_out"
+                        | "turn_budget_capped"
+                ))
             || (name == LIFECYCLE_HOOK_TOOL_ID
                 && matches!(
                     key.as_str(),

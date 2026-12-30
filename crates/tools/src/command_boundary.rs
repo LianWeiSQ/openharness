@@ -231,41 +231,55 @@ fn escape() -> ToolExecError {
     denied(BoundaryErrorKind::PathEscape)
 }
 
-fn delete_operand(boundary: &WorkspaceBoundary, cwd: &Path, word: &str) -> ToolExecResult<()> {
-    let temp = std::env::temp_dir();
-    let temp_root = temp.canonicalize().map_err(|_| escape())?;
-    let expanded;
-    let word = if let Some(rest) = word
-        .strip_prefix("$TMPDIR/")
-        .or_else(|| word.strip_prefix("${TMPDIR}/"))
-    {
-        if std::env::var_os("TMPDIR").is_none_or(|v| v.is_empty()) || rest.starts_with('/') {
-            return Err(escape());
+fn has_protected_delete_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(part) => {
+            let s = part.to_string_lossy();
+            s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".openharness")
         }
-        expanded = temp.join(rest).to_string_lossy().into_owned();
-        &expanded
-    } else {
-        word
-    };
-    // Preflight literal targets only. Expansions can introduce new operands.
-    if word.is_empty()
-        || word.contains(['$', '`', '*', '?', '[', '{'])
-        || Path::new(word)
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
+        _ => false,
+    })
+}
+
+fn delete_operand(boundary: &WorkspaceBoundary, cwd: &Path, word: &str) -> ToolExecResult<()> {
+    // 1. Fail-closed on empty, home/variable/subshell/glob expansions, or any absolute path
+    //    (including /tmp/..., /etc/..., /...) and any parent traversal (`..`).
+    if word.is_empty() || word.starts_with('~') || word.contains(['$', '`', '*', '?', '[', '{']) {
+        return Err(escape());
+    }
+    let raw_path = Path::new(word);
+    if raw_path.is_absolute()
+        || raw_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
     {
         return Err(escape());
     }
-    let target = operand(boundary, cwd, word)?;
+    if has_protected_delete_component(raw_path) {
+        return Err(escape());
+    }
+
+    // 2. Resolve strictly inside workspace jail (expands every symlink component including
+    //    dangling symlinks & ancestor symlinks, and enforces sensitive-file denylist).
+    let target = boundary
+        .resolve_file(cwd.join(raw_path))
+        .map_err(|e| denied(e.kind))?;
     let root = boundary.canonical_root();
-    if root.starts_with(&target)
-        || temp_root == target
+
+    // 3. Reject workspace root itself, any ancestor of root or cwd (`.`, `./`, etc.),
+    //    anything outside canonical root, or any resolved symlink target inside `.git`/`.openharness`.
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Err(escape());
+    };
+    if rel.as_os_str().is_empty()
+        || root.starts_with(&target)
         || cwd.starts_with(&target)
-        || !(target.starts_with(root) || target.starts_with(&temp_root))
-        || [Path::new(word), &target].iter().any(|p| {
-            p.iter()
-                .any(|c| c.to_string_lossy().eq_ignore_ascii_case(".git"))
-        })
+        || has_protected_delete_component(rel)
     {
         return Err(escape());
     }
@@ -459,6 +473,10 @@ fn unsafe_delete_targets_are_rejected_before_spawn() {
     let boundary = WorkspaceBoundary::new(std::env::current_dir().expect("cwd"));
     for command in [
         "rm -rf .git",
+        "rm -rf sub/.GIT/index.lock",
+        "rm -rf .openharness",
+        "rm -rf .OpenHarness/hooks/guard.sh",
+        "rm -rf /tmp/sub",
         "rm -rf /tmp",
         "rm -rf /",
         "rm -rf ~",
@@ -470,6 +488,13 @@ fn unsafe_delete_targets_are_rejected_before_spawn() {
         "rm ok ; rmdir .git/hooks",
         "rm -- $HOME",
         "rm -rf $TMPDIR/",
+        "rm -rf ${TMPDIR}/sub",
+        "rm -rf ./sub/../ok",
+        "rm -rf ''",
+        "rm -rf ./",
+        "rm -rf ?",
+        "rm -rf [ab]",
+        "rm -rf {a,b}",
         "rm -rf *",
     ] {
         assert!(

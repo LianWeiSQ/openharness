@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use openharness_protocol::{domain_scope_allows, valid_domain_scope};
+use openharness_protocol::{ToolSchema, domain_scope_allows, valid_domain_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,65 @@ pub(crate) const BOUNDARY: &str = "workspace_boundary_denied";
 const INVALID: &str = "invalid_custom_tool_args";
 const INTEGRITY: &str = "custom_tool_integrity_mismatch";
 const SECRET: &str = "secret_detected_in_custom_tool";
+
+/// Reuse the dispatcher's symlink checks and manifest validation. A missing
+/// or invalid manifest must never add a tool to the model's surface.
+#[must_use]
+pub fn workspace_has_custom_tools(root: &Path) -> bool {
+    let tools = root.join(DEFAULT_TOOLS_DIR);
+    matches!(check_path(&root.join(".openharness"), true), Ok(true))
+        && matches!(check_path(&tools, true), Ok(true))
+        && read_tools_manifest(&tools).is_ok_and(|manifest| !manifest.tools.is_empty())
+}
+
+fn read_tools_manifest(tools: &Path) -> ToolExecResult<ToolsManifest> {
+    let path = tools.join(MANIFEST);
+    if !check_path(&path, false).map_err(|_| ToolExecError::policy(BOUNDARY))? {
+        return Ok(ToolsManifest::default());
+    }
+    let data = fs::read(path).map_err(io_error)?;
+    let manifest: ToolsManifest =
+        serde_json::from_slice(&data).map_err(|_| ToolExecError::policy(INTEGRITY))?;
+    manifest.validate().map_err(ToolExecError::policy)?;
+    Ok(manifest)
+}
+
+#[must_use]
+pub fn slim_custom_tool_schema() -> ToolSchema {
+    ToolSchema {
+        name: CUSTOM_TOOL_ID.into(),
+        description: "List or invoke mounted workspace synthesized tools. Actions: list, invoke."
+            .into(),
+        schema: Some(json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string", "enum": ["list", "invoke"],
+                    "description": "Operation on mounted workspace tools."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Tool name to invoke. Required for invoke."
+                },
+                "args": {
+                    "type": "object",
+                    "description": "JSON object passed to the tool on invoke."
+                },
+                "timeout_ms": {
+                    "type": "integer", "minimum": 500, "maximum": MAX_CUSTOM_TOOL_TIMEOUT_MS,
+                    "description": "Execution timeout in milliseconds (default 10000, max 60000)."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        })),
+        strict: false,
+        output_schema: None,
+        parallel_safe: false,
+        group: "evolution".into(),
+        dangerous: true,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,15 +303,7 @@ impl Workspace {
     }
 
     fn read(&self) -> ToolExecResult<ToolsManifest> {
-        let path = self.tools.join(MANIFEST);
-        if !check_path(&path, false).map_err(|_| ToolExecError::policy(BOUNDARY))? {
-            return Ok(ToolsManifest::default());
-        }
-        let data = fs::read(path).map_err(io_error)?;
-        let manifest: ToolsManifest =
-            serde_json::from_slice(&data).map_err(|_| ToolExecError::policy(INTEGRITY))?;
-        manifest.validate().map_err(ToolExecError::policy)?;
-        Ok(manifest)
+        read_tools_manifest(&self.tools)
     }
 
     fn prepare(
@@ -706,6 +757,11 @@ pub(super) fn execute(input: Value, ctx: &ToolContext) -> ToolExecResult<ToolOut
             .is_some_and(|p| p.is_tool_disabled(CUSTOM_TOOL_ID))
     {
         return Err(ToolExecError::policy("custom_tool_disabled"));
+    }
+    if !ctx.allow_custom_tool_mutations
+        && matches!(input["action"].as_str(), Some("register" | "remove"))
+    {
+        return Err(ToolExecError::policy("custom_tool_mutation_disabled"));
     }
     if input.as_object().is_none_or(|obj| {
         obj.keys().any(|k| {

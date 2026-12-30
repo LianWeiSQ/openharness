@@ -33,8 +33,8 @@ use std::{
 use openharness_core::{
     ApprovalOutcome, CloseoutStatus, DEFAULT_EXPERIENCE_STORE, ExperienceBank, ExperienceConfig,
     FallbackModel, FnApprovalGate, GuardMetricsSnapshot, GuardWarning, HttpModelDriver,
-    LangfuseExporter, TelemetryConfig, TelemetryCounters, TurnConfig, TurnLease, TurnStatus,
-    builtin_presets, run_leased_turn_with_exporter,
+    LangfuseExporter, TelemetryConfig, TelemetryCounters, ToolSurface, TurnConfig, TurnLease,
+    TurnStatus, builtin_presets, run_leased_turn_with_exporter,
 };
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, KernelProtection, PermissionManager,
@@ -79,6 +79,9 @@ pub struct SidecarConfig {
     pub experience: ExperienceConfig,
     pub experience_store: PathBuf,
     pub preset: Option<String>,
+    pub tool_surface: Option<ToolSurface>,
+    pub default_bash_timeout_ms: Option<u64>,
+    pub turn_timeout_ms: Option<u64>,
     pub context_token_budget: Option<u64>,
     pub fallback_models: Vec<FallbackModel>,
     pub mcp: McpConfig,
@@ -102,6 +105,9 @@ impl SidecarConfig {
             experience: ExperienceConfig::default(),
             experience_store: DEFAULT_EXPERIENCE_STORE.into(),
             preset: Some("open-evolve".into()),
+            tool_surface: None,
+            default_bash_timeout_ms: None,
+            turn_timeout_ms: None,
             command_policy: None,
             bundle_identity: None,
             bundle_library: None,
@@ -208,6 +214,10 @@ impl SharedState {
     }
 
     fn new(mut config: SidecarConfig) -> Result<Arc<Self>, String> {
+        openharness_tools::validate_timeouts(
+            config.default_bash_timeout_ms,
+            config.turn_timeout_ms,
+        )?;
         config.command_policy = CommandPolicy::for_configuration(
             config.preset.as_deref(),
             config.command_policy.take(),
@@ -816,6 +826,9 @@ fn policy_summary(config: &SidecarConfig) -> Value {
     let active = config.command_policy.as_ref();
     let mut summary = json!({
         "enabled": active.is_some(), "host_locked": active.is_some() || config.strict || config.bundle_library.is_some(), "strict": config.strict, "preset": config.preset,
+        "tool_surface": config.tool_surface.unwrap_or_else(|| ToolSurface::for_preset(config.preset.as_deref())),
+        "default_bash_timeout_ms": config.default_bash_timeout_ms.unwrap_or(openharness_tools::DEFAULT_BASH_TIMEOUT_MS),
+        "turn_timeout_ms": config.turn_timeout_ms,
         "bundle_library":config.bundle_library.as_ref().map(|lib|lib.summary()),
         "profile": null, "strict_disable_shell": false, "disabled_tools": [],
         "default_action": null, "allow_read_rules": [], "ask_remediate_rules": [],

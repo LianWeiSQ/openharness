@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use openharness_core::{BundleManifestV1, ExperienceBank, VerifiedAssetBundle};
+use openharness_core::{BundleManifestV1, ExperienceBank, ToolSurface, VerifiedAssetBundle};
 use openharness_core::{
     DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, TelemetryConfig, scenario_preset,
 };
@@ -52,6 +52,9 @@ pub(super) fn init(args: &[String]) -> CliOutput {
 # Use external isolation for open-evolve and coding-sandbox. / 开放模式请使用外部隔离。
 preset = "{name}"
 strict = {strict}
+# tool_surface = "full" # Use full for in-band tool and hook registration.
+# default_bash_timeout_ms = 30000
+# turn_timeout_ms = 180000
 
 # Uncomment to override the environment model. / 取消注释可覆盖环境变量指定的模型。
 # model = "gpt-4o-mini"
@@ -130,6 +133,9 @@ struct WorkspaceDefaults {
     command_policy: Option<CommandPolicy>,
     bundle: Option<BundleSettings>,
     preset: Option<String>,
+    tool_surface: Option<ToolSurface>,
+    default_bash_timeout_ms: Option<u64>,
+    turn_timeout_ms: Option<u64>,
     model: Option<String>,
     thinking: Option<toml::Value>,
     reasoning_effort: Option<String>,
@@ -436,6 +442,9 @@ pub(super) struct ClusterSettings {
     pub runtime_policy: Option<openharness_core::BundleRuntimePolicy>,
     pub strict: bool,
     pub preset: Option<String>,
+    pub tool_surface: Option<ToolSurface>,
+    pub default_bash_timeout_ms: Option<u64>,
+    pub turn_timeout_ms: Option<u64>,
     pub policy: Option<CommandPolicy>,
     pub manifest: Option<BundleManifestV1>,
     pub bank: Option<Arc<ExperienceBank>>,
@@ -452,6 +461,19 @@ impl ClusterSettings {
         args: &[String],
         defaults: &WorkspaceDefaults,
     ) -> Result<Self, String> {
+        let tool_surface = flag_value(args, "--tool-surface")
+            .as_deref()
+            .and_then(ToolSurface::parse)
+            .or(defaults.tool_surface);
+        let timeout = |flag: &str| {
+            flag_value(args, flag)
+                .map(|s| s.parse::<u64>().map_err(|_| format!("invalid {flag}")))
+                .transpose()
+        };
+        let default_bash_timeout_ms =
+            timeout("--default-bash-timeout-ms")?.or(defaults.default_bash_timeout_ms);
+        let turn_timeout_ms = timeout("--turn-timeout-ms")?.or(defaults.turn_timeout_ms);
+        openharness_tools::validate_timeouts(default_bash_timeout_ms, turn_timeout_ms)?;
         let pin = defaults.bundle.as_ref();
         if pin.is_some_and(|p| p.dir.is_some() == p.library.is_some()) {
             return Err("[bundle] requires exactly one of dir or library".into());
@@ -547,6 +569,9 @@ impl ClusterSettings {
             runtime_policy,
             strict,
             preset,
+            tool_surface,
+            default_bash_timeout_ms,
+            turn_timeout_ms,
             policy,
             manifest,
             bank,
@@ -561,6 +586,15 @@ impl ClusterSettings {
     pub fn attach_summary(&self, payload: &mut serde_json::Value) {
         use openharness_tools::CommandTier;
         use serde_json::json;
+        payload["tool_surface"] = json!(
+            self.tool_surface
+                .unwrap_or_else(|| ToolSurface::for_preset(self.preset.as_deref()))
+        );
+        payload["default_bash_timeout_ms"] = json!(
+            self.default_bash_timeout_ms
+                .unwrap_or(openharness_tools::DEFAULT_BASH_TIMEOUT_MS)
+        );
+        payload["turn_timeout_ms"] = json!(self.turn_timeout_ms);
         if let Some(lib) = &self.library {
             let mut summary = lib.summary();
             summary["verified"] = json!(true);
