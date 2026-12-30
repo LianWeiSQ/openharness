@@ -93,7 +93,7 @@ Usage:\n  \
   {BIN_NAME} serve   [options]          Start HTTP/SSE Agent Runtime Sidecar\n  \
   {BIN_NAME} run     \"<prompt>\" [opts]  Execute a single headless agent turn\n  \
   {BIN_NAME} doctor  [--format json]    Zero-secret runtime & configuration check\n  \
-  {BIN_NAME} bundle <verify|rollback> [opts]  Verify a snapshot or restore workspace assets\n  \
+  {BIN_NAME} bundle <verify|rollback|resolve|route> [opts]  Verify, resolve, route or restore bundles\n  \
   {BIN_NAME} session <list|show|artifacts> [opts]  Inspect durable session ledger\n\n\
 Run `{BIN_NAME} <command> --help` for command-specific flags.\n"
     )
@@ -120,6 +120,8 @@ Options:\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
+  --bundle-library <dir>  Load a verified bundle library (excludes --bundle)\n  \
+  --domain-scope-hint <scope>  Optional routing hint\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --experience-store <path>   Workspace JSONL experience bank\n  \
   --no-experience             Disable recall\n  \
@@ -145,6 +147,8 @@ Options:\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
+  --bundle-library <dir>  Load a verified bundle library (excludes --bundle)\n  \
+  --domain-scope-hint <scope>  Optional routing hint\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --experience-store <path>   Workspace JSONL experience bank\n  \
   --no-experience             Disable recall\n  \
@@ -182,6 +186,8 @@ Options:\n  \
   --strict                Default to guarded-fix approval mode\n  \
   --preset <name>         Inspect a specific scenario preset\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
+  --bundle-library <dir>  Load a verified bundle library (excludes --bundle)\n  \
+  --domain-scope-hint <scope>  Optional routing hint\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
   --mcp-config <path>     Optional MCP JSON config file to validate\n"
     )
@@ -210,6 +216,9 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     };
     let mut cfg = SidecarConfig::new(&workspace);
     cfg.bundle_manifest_sha256 = settings.cluster.digest();
+    cfg.bundle_library = settings.cluster.library;
+    cfg.domain_scope_hint = flag_value(args, "--domain-scope-hint");
+    cfg.runtime_policy = settings.cluster.runtime_policy;
     cfg.strict = settings.cluster.strict;
     if cfg.strict {
         cfg.permission_ruleset = openharness_protocol::PermissionRuleset::PlanOnly;
@@ -369,7 +378,20 @@ fn cmd_run(args: &[String]) -> CliOutput {
     if let Some(ruleset) = ruleset {
         turn_cfg.permission_ruleset = ruleset;
     }
+    turn_cfg.experience = settings.experience;
+    let runtime_policy = if let Some(library) = settings.cluster.library {
+        let hint = flag_value(args, "--domain-scope-hint");
+        match library.prepare_turn(&mut turn_cfg, &session_root, hint.as_deref()) {
+            Ok(runtime) => runtime,
+            Err(e) => return CliOutput::err(2, format!("{e}\n")),
+        }
+    } else {
+        settings.cluster.runtime_policy
+    };
     turn_cfg.set_budget(complexity, explicit_max_steps);
+    if let Some(runtime) = runtime_policy {
+        runtime.apply(&mut turn_cfg);
+    }
     turn_cfg.guard.closeout = CloseoutSpec {
         required_files,
         required_commands: repeated_flag_values(args, "--require-cmd"),
@@ -377,7 +399,6 @@ fn cmd_run(args: &[String]) -> CliOutput {
     turn_cfg.set_context_budget(settings.context_budget, None, None);
     turn_cfg.sync_generation(&mut provider_cfg);
     turn_cfg.mcp = settings.mcp;
-    turn_cfg.experience = settings.experience;
     turn_cfg.experience_store = settings.experience_store;
     let toolkit = Toolkit::with_builtins();
     let permissions = turn_cfg.permissions();
@@ -762,7 +783,16 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
     match (command, name) {
         (
             "bundle",
-            "--bundle" | "--to-bundle" | "--workspace" | "--expected-sha256" | "--format",
+            "--bundle"
+            | "--to-bundle"
+            | "--workspace"
+            | "--expected-sha256"
+            | "--format"
+            | "--library"
+            | "--prompt"
+            | "--quarantine-file"
+            | "--quarantined"
+            | "--domain-scope-hint",
         ) => Some(true),
         ("bundle", "--strict") => Some(false),
         ("init" | "run" | "serve" | "doctor", "--strict") => Some(false),
@@ -770,7 +800,7 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
         ("init" | "run" | "serve" | "doctor" | "session", "--workspace")
         | ("init" | "run" | "serve" | "doctor", "--preset")
-        | ("run" | "serve" | "doctor", "--bundle")
+        | ("run" | "serve" | "doctor", "--bundle" | "--bundle-library" | "--domain-scope-hint")
         | ("init", "--namespace")
         | ("session" | "run" | "serve", "--session-root")
         | ("session" | "doctor" | "run", "--format")
@@ -810,8 +840,12 @@ fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     let bundle_command = if command == "bundle" && !has_help(args) {
         match iter.next().map(String::as_str) {
-            Some(sub @ ("verify" | "rollback")) => Some(sub),
-            _ => return Err("usage: openharness bundle <verify|rollback> [options]".into()),
+            Some(sub @ ("verify" | "rollback" | "resolve" | "route")) => Some(sub),
+            _ => {
+                return Err(
+                    "usage: openharness bundle <verify|rollback|resolve|route> [options]".into(),
+                );
+            }
         }
     } else {
         None
@@ -827,13 +861,24 @@ fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
             .split_once('=')
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
         if let Some(sub) = bundle_command {
-            if !seen.insert(flag) {
+            if !seen.insert(flag) && flag != "--quarantined" {
                 return Err(format!("duplicate {flag}"));
             }
             if !matches!(
                 (sub, flag),
                 (_, "--format")
                     | ("verify", "--bundle" | "--strict")
+                    | ("resolve", "--library" | "--bundle" | "--strict")
+                    | (
+                        "route",
+                        "--library"
+                            | "--workspace"
+                            | "--prompt"
+                            | "--domain-scope-hint"
+                            | "--quarantine-file"
+                            | "--quarantined"
+                            | "--strict"
+                    )
                     | (
                         "rollback",
                         "--workspace" | "--to-bundle" | "--expected-sha256"
@@ -853,6 +898,12 @@ fn validate_flags(command: &str, args: &[String]) -> Result<(), String> {
             .filter(|v| !v.trim().is_empty() && (inline.is_some() || !v.starts_with('-')))
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag {
+            "--domain-scope-hint" if !openharness_protocol::valid_domain_scope(value) => {
+                return Err("invalid --domain-scope-hint".into());
+            }
+            "--quarantined" if !openharness_core::valid_bundle_sha256(value) => {
+                return Err("invalid --quarantined SHA-256".into());
+            }
             "--thinking" => {
                 config::parse_thinking(value)?;
             }

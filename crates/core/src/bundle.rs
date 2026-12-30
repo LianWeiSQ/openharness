@@ -3,7 +3,7 @@
 //! distribution channel or separately pinned digest.
 use crate::{ExperienceBank, ExperienceConfig, ExperienceRecord};
 use openharness_protocol::canonical_json_fingerprint;
-use openharness_tools::{CommandPolicy, WorkspaceBoundary};
+use openharness_tools::{CommandPolicy, SecretRedactor, WorkspaceBoundary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,6 +26,7 @@ pub enum BundleFileRole {
     SystemPrompt,
     ToolsManifest,
     HooksManifest,
+    RoutingManifest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,8 +62,18 @@ pub struct BundleManifest {
 pub struct VerifiedAssetBundle {
     pub root: PathBuf,
     pub manifest: BundleManifest,
+    pub resolved_preset: Option<String>,
+    pub runtime_policy: Option<BundleRuntimePolicy>,
+    pub routing_manifest: Option<crate::RoutingManifest>,
+    pub(crate) routing_patterns: Vec<regex::Regex>,
+    /// Standalone snapshots may contain legacy records scrubbed at recall.
+    /// A library rejects such inputs before admitting any member.
+    pub(crate) contains_secrets: bool,
     pub command_policy: Option<openharness_tools::CommandPolicy>,
     pub experience_bank: Option<crate::ExperienceBank>,
+    /// Keep declarations until after inheritance. A deprecated child record
+    /// must replace its ancestor before the recall index drops it.
+    pub(crate) declared_experiences: Vec<ExperienceRecord>,
     pub experience_config: Option<crate::ExperienceConfig>,
     pub tools_manifest: Option<openharness_tools::ToolsManifest>,
     pub hooks_manifest: Option<openharness_tools::HooksManifest>,
@@ -89,6 +100,21 @@ pub enum BundleError {
         actual: String,
     },
     InvalidPolicy(String),
+    InvalidLibrary(String),
+    MissingParentBundle {
+        bundle_sha256: String,
+        parent_sha256: String,
+    },
+    InheritanceCycle(String),
+    InheritanceDepthExceeded {
+        max: usize,
+        actual: usize,
+    },
+    InvalidInheritanceScope {
+        parent_scope: String,
+        child_scope: String,
+    },
+    PolicyEscalationForbidden(String),
 }
 
 impl std::fmt::Display for BundleError {
@@ -103,12 +129,20 @@ impl From<std::io::Error> for BundleError {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BundleRuntimePolicy {
+    pub max_steps: Option<u64>,
+    pub max_before_finish_vetoes_per_turn: Option<u64>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
     preset: Option<String>,
     command_policy: Option<CommandPolicy>,
     experience: Option<ExperienceConfig>,
+    runtime: Option<BundleRuntimePolicy>,
 }
 
 fn text_file(boundary: &WorkspaceBoundary, name: &str) -> Result<Vec<u8>, BundleError> {
@@ -145,10 +179,14 @@ fn text_file(boundary: &WorkspaceBoundary, name: &str) -> Result<Vec<u8>, Bundle
         if metadata.permissions().mode() & 0o111 != 0 {
             return Err(BundleError::ExecutableFileForbidden(name.into()));
         }
-        if name == "hooks_manifest.json" && metadata.permissions().mode() & 0o7777 != 0o644 {
-            return Err(BundleError::InvalidManifest(
-                "hooks_manifest.json must have mode 0644".into(),
-            ));
+        if matches!(
+            name,
+            "tools_manifest.json" | "hooks_manifest.json" | "routing_manifest.json"
+        ) && metadata.permissions().mode() & 0o7002 != 0
+        {
+            return Err(BundleError::InvalidManifest(format!(
+                "{name} must not be world-writable or have special mode bits"
+            )));
         }
     }
     Ok(fs::read(resolved)?)
@@ -216,12 +254,11 @@ impl VerifiedAssetBundle {
             }
             _ => return Err(BundleError::UnsupportedSchema(manifest.schema_version)),
         }
-        if manifest.parent_sha256.as_ref().is_some_and(|s| {
-            s.len() != 64
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        }) {
+        if manifest
+            .parent_sha256
+            .as_deref()
+            .is_some_and(|s| !crate::valid_bundle_sha256(s))
+        {
             return Err(BundleError::InvalidManifest("invalid parent_sha256".into()));
         }
         let mut paths = BTreeSet::new();
@@ -246,11 +283,17 @@ impl VerifiedAssetBundle {
         let mut policy = None;
         let mut config = None;
         let mut bank = None;
+        let mut declared_experiences = Vec::new();
         let mut tools_manifest = None;
         let mut hooks_manifest = None;
+        let mut routing_manifest = None;
+        let mut routing_patterns = Vec::new();
+        let mut runtime_policy = None;
         let mut experiences_bytes = None;
         let mut policy_toml = None;
         let mut has_policy = false;
+        let redactor = SecretRedactor::new();
+        let mut contains_secrets = redactor.redact_value(&serde_json::json!(manifest)).1 > 0;
         for entry in &manifest.files {
             let data = text_file(&boundary, &entry.path)?;
             let actual = format!("{:x}", Sha256::digest(&data));
@@ -266,6 +309,8 @@ impl VerifiedAssetBundle {
             if text.contains('\0') || text.starts_with("#!") {
                 return Err(BundleError::ExecutableFileForbidden(entry.path.clone()));
             }
+            let secret_in_file = redactor.redact(text).count != 0;
+            contains_secrets |= secret_in_file;
             match entry.role {
                 BundleFileRole::Policy if !has_policy && entry.path == "policy.toml" => {
                     has_policy = true;
@@ -277,6 +322,15 @@ impl VerifiedAssetBundle {
                     }
                     preset = preset.or(file.preset);
                     policy = file.command_policy;
+                    runtime_policy = file.runtime;
+                    if let Some(runtime) = &runtime_policy
+                        && (runtime.max_steps.is_some_and(|n| !(1..=256).contains(&n))
+                            || runtime
+                                .max_before_finish_vetoes_per_turn
+                                .is_some_and(|n| !(1..=5).contains(&n)))
+                    {
+                        return Err(BundleError::InvalidPolicy("invalid runtime budget".into()));
+                    }
                     config = file.experience;
                     if let Some(c) = &config {
                         c.validate().map_err(BundleError::InvalidPolicy)?;
@@ -285,7 +339,7 @@ impl VerifiedAssetBundle {
                 BundleFileRole::Experiences
                     if bank.is_none() && entry.path == "experiences.jsonl" =>
                 {
-                    let records = text
+                    declared_experiences = text
                         .lines()
                         .filter(|l| !l.trim().is_empty())
                         .map(|line| {
@@ -297,7 +351,11 @@ impl VerifiedAssetBundle {
                                 })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    bank = Some(ExperienceBank::from_records(records));
+                    contains_secrets |= redactor
+                        .redact_value(&serde_json::json!(declared_experiences))
+                        .1
+                        > 0;
+                    bank = Some(ExperienceBank::from_records(declared_experiences.clone()));
                     experiences_bytes = Some(data);
                 }
                 BundleFileRole::ToolsManifest
@@ -310,7 +368,7 @@ impl VerifiedAssetBundle {
                             "secret detected in tools_manifest.json".into(),
                         )
                     };
-                    if openharness_tools::SecretRedactor::new().redact(text).count != 0 {
+                    if secret_in_file {
                         return Err(secret());
                     }
                     let tools: openharness_tools::ToolsManifest = serde_json::from_str(text)
@@ -336,7 +394,7 @@ impl VerifiedAssetBundle {
                             "secret detected in hooks_manifest.json".into(),
                         )
                     };
-                    if openharness_tools::SecretRedactor.redact(text).count != 0 {
+                    if secret_in_file {
                         return Err(secret());
                     }
                     let hooks: openharness_tools::HooksManifest = serde_json::from_str(text)
@@ -351,6 +409,28 @@ impl VerifiedAssetBundle {
                         }
                     })?;
                     hooks_manifest = Some(hooks);
+                }
+                BundleFileRole::RoutingManifest
+                    if routing_manifest.is_none()
+                        && manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                        && entry.path == "routing_manifest.json" =>
+                {
+                    if secret_in_file {
+                        return Err(BundleError::InvalidManifest(
+                            "secret detected in routing_manifest.json".into(),
+                        ));
+                    }
+                    let routing: crate::RoutingManifest =
+                        serde_json::from_str(text).map_err(|_| {
+                            BundleError::InvalidManifest("invalid routing_manifest.json".into())
+                        })?;
+                    if redactor.redact_value(&serde_json::json!(routing)).1 > 0 {
+                        return Err(BundleError::InvalidManifest(
+                            "secret detected in routing_manifest.json".into(),
+                        ));
+                    }
+                    routing_patterns = routing.validate(manifest.parent_sha256.is_none())?;
+                    routing_manifest = Some(routing);
                 }
                 BundleFileRole::Preset if entry.path == "preset.toml" => {
                     let scenario: crate::ScenarioPreset = toml::from_str(text)
@@ -376,7 +456,8 @@ impl VerifiedAssetBundle {
             .map_err(BundleError::InvalidPolicy)?;
         if has_policy
             && command_policy.is_none()
-            && !(manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION && preset.is_some())
+            && !(manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                && (preset.is_some() || runtime_policy.is_some()))
         {
             return Err(BundleError::InvalidPolicy("missing cluster policy".into()));
         }
@@ -394,6 +475,11 @@ impl VerifiedAssetBundle {
             experience.active_domain_scope = Some(scope.clone());
         }
         let verified = Self {
+            resolved_preset: preset,
+            routing_manifest,
+            routing_patterns,
+            contains_secrets,
+            runtime_policy,
             tools_manifest,
             hooks_manifest,
             manifest_bytes: bytes,
@@ -403,6 +489,7 @@ impl VerifiedAssetBundle {
             manifest,
             command_policy,
             experience_bank: bank,
+            declared_experiences,
             experience_config: config,
         };
         verified.check_tools_policy(false)?;

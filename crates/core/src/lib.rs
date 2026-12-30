@@ -2,6 +2,8 @@
 
 pub mod bundle;
 pub use bundle::*;
+pub mod bundle_router;
+pub use bundle_router::*;
 pub mod compaction;
 pub mod experience;
 pub mod folding;

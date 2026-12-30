@@ -1,11 +1,13 @@
 //! Offline bundle verification and workspace rollback.
-use openharness_core::VerifiedAssetBundle;
+use openharness_core::{BundleLibrary, QuarantineLedger, VerifiedAssetBundle};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-use crate::{CliOutput, flag_value, has_help};
+use crate::{CliOutput, flag_value, has_help, repeated_flag_values};
 
 const HELP: &str = "Usage: openharness bundle verify --bundle <dir> [--strict] [--format text|json]
+       openharness bundle resolve --library <dir> --bundle <dir_or_sha_or_id> [--strict] [--format text|json]
+       openharness bundle route --library <dir> --workspace <ws> --prompt <text> [--domain-scope-hint <scope>] [--quarantine-file <path>] [--quarantined <sha>]... [--strict] [--format text|json]
        openharness bundle rollback --workspace <dir> --to-bundle <dir> [--expected-sha256 <sha>] [--format text|json]
 ";
 
@@ -40,6 +42,47 @@ pub(super) fn run(args: &[String]) -> CliOutput {
 
 fn execute(args: &[String]) -> Result<Value, String> {
     let required = |flag: &str| flag_value(args, flag).ok_or_else(|| format!("missing {flag}"));
+    let strict = args.iter().any(|s| s == "--strict");
+    if matches!(args[0].as_str(), "resolve" | "route") {
+        let library = BundleLibrary::load_and_verify(Path::new(&required("--library")?), strict)
+            .map_err(|e| e.to_string())?;
+        if args[0] == "resolve" {
+            let b = library
+                .resolve(&required("--bundle")?)
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({
+                "resolved":true,"bundle_id":b.leaf.manifest.bundle_id,"bundle_sha256":b.leaf.manifest.bundle_sha256,
+                "effective_sha256":b.effective_sha256,"domain_scope":b.domain_scope,"depth":b.depth,
+                "inheritance_chain_sha256s":b.inheritance_chain_sha256s,"inheritance_chain_ids":b.inheritance_chain_ids,
+                "effective_tool_names":b.tool_names(),"disabled_tool_names":b.disabled_tool_names,
+                "effective_hook_names":b.hook_names(),"disabled_hook_names":b.disabled_hook_names,
+                "effective_experience_count":b.experience_bank.records().len(),"effective_preset":b.preset
+            }));
+        }
+        let mut quarantined = if let Some(path) = flag_value(args, "--quarantine-file") {
+            QuarantineLedger::read_file(Path::new(&path)).map_err(|e| e.to_string())?
+        } else {
+            Default::default()
+        };
+        quarantined.extend(repeated_flag_values(args, "--quarantined"));
+        let route = library
+            .route(
+                Path::new(&required("--workspace")?),
+                &required("--prompt")?,
+                flag_value(args, "--domain-scope-hint").as_deref(),
+                &quarantined,
+            )
+            .map_err(|e| e.to_string())?;
+        let b = route.effective;
+        let mut result = json!(route.trace);
+        result["effective_sha256"] = json!(b.effective_sha256);
+        result["depth"] = json!(b.depth);
+        result["inheritance_chain_ids"] = json!(b.inheritance_chain_ids);
+        result["effective_tool_names"] = json!(b.tool_names());
+        result["effective_hook_names"] = json!(b.hook_names());
+        result["candidates"] = json!(route.candidates);
+        return Ok(result);
+    }
     let verify = args[0] == "verify";
     let dir = required(if verify { "--bundle" } else { "--to-bundle" })?;
     let bundle =
@@ -60,11 +103,12 @@ fn execute(args: &[String]) -> Result<Value, String> {
         .flat_map(|m| m.hooks.iter().map(|h| &h.name))
         .collect();
     bundle
-        .check_tools_policy(args.iter().any(|s| s == "--strict"))
+        .check_tools_policy(strict)
         .map_err(|e| e.to_string())?;
     if verify {
         return Ok(
             json!({"verified":true,"bundle_id":m.bundle_id,"version":m.version,
+            "has_routing_manifest":bundle.routing_manifest.is_some(),
             "bundle_sha256":m.bundle_sha256,"parent_sha256":m.parent_sha256,"domain_scope":m.domain_scope,
             "experience_count":count,"custom_tool_count":names.len(),"lifecycle_hook_count":hook_names.len()}),
         );

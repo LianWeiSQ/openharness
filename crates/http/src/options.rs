@@ -24,6 +24,7 @@ struct Rule {
 
 #[derive(Deserialize, Serialize)]
 struct Options {
+    domain_scope_hint: Option<String>,
     preset: Option<String>,
     command_policy_profile: Option<String>,
     allowed_namespaces: Option<Vec<String>>,
@@ -131,6 +132,13 @@ impl Options {
             };
         }
         let options: Self = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+        if options
+            .domain_scope_hint
+            .as_deref()
+            .is_some_and(|s| !openharness_protocol::valid_domain_scope(s))
+        {
+            return Err("invalid domain_scope_hint".into());
+        }
         if let Some(patch) = &options.experience {
             serde_json::from_value::<ExperienceConfig>(Value::Object(patch.clone()))
                 .map_err(|e| format!("invalid experience settings: {e}"))?
@@ -221,6 +229,14 @@ fn policy_layer(
         "max_before_finish_vetoes_per_turn",
         "bundle",
         "bundle_manifest_sha256",
+        "bundle_library",
+        "routing_manifest",
+        "routed_bundle_sha256",
+        "inheritance_chain_sha256s",
+        "quarantine_file",
+        "quarantined_bundles",
+        "routing",
+        "bundle_routing",
         "parent_sha256",
         "strict",
     ]
@@ -308,6 +324,15 @@ fn policy_layer(
 }
 
 fn check_host(config: &SidecarConfig, options: &Options) -> Result<(), OptionsError> {
+    if config.bundle_library.is_some()
+        && (options.permission_rules.is_some()
+            || options
+                .experience
+                .as_ref()
+                .is_some_and(|v| v.contains_key("active_domain_scope")))
+    {
+        return Err(OptionsError::PolicyOverride);
+    }
     if config.strict {
         // SDKs may echo preset defaults. Only reject changes to the locked policy.
         let expected = config
@@ -390,13 +415,7 @@ pub(super) fn prepare_turn(
     let options = Options::parse(body, &session.metadata)?;
     check_host(config, &options)?;
     let mut turn = TurnConfig::new(&session.directory, &session.id, turn_id, prompt);
-    let mut experience = json!(config.experience);
-    if let Some(patch) = options.experience {
-        for (key, value) in patch {
-            experience[key] = value;
-        }
-    }
-    turn.experience = serde_json::from_value(experience).map_err(|e| e.to_string())?;
+    turn.experience.clone_from(&config.experience);
     turn.trace_id = options.trace_id;
     turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();
     turn.permission_ruleset = config.permission_ruleset.clone();
@@ -425,6 +444,25 @@ pub(super) fn prepare_turn(
     {
         turn.permission_ruleset = ruleset;
     }
+    let runtime_policy = if let Some(library) = &config.bundle_library {
+        library.prepare_turn(
+            &mut turn,
+            &config.session_root,
+            options
+                .domain_scope_hint
+                .as_deref()
+                .or(config.domain_scope_hint.as_deref()),
+        )?
+    } else {
+        config.runtime_policy.clone()
+    };
+    if let Some(patch) = options.experience {
+        let mut experience = json!(turn.experience);
+        for (key, value) in patch {
+            experience[key] = value;
+        }
+        turn.experience = serde_json::from_value(experience).map_err(|e| e.to_string())?;
+    }
     let mut permissions = turn.permissions();
     for rule in options.permission_rules.unwrap_or_default() {
         permissions.add_rule(permission_rule(
@@ -441,6 +479,9 @@ pub(super) fn prepare_turn(
             .and_then(TaskComplexity::parse),
         options.max_steps,
     );
+    if let Some(runtime) = runtime_policy {
+        runtime.apply(&mut turn);
+    }
     turn.guard.closeout.required_files = options.required_files.unwrap_or_default();
     turn.guard.closeout.required_commands = options.required_commands.unwrap_or_default();
     if let Some(v) = options.remaining_step_warn_threshold {

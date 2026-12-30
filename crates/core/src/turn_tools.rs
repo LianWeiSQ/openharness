@@ -52,22 +52,33 @@ impl<'a> TurnTools<'a> {
         ctx.active_domain_scope
             .clone_from(&config.experience.active_domain_scope);
         ctx.bundled_tools.clone_from(&config.bundled_tools);
-        if ctx.allow_custom_tool
+        // Routed empty generations must also replace the previous leaf,
+        // including after a switch to a more restrictive preset.
+        let routed = config.bundle_routing.is_some();
+        if (ctx.allow_custom_tool || routed)
             && (ctx.bundled_tools.is_some() || config.bundle_manifest_sha256.is_some())
         {
             let empty = openharness_tools::ToolsManifest::default();
-            let manifest = ctx.bundled_tools.as_ref().unwrap_or(&empty);
+            let manifest = ctx
+                .bundled_tools
+                .as_ref()
+                .filter(|_| ctx.allow_custom_tool)
+                .unwrap_or(&empty);
             let digest = config.bundle_manifest_sha256.clone().unwrap_or_else(|| {
                 openharness_protocol::canonical_json_fingerprint(&json!(manifest))
             });
             openharness_tools::mount_workspace_tools(&config.workspace, manifest, &digest)
                 .map_err(|e| format!("cannot mount workspace tools: {e}"))?;
         }
-        if ctx.allow_lifecycle_hooks
+        if (ctx.allow_lifecycle_hooks || routed)
             && (ctx.bundled_hooks.is_some() || config.bundle_manifest_sha256.is_some())
         {
             let empty = openharness_tools::HooksManifest::default();
-            let manifest = ctx.bundled_hooks.as_ref().unwrap_or(&empty);
+            let manifest = ctx
+                .bundled_hooks
+                .as_ref()
+                .filter(|_| ctx.allow_lifecycle_hooks)
+                .unwrap_or(&empty);
             let digest = config.bundle_manifest_sha256.clone().unwrap_or_else(|| {
                 openharness_protocol::canonical_json_fingerprint(&json!(manifest))
             });
@@ -83,7 +94,8 @@ impl<'a> TurnTools<'a> {
             json!(store.artifacts_dir(&config.session_id)),
         );
         let mut remote = BTreeMap::new();
-        let offline = config.preset.as_deref() == Some("airgap-diag")
+        let offline = config.route_offline
+            || config.preset.as_deref() == Some("airgap-diag")
             || config
                 .command_policy
                 .as_ref()
@@ -142,6 +154,7 @@ impl<'a> TurnTools<'a> {
         );
         schemas.retain(|s| s.name != CUSTOM_TOOL_ID || self.ctx.allow_custom_tool);
         schemas.retain(|s| s.name != LIFECYCLE_HOOK_TOOL_ID || self.ctx.allow_lifecycle_hooks);
+        schemas.retain(|s| !self.config.route_disabled_schemas.contains(&s.name));
         schemas.sort_by(|a, b| a.name.cmp(&b.name));
         schemas
     }

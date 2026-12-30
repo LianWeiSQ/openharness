@@ -121,9 +121,32 @@ pub struct KernelProtection {
     pub hook_runtime_errors: u64,
     #[serde(default)]
     pub hook_veto_exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_bundle_sha256: Option<String>,
+    #[serde(default)]
+    pub inheritance_chain_sha256s: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reason: Option<BundleRouteReason>,
+    #[serde(default)]
+    pub ood_fallback_to_base: bool,
+    #[serde(default)]
+    pub quarantined_skipped_sha256s: Vec<String>,
 }
 
 impl KernelProtection {
+    pub fn with_routing(mut self, route: Option<&BundleRouteTrace>) -> Self {
+        if let Some(route) = route {
+            self.routed_bundle_sha256 = Some(route.routed_bundle_sha256.clone());
+            self.inheritance_chain_sha256s
+                .clone_from(&route.inheritance_chain_sha256s);
+            self.route_reason = Some(route.route_reason);
+            self.ood_fallback_to_base = route.ood_fallback_to_base;
+            self.quarantined_skipped_sha256s
+                .clone_from(&route.quarantined_skipped_sha256s);
+        }
+        self
+    }
+
     pub fn lineage(&self) -> Value {
         serde_json::json!({
             "active_bundle_sha256": self.active_bundle_sha256,
@@ -151,6 +174,40 @@ pub fn valid_domain_scope(scope: &str) -> bool {
         && scope
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_-".contains(&b))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleRouteReason {
+    MatchedSubclass,
+    OodFallbackToBase,
+    QuarantineFallbackToAncestor,
+    QuarantineFallbackToBase,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BundleRouteTrace {
+    pub routed_bundle_sha256: String,
+    pub routed_bundle_id: String,
+    pub effective_domain_scope: String,
+    pub inheritance_chain_sha256s: Vec<String>,
+    pub route_reason: BundleRouteReason,
+    pub ood_fallback_to_base: bool,
+    pub score: f64,
+    #[serde(default)]
+    pub quarantined_skipped_sha256s: Vec<String>,
+}
+
+/// Equality or descent by a complete scope segment. A scoped child cannot widen to global.
+pub fn is_scope_refinement(parent_scope: &str, child_scope: &str) -> bool {
+    valid_domain_scope(parent_scope)
+        && valid_domain_scope(child_scope)
+        && (parent_scope == "global"
+            || child_scope != "global"
+                && (child_scope == parent_scope
+                    || child_scope
+                        .strip_prefix(parent_scope)
+                        .is_some_and(|s| s.starts_with('/'))))
 }
 
 /// A scoped session inherits records from complete ancestor segments only.
