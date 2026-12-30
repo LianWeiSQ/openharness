@@ -64,6 +64,7 @@ pub struct SidecarConfig {
     pub parent_sha256: Option<String>,
     pub bundle_manifest_sha256: Option<String>,
     pub bundled_tools: Option<openharness_tools::ToolsManifest>,
+    pub bundled_hooks: Option<openharness_tools::HooksManifest>,
     pub experience_bank: Option<Arc<ExperienceBank>>,
     pub host: String,
     pub port: u16,
@@ -104,6 +105,7 @@ impl SidecarConfig {
             parent_sha256: None,
             bundle_manifest_sha256: None,
             bundled_tools: None,
+            bundled_hooks: None,
             experience_bank: None,
             context_token_budget: None,
             fallback_models: Vec::new(),
@@ -204,17 +206,30 @@ impl SharedState {
         )?
         .filter(|p| p.enabled);
         config.experience.validate()?;
-        if config
-            .bundled_tools
-            .as_ref()
-            .is_some_and(|m| !m.tools.is_empty())
-            && (config.strict
-                || config
-                    .command_policy
-                    .as_ref()
-                    .is_some_and(|p| p.strict_disable_shell))
+        if config.strict
+            || config
+                .command_policy
+                .as_ref()
+                .is_some_and(|p| p.strict_disable_shell)
         {
-            return Err("tools_manifest is forbidden under strict or shell-disabled policy".into());
+            if config
+                .bundled_hooks
+                .as_ref()
+                .is_some_and(|m| !m.hooks.is_empty())
+            {
+                return Err(
+                    "hooks_manifest is forbidden under strict or shell-disabled policy".into(),
+                );
+            }
+            if config
+                .bundled_tools
+                .as_ref()
+                .is_some_and(|m| !m.tools.is_empty())
+            {
+                return Err(
+                    "tools_manifest is forbidden under strict or shell-disabled policy".into(),
+                );
+            }
         }
         fs::create_dir_all(&config.workspace)
             .map_err(|err| format!("failed to ensure workspace dir: {err}"))?;
@@ -793,6 +808,7 @@ fn policy_summary(config: &SidecarConfig) -> Value {
         };
         let mut disabled = policy.disabled_tools.clone();
         disabled.insert(openharness_tools::CUSTOM_TOOL_ID.into());
+        disabled.insert(openharness_tools::LIFECYCLE_HOOK_TOOL_ID.into());
         if policy.strict_disable_shell {
             disabled.insert("bash".into());
         }
@@ -807,7 +823,10 @@ fn policy_summary(config: &SidecarConfig) -> Value {
         summary["denied_resources"] = json!(denied);
     }
     if config.strict && active.is_none() {
-        summary["disabled_tools"] = json!([openharness_tools::CUSTOM_TOOL_ID]);
+        summary["disabled_tools"] = json!([
+            openharness_tools::CUSTOM_TOOL_ID,
+            openharness_tools::LIFECYCLE_HOOK_TOOL_ID
+        ]);
     }
     if let (Some((id, version)), Some(digest)) =
         (&config.bundle_identity, &config.bundle_manifest_sha256)

@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +32,8 @@ pub struct WatchdogTurnSummary {
     pub turn_id: String,
     pub active_bundle_sha256: Option<String>,
     pub health_score: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_runtime_error: bool,
     pub reasons: Vec<String>,
 }
 
@@ -507,9 +509,12 @@ impl FileSessionStore {
                 .join("watchdog_state.json");
             let tmp =
                 path.with_extension(format!("{}-{}.tmp", lease.fencing_token_value(), now_ms()));
-            let file = fs::File::create_new(&tmp)?;
-            serde_json::to_writer(&file, window)?;
-            file.sync_all()?;
+            let mut file = fs::File::create_new(&tmp)?;
+            serde_json::to_writer(&mut file, window)?;
+            file.flush()?;
+            if self.sync_policy == SyncPolicy::EveryRecord {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(tmp, path)?;
             Ok(())

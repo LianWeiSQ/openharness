@@ -215,6 +215,10 @@ fn policy_layer(
         "bundled_tools",
         "allow_custom_tool",
         "tools_manifest",
+        "bundled_hooks",
+        "allow_lifecycle_hooks",
+        "hooks_manifest",
+        "max_before_finish_vetoes_per_turn",
         "bundle",
         "bundle_manifest_sha256",
         "parent_sha256",
@@ -408,6 +412,7 @@ pub(super) fn prepare_turn(
     }
     turn.strict = config.strict;
     turn.bundled_tools.clone_from(&config.bundled_tools);
+    turn.bundled_hooks.clone_from(&config.bundled_hooks);
     turn.parent_sha256.clone_from(&config.parent_sha256);
     turn.command_policy = policy;
     turn.bundle_manifest_sha256

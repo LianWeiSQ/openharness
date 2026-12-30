@@ -634,7 +634,10 @@ impl DurableExecutionStore {
             Some(Stop::AwaitingApproval) => ExecutionStatus::Waiting,
             Some(Stop::Completed) => ExecutionStatus::Completed,
             Some(
-                Stop::StepBudgetExhausted | Stop::CloseoutArtifactsMissing | Stop::OutputTruncated,
+                Stop::StepBudgetExhausted
+                | Stop::CloseoutArtifactsMissing
+                | Stop::OutputTruncated
+                | Stop::HookVetoExhausted,
             ) => ExecutionStatus::Incomplete,
             Some(Stop::Cancelled) => ExecutionStatus::Cancelled,
             Some(Stop::Failed) => ExecutionStatus::Failed,

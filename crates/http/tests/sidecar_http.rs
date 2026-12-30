@@ -1778,7 +1778,10 @@ fn policy_summary_is_authenticated_and_projects_only_public_fields() {
     assert_eq!(summary["host_locked"], true);
     assert_eq!(summary["enabled"], true);
     assert_eq!(summary["strict_disable_shell"], true);
-    assert_eq!(summary["disabled_tools"], json!(["bash", "custom_tool"]));
+    assert_eq!(
+        summary["disabled_tools"],
+        json!(["bash", "custom_tool", "lifecycle_hook"])
+    );
     assert_eq!(summary["default_action"], "deny");
     for (field, item) in [
         ("allow_read_rules", "k8s_read_get"),
@@ -2511,14 +2514,16 @@ fn custom_tool_wire_schema_is_stable_and_watchdog_precedes_terminal_event() {
 
 #[test]
 fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
-    for preset in ["guarded-fix", "k8s-triage"] {
+    for preset in ["guarded-fix", "k8s-triage", "gpu-doctor", "airgap-diag"] {
         let root = temp_dir("custom-disabled");
         let mut cfg = SidecarConfig::new(&root);
         cfg.port = 0;
         cfg.preset = Some(preset.into());
         cfg.strict = preset == "guarded-fix";
         if !cfg.strict {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bundles/k8s-triage");
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bundles")
+                .join(preset);
             let bundle =
                 openharness_core::VerifiedAssetBundle::load_and_verify(&path).expect("bundle");
             cfg.command_policy = bundle.command_policy;
@@ -2528,11 +2533,18 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
             vec![
                 (
                     200,
-                    calls(vec![tool(
-                        "forged",
-                        "custom_tool",
-                        json!({"action":"register","name":"invalid"}),
-                    )]),
+                    calls(vec![
+                        tool(
+                            "forged",
+                            "custom_tool",
+                            json!({"action":"register","name":"invalid"}),
+                        ),
+                        tool(
+                            "forged_hook",
+                            "lifecycle_hook",
+                            json!({"action":"register","name":"invalid"}),
+                        ),
+                    ]),
                 ),
                 (200, answer("done")),
             ],
@@ -2541,7 +2553,10 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
                     .as_array()
                     .expect("schemas")
                     .iter()
-                    .all(|t| t["function"]["name"] != "custom_tool")
+                    .all(|t| {
+                        t["function"]["name"] != "custom_tool"
+                            && t["function"]["name"] != "lifecycle_hook"
+                    })
             },
         );
         let handle = SidecarServer::spawn(cfg).expect("sidecar");
@@ -2549,11 +2564,20 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
         test_session(&addr, &url, preset);
         for patch in [
             json!({"allow_custom_tool":true}),
+            json!({"allow_lifecycle_hooks":true}),
+            json!({"hooks_manifest":{}}),
+            json!({"bundled_hooks":{}}),
+            json!({"max_before_finish_vetoes_per_turn":99}),
+            json!({"metadata":{"hooks_manifest":null}}),
             json!({"bundled_tools":{}}),
             json!({"strict":false}),
         ] {
             assert_eq!(
-                post(&addr, "/v1/sessions", patch, 403)["code"],
+                post(&addr, "/v1/sessions", patch.clone(), 403)["code"],
+                "policy_override_forbidden"
+            );
+            assert_eq!(
+                post(&addr, "/v1/sessions/test/turns", patch, 403)["code"],
                 "policy_override_forbidden"
             );
         }
@@ -2564,13 +2588,128 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
             200,
         );
         assert_eq!(
-            turn["kernel_protection"]["policy_blocked_commands"], 1,
+            turn["kernel_protection"]["policy_blocked_commands"], 2,
             "{turn}"
         );
         assert_eq!(turn["status"], "completed");
         assert!(!root.join(".openharness/tools").exists());
+        assert!(!root.join(".openharness/hooks").exists());
         mock.join().expect("provider");
         drop(handle);
         fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
+fn lifecycle_hook_sse_steering_and_terminal_state_share_the_same_wire_schema() {
+    let register = |name: &str, phase: &str, targets: Value, source: &str| {
+        tool(
+            name,
+            "lifecycle_hook",
+            json!({"action":"register","name":name,"description":"verify",
+            "runtime":"sh","self_test_cmd":"true","source_code":source,"phase":phase,"target_tools":targets}),
+        )
+    };
+    let block = r#"echo '{"decision":"block","reason":"verify first"}'"#;
+    let warning = r#"echo '{"decision":"allow","append_warning":"review result"}'"#;
+    let broken =
+        r#"case "$(cat)" in *__probe__*) echo '{"decision":"allow"}' ;; *) exit 1 ;; esac"#;
+    let (turns, requests, _, events) = captured_turns(
+        vec![
+            calls(vec![
+                register("guard", "pre_tool_use", json!(["write"]), block),
+                register("warn", "post_tool_use", json!(["ls"]), warning),
+                register("broken", "post_tool_use", json!(["ls"]), broken),
+            ]),
+            calls(vec![tool(
+                "unsafe",
+                "write",
+                json!({"file_path":"unsafe_publish.flag","content":"no"}),
+            )]),
+            calls(vec![tool("inspect", "ls", json!({}))]),
+            calls(vec![tool(
+                "remove",
+                "lifecycle_hook",
+                json!({"action":"remove","name":"guard"}),
+            )]),
+            answer("done"),
+            calls(vec![register("poison", "before_finish", json!([]), block)]),
+            answer("early"),
+            answer("still early"),
+            answer("again"),
+        ],
+        json!({"preset":"open-evolve","max_steps":12}),
+        vec![json!({"prompt":"verify"}), json!({"prompt":"finish"})],
+    );
+    for request in &requests {
+        assert_eq!(request["tools"], requests[0]["tools"]);
+    }
+    let schema = requests[0]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["function"]["name"] == "lifecycle_hook")
+        .expect("hook");
+    let params = &schema["function"]["parameters"];
+    assert_eq!(
+        params["properties"]["action"]["enum"],
+        json!(["register", "list", "remove"])
+    );
+    assert_eq!(params["additionalProperties"], false);
+    let first = &turns[0]["kernel_protection"];
+    assert_eq!(
+        first["lifecycle_hooks_registered"],
+        json!(["guard", "warn", "broken"])
+    );
+    assert_eq!(
+        first["tools_sha256"],
+        turns[1]["kernel_protection"]["tools_sha256"]
+    );
+    assert_eq!(first["hook_runtime_errors"], 1);
+    assert_eq!(first["hook_pre_tool_blocks"], 1);
+    assert_eq!(first["hook_post_tool_warnings"], 2);
+    for method in [
+        "lifecycle_hook/registered",
+        "lifecycle_hook/removed",
+        "hook/pre_tool_blocked",
+        "hook/post_tool_warning",
+        "hook/runtime_error",
+    ] {
+        assert!(events[0].contains(&format!("event: {method}")), "{method}");
+    }
+    let steering = requests[3]["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .expect("warning");
+    assert_eq!(steering["role"], "user");
+    assert!(
+        steering["content"]
+            .as_str()
+            .expect("text")
+            .contains("review result")
+    );
+    assert_eq!(turns[1]["status"], "incomplete");
+    assert_eq!(turns[1]["stop_reason"], "hook_veto_exhausted");
+    assert_eq!(turns[1]["kernel_protection"]["hook_veto_exhausted"], true);
+    assert_eq!(
+        events[1]
+            .matches("event: hook/before_finish_vetoed")
+            .count(),
+        2
+    );
+    assert!(events[1].contains("event: hook/veto_budget_exhausted"));
+    assert!(events[1].contains("event: watchdog/degradation_detected"));
+    // Request 6 is the first finish attempt, after registration at index 5.
+    for pair in requests[6..].windows(2) {
+        let previous = pair[0]["messages"].as_array().expect("earlier");
+        let next = pair[1]["messages"].as_array().expect("later");
+        assert!(next.starts_with(previous));
+        assert!(
+            next.last().expect("steering")["content"]
+                .as_str()
+                .expect("text")
+                .contains("BEFORE_FINISH HOOK BLOCKED")
+        );
     }
 }

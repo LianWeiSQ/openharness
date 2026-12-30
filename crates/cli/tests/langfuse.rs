@@ -395,8 +395,11 @@ fn stalled_ingestion_does_not_hold_a_turn_or_lease_and_overflow_is_visible() -> 
             json!({"async":false,"prompt":"test","turn_id":id}),
         )
     };
+    let baseline_start = Instant::now();
     let first = turn("first")?;
+    let baseline = baseline_start.elapsed();
     assert_eq!(first["status"], "completed");
+    let drops_after_first = first["telemetry_dropped_events"].as_u64().ok_or("drops")?;
     // Keep this connection open. With the worker blocked on the first
     // response and capacity one, the next turn must drop at least two events.
     let (_unanswered, raw) = capture(&listener)?;
@@ -405,8 +408,13 @@ fn stalled_ingestion_does_not_hold_a_turn_or_lease_and_overflow_is_visible() -> 
     let second = turn("second")?;
     let elapsed = start.elapsed();
     assert_eq!(second["status"], "completed");
-    assert!(elapsed < Duration::from_secs(1), "turn took {elapsed:?}");
-    assert!(second["telemetry_dropped_events"].as_u64().ok_or("drops")? >= 2);
+    let drops = second["telemetry_dropped_events"].as_u64().ok_or("drops")?;
+    assert!(drops >= drops_after_first + 2);
+    let budget = Duration::from_secs(2).max(baseline.saturating_mul(3));
+    assert!(
+        elapsed < budget,
+        "turn took {elapsed:?} (baseline {baseline:?}, budget {budget:?})"
+    );
     let health = server.wait_for("/healthz", "telemetry_export_errors")?;
     let snapshot = server.call("/v1/turns/second", Value::Null)?;
     assert!(

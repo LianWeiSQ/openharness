@@ -223,6 +223,7 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.command_policy = settings.cluster.policy;
     cfg.experience_bank = settings.cluster.bank;
     cfg.bundled_tools = settings.cluster.bundled_tools;
+    cfg.bundled_hooks = settings.cluster.bundled_hooks;
     cfg.provider = settings.provider;
     cfg.fallback_models = settings.fallbacks;
     cfg.preset = settings.preset;
@@ -362,6 +363,7 @@ fn cmd_run(args: &[String]) -> CliOutput {
     turn_cfg.command_policy = settings.cluster.policy;
     turn_cfg.experience_bank = settings.cluster.bank;
     turn_cfg.bundled_tools = settings.cluster.bundled_tools;
+    turn_cfg.bundled_hooks = settings.cluster.bundled_hooks;
     turn_cfg.provider_name = provider_cfg.provider.clone();
     turn_cfg.model_id = provider_cfg.model.clone();
     if let Some(ruleset) = ruleset {
@@ -486,7 +488,8 @@ fn doctor_payload(
 
     let toolkit = Toolkit::with_builtins();
     let builtin_tools: Vec<String> = toolkit
-        .get_all_tools("local")
+        .registry
+        .tool_schemas("local")
         .into_iter()
         .map(|tool| tool.name)
         .collect();

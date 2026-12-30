@@ -15,6 +15,8 @@ pub struct WatchdogConfig {
     pub tool_failure_rate_threshold: f64,
     pub repeat_block_threshold: u64,
     pub custom_tool_consecutive_fail_limit: u64,
+    pub hook_pre_tool_block_surge_limit: u64,
+    pub hook_runtime_error_limit: u64,
 }
 
 impl Default for WatchdogConfig {
@@ -28,6 +30,8 @@ impl Default for WatchdogConfig {
             tool_failure_rate_threshold: 0.75,
             repeat_block_threshold: 2,
             custom_tool_consecutive_fail_limit: 2,
+            hook_pre_tool_block_surge_limit: 3,
+            hook_runtime_error_limit: 2,
         }
     }
 }
@@ -51,6 +55,16 @@ pub struct WatchdogTurnTelemetry {
     pub custom_tool_invoke_calls: u64,
     pub custom_tool_invoke_failures: u64,
     pub max_custom_tool_consecutive_failures: u64,
+    #[serde(default)]
+    pub hook_pre_tool_blocks: u64,
+    #[serde(default)]
+    pub max_consecutive_hook_pre_tool_blocks: u64,
+    #[serde(default)]
+    pub hook_before_finish_vetoes: u64,
+    #[serde(default)]
+    pub before_finish_veto_exhausted: bool,
+    #[serde(default)]
+    pub hook_runtime_errors: u64,
 }
 
 #[derive(Default)]
@@ -106,14 +120,32 @@ impl RollbackWatchdog {
             score -= 0.40;
             reasons.push("custom_tool_repeated_failure".into());
         }
+        if t.before_finish_veto_exhausted || t.stop_reason == TurnStopReason::HookVetoExhausted {
+            score -= 0.50;
+            reasons.push("hook_before_finish_veto_exhausted".into());
+        }
+        if t.max_consecutive_hook_pre_tool_blocks >= c.hook_pre_tool_block_surge_limit.max(1) {
+            score -= 0.45;
+            reasons.push("hook_pre_tool_block_surge".into());
+        }
+        if t.hook_runtime_errors >= c.hook_runtime_error_limit.max(1) {
+            score -= 0.45;
+            reasons.push("hook_runtime_error_surge".into());
+        } else if t.hook_runtime_errors > 0 {
+            score -= 0.20;
+        }
         let health_score = score.clamp(0.0, 1.0);
         window
             .retain(|s| s.active_bundle_sha256 == t.active_bundle_sha256 && s.turn_id != t.turn_id);
         window.drain(..window.len().saturating_sub(c.window_size.saturating_sub(1)));
-        if health_score < c.window_turn_warn_threshold
-            && window
-                .iter()
-                .any(|s| s.health_score < c.window_turn_warn_threshold)
+        // One runtime error scores 0.80, above the normal warning threshold.
+        let repeated_error =
+            t.hook_runtime_errors > 0 && window.last().is_some_and(|s| s.hook_runtime_error);
+        if repeated_error
+            || health_score < c.window_turn_warn_threshold
+                && window
+                    .iter()
+                    .any(|s| s.health_score < c.window_turn_warn_threshold)
         {
             reasons.push("window_degradation_streak".into());
         }
@@ -121,6 +153,7 @@ impl RollbackWatchdog {
             turn_id: t.turn_id.clone(),
             active_bundle_sha256: t.active_bundle_sha256.clone(),
             health_score,
+            hook_runtime_error: t.hook_runtime_errors > 0,
             reasons: reasons.clone(),
         });
         let degradation_detected =

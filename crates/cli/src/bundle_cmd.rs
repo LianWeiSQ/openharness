@@ -54,14 +54,19 @@ fn execute(args: &[String]) -> Result<Value, String> {
         .iter()
         .flat_map(|t| t.tools.iter().map(|r| &r.name))
         .collect();
+    let hook_names: Vec<_> = bundle
+        .hooks_manifest
+        .iter()
+        .flat_map(|m| m.hooks.iter().map(|h| &h.name))
+        .collect();
+    bundle
+        .check_tools_policy(args.iter().any(|s| s == "--strict"))
+        .map_err(|e| e.to_string())?;
     if verify {
-        bundle
-            .check_tools_policy(args.iter().any(|s| s == "--strict"))
-            .map_err(|e| e.to_string())?;
         return Ok(
             json!({"verified":true,"bundle_id":m.bundle_id,"version":m.version,
             "bundle_sha256":m.bundle_sha256,"parent_sha256":m.parent_sha256,"domain_scope":m.domain_scope,
-            "experience_count":count,"custom_tool_count":names.len()}),
+            "experience_count":count,"custom_tool_count":names.len(),"lifecycle_hook_count":hook_names.len()}),
         );
     }
     if flag_value(args, "--expected-sha256").is_some_and(|sha| sha != m.bundle_sha256) {
@@ -71,9 +76,10 @@ fn execute(args: &[String]) -> Result<Value, String> {
     let root = Path::new(&workspace);
     let settings = workspace_settings(root, &bundle)?;
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let removed = openharness_tools::restore_workspace_assets(
+    let (removed, removed_hooks) = openharness_tools::restore_workspace_assets(
         root,
         bundle.tools_manifest.as_ref(),
+        bundle.hooks_manifest.as_ref(),
         &m.bundle_sha256,
         bundle.experiences_bytes.as_deref(),
         &bundle.manifest_bytes,
@@ -83,7 +89,8 @@ fn execute(args: &[String]) -> Result<Value, String> {
     Ok(
         json!({"rolled_back":true,"target_bundle_sha256":m.bundle_sha256,
         "target_parent_sha256":m.parent_sha256,"domain_scope":m.domain_scope,
-        "restored_experience_count":count,"restored_tool_names":names,"removed_tool_names":removed}),
+        "restored_experience_count":count,"restored_tool_names":names,"removed_tool_names":removed,
+        "restored_hook_names":hook_names,"removed_hook_names":removed_hooks}),
     )
 }
 
