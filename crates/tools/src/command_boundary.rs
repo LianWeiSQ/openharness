@@ -12,13 +12,10 @@ fn denied(kind: BoundaryErrorKind) -> ToolExecError {
     } else {
         "workspace_boundary_denied"
     };
-    ToolExecError {
-        message: format!(
-            "{code}: bash path is outside the allowed workspace or names a protected file"
-        ),
-        error_kind: Some(code),
-        metadata: Default::default(),
-    }
+    ToolExecError::with_kind(
+        code,
+        format!("{code}: bash path is outside the allowed workspace or names a protected file"),
+    )
 }
 
 fn operand(boundary: &WorkspaceBoundary, cwd: &Path, word: &str) -> ToolExecResult<PathBuf> {
@@ -320,11 +317,10 @@ fn git_args<'a>(
         }
     }
     if args.first().is_some_and(|sub| sub == "push") {
-        return Err(ToolExecError {
-            message: "git_push_denied: git push is disabled by workspace boundary policy".into(),
-            error_kind: Some("git_push_denied"),
-            metadata: Default::default(),
-        });
+        return Err(ToolExecError::with_kind(
+            "git_push_denied",
+            "git_push_denied: git push is disabled by workspace boundary policy",
+        ));
     }
     Ok(args)
 }

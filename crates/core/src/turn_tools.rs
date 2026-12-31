@@ -2,12 +2,13 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use crate::{ToolSurface, TurnConfig};
-use openharness_protocol::{KernelProtection, ToolCall, ToolResult, ToolSchema};
+use openharness_protocol::{KernelProtection, ToolCall, ToolResult, ToolSchema, tool_error_class};
 use openharness_session::{EffectInvocation, FileSessionStore, SessionLease};
 use openharness_tools::{
     BareTimeoutPolicy, CLUSTER_EXEC_TOOL_ID, CUSTOM_TOOL_ID, CommandPolicyDecision,
     HookDecisionKind, HookInvocation, HookPhase, LIFECYCLE_HOOK_TOOL_ID, MAX_HOOK_MESSAGE_CHARS,
     NormalizedClusterCommand, SecretRedactor, ToolContext, Toolkit, WorkspaceBoundary,
+    classify_tool_error,
     mcp::{
         McpTransport, RemoteMcpServerConfig, RemoteMcpToolDescriptor, bridge_tool_output,
         build_tool_descriptors_from_values, discover_mcp_server_tools, mcp_json_rpc,
@@ -221,6 +222,7 @@ impl<'a> TurnTools<'a> {
                         call_id: call.call_id.clone(),
                         output: out.output,
                         error: out.error,
+                        error_class: None,
                         metadata: out.metadata,
                     }
                 }
@@ -228,6 +230,7 @@ impl<'a> TurnTools<'a> {
                     call_id: call.call_id.clone(),
                     output: String::new(),
                     error: Some(error),
+                    error_class: None,
                     metadata: BTreeMap::new(),
                 },
             }
@@ -244,6 +247,7 @@ impl<'a> TurnTools<'a> {
                 result.output
             ));
         }
+        fill_error_class(&mut result, &call.name);
         sanitize_result(&mut result, &call.name);
         result
     }
@@ -267,7 +271,9 @@ impl<'a> TurnTools<'a> {
         self.ctx
             .approved_cluster_exec_call_ids
             .remove(&call.call_id);
-        let result = result?;
+        let mut result = result?;
+        // Preflight failures and legacy receipts can bypass invoke().
+        fill_error_class(&mut result, &call.name);
         protection.redacted_secrets_count = protection.redacted_secrets_count.saturating_add(
             result
                 .metadata
@@ -299,13 +305,14 @@ impl<'a> TurnTools<'a> {
         } else {
             "item/toolCall/completed"
         };
-        emit(
-            method,
-            json!({
-                "step": step, "call_id": call.call_id, "name": call.name,
-                "output_bytes": result.output.len(), "error": result.error, "kernel_protection": protection,
-            }),
-        );
+        let mut params = json!({
+            "step": step, "call_id": call.call_id, "name": call.name,
+            "output_bytes": result.output.len(), "error": result.error, "kernel_protection": protection,
+        });
+        if let Some(class) = &result.error_class {
+            params["error_class"] = json!(class);
+        }
+        emit(method, params);
         Ok(result)
     }
 
@@ -337,6 +344,7 @@ impl<'a> TurnTools<'a> {
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(SecretRedactor.redact_str(&error)),
+                        error_class: None,
                         metadata: BTreeMap::new(),
                     });
                 }
@@ -393,6 +401,21 @@ impl<'a> TurnTools<'a> {
         result.call_id.clone_from(&call.call_id);
         Ok(result)
     }
+}
+
+fn fill_error_class(result: &mut ToolResult, name: &str) {
+    if result.error_class.is_none()
+        && let Some(error) = &result.error
+    {
+        result.error_class = Some(classify_tool_error(name, error, &result.metadata).into());
+    }
+}
+
+pub(crate) fn record_tool_error(protection: &mut KernelProtection, class: &str) {
+    *protection
+        .tool_error_classes
+        .entry(class.into())
+        .or_default() += 1;
 }
 
 fn canonical_remediate_args(cmd: &NormalizedClusterCommand) -> Value {
@@ -502,6 +525,7 @@ fn sanitize_result(result: &mut ToolResult, name: &str) {
 pub(crate) struct HookFeedback {
     pub message: String,
     pub name: String,
+    pub error_class: Option<&'static str>,
     runtime_error: bool,
 }
 
@@ -521,6 +545,13 @@ fn hook_feedback(
         record(&mut protection.hooks_triggered, &name);
         record(&mut protection.hook_scopes_triggered, &attempt.domain_scope);
         let runtime_error = attempt.output.is_none();
+        // Pre-tool vetoes already produce a failed ToolResult. Later failures
+        // stand alone and must not rewrite a completed effect receipt.
+        if phase != HookPhase::PreToolUse
+            && let Some(class) = attempt.error_class
+        {
+            record_tool_error(protection, class);
+        }
         let detail = if let Some(output) = attempt.output {
             if phase == HookPhase::PostToolUse
                 && let Some(warning) = output.append_warning.filter(|s| !s.trim().is_empty())
@@ -550,7 +581,7 @@ fn hook_feedback(
                 "hook/runtime_error",
                 json!({
                     "step":step, "call_id":call.map(|c| &c.call_id), "name":name, "phase":phase,
-                    "domain_scope":attempt.domain_scope, "error_kind":"lifecycle_hook_runtime_error"
+                    "domain_scope":attempt.domain_scope, "error_kind":"lifecycle_hook_runtime_error", "error_class":attempt.error_class
                 }),
             );
             "Hook execution or integrity check failed".into()
@@ -568,6 +599,7 @@ fn hook_feedback(
         feedback.push(HookFeedback {
             name,
             message,
+            error_class: attempt.error_class,
             runtime_error,
         });
     }
@@ -599,17 +631,19 @@ impl TurnTools<'_> {
         } else {
             "lifecycle_hook_blocked"
         };
+        let class = block.error_class.unwrap_or(tool_error_class::UNKNOWN);
         emit(
             "hook/pre_tool_blocked",
             json!({
                 "step":step, "call_id":call.call_id, "tool_id":call.name, "name":block.name,
-                "error_kind":kind,"message":block.message
+                "error_kind":kind,"error_class":class,"message":block.message
             }),
         );
         Some(ToolResult {
             call_id: call.call_id.clone(),
             output: String::new(),
             error: Some(block.message),
+            error_class: Some(class.into()),
             metadata: BTreeMap::from([
                 ("hook_blocked".into(), json!(true)),
                 ("hook_name".into(), json!(block.name)),
@@ -638,12 +672,13 @@ impl TurnTools<'_> {
             emit,
         ) {
             protection.hook_post_tool_warnings += 1;
-            emit(
-                "hook/post_tool_warning",
-                json!({
-                    "step":step,"call_id":call.call_id,"tool_id":call.name,"name":warning.name,"message":warning.message
-                }),
-            );
+            let mut params = json!({
+                "step":step,"call_id":call.call_id,"tool_id":call.name,"name":warning.name,"message":warning.message
+            });
+            if let Some(class) = warning.error_class {
+                params["error_class"] = json!(class);
+            }
+            emit("hook/post_tool_warning", params);
             steering.push(warning.message);
         }
     }

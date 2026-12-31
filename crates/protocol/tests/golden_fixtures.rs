@@ -64,6 +64,7 @@ fn core_protocol_fixture() -> Value {
         call_id: tool_call.call_id.clone(),
         output: "OpenAgent fixture output".to_string(),
         error: None,
+        error_class: None,
         metadata: result_metadata,
     };
     let messages = fixture_messages(&tool_call, &tool_result);

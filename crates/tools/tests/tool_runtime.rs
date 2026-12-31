@@ -266,6 +266,7 @@ fn session_runner_facade_builds_shared_tool_call_events() {
         call_id: "call_read".to_string(),
         output: "ok".to_string(),
         error: None,
+        error_class: None,
         metadata: BTreeMap::from([("bytes".to_string(), json!(12))]),
     };
     let completed =
@@ -284,6 +285,7 @@ fn session_runner_facade_builds_shared_tool_call_events() {
             call_id: "call_read".to_string(),
             output: String::new(),
             error: Some("boom".to_string()),
+            error_class: Some("unknown".into()),
             metadata: BTreeMap::new(),
         },
         Some("turn_1"),
@@ -291,6 +293,7 @@ fn session_runner_facade_builds_shared_tool_call_events() {
     );
     assert_eq!(failed["method"], "item/toolCall/failed");
     assert_eq!(failed["params"]["error"], "boom");
+    assert_eq!(failed["params"]["error_class"], "unknown");
     assert_eq!(failed["params"]["auto"], true);
 }
 
@@ -306,6 +309,7 @@ fn session_runner_facade_builds_shared_tool_result_session_projection() {
         call_id: "call_skill".to_string(),
         output: "<skill_content name=\"review\">...</skill_content>".to_string(),
         error: None,
+        error_class: None,
         metadata: BTreeMap::from([
             ("skill_name".to_string(), json!("review")),
             (
@@ -397,6 +401,7 @@ fn session_runner_facade_builds_shared_tool_result_session_projection() {
         call_id: "call_skill".to_string(),
         output: String::new(),
         error: Some("denied".to_string()),
+        error_class: Some("guard.policy_block".into()),
         metadata: BTreeMap::new(),
     };
     let failed_message = facade.tool_result_message(4, &call, &failed_result, None, None);

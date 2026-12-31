@@ -5,6 +5,8 @@ mod command_boundary;
 pub mod command_policy;
 pub mod custom_tool;
 pub use custom_tool::*;
+mod error_class;
+pub use error_class::{classify_tool_error, policy_error_class};
 pub mod lifecycle_hook;
 pub use lifecycle_hook::*;
 pub mod log_window;
@@ -35,7 +37,7 @@ use std::{
 use openharness_protocol::{
     ChatMessage, PermissionAction, PermissionManager, PermissionRuleset, Role, ToolCall,
     ToolConcurrency, ToolExecutionSchema, ToolExecutionScope, ToolResult, ToolSchema, Usage,
-    canonical_json_fingerprint, pattern_for,
+    canonical_json_fingerprint, pattern_for, tool_error_class,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -231,20 +233,42 @@ type ToolResultValue<T> = Result<T, String>;
 struct ToolExecError {
     message: String,
     error_kind: Option<&'static str>,
+    // A lower layer may know the cause even when the public diagnostic is opaque.
+    error_class: Option<&'static str>,
     metadata: BTreeMap<String, Value>,
 }
 
 impl ToolExecError {
+    fn invalid_args(message: impl Into<String>) -> Self {
+        Self::with_kind("invalid_args", message)
+    }
+
+    fn with_kind(kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            error_kind: Some(kind),
+            ..Self::plain(message)
+        }
+    }
+
     fn policy(code: &'static str) -> Self {
+        Self::rejection(code, Some(policy_error_class(code)))
+    }
+
+    // Registration checks use the same safe public diagnostic as policy
+    // denials, but can instead fail due to a subprocess or validation error.
+    fn rejection(code: &'static str, error_class: Option<&'static str>) -> Self {
         Self {
             error_kind: Some(code),
+            error_class,
             ..Self::plain(format!("Command policy rejected request ({code})"))
         }
     }
+
     fn plain(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             error_kind: None,
+            error_class: None,
             metadata: BTreeMap::new(),
         }
     }
@@ -263,6 +287,7 @@ impl From<BoundaryError> for ToolExecError {
         Self {
             message: error.message,
             error_kind: Some(error.kind.as_code()),
+            error_class: None,
             metadata,
         }
     }
@@ -291,6 +316,7 @@ impl From<SubprocessError> for ToolExecError {
         Self {
             message,
             error_kind: Some(error_kind),
+            error_class: None,
             metadata,
         }
     }
@@ -1845,6 +1871,9 @@ impl SessionRunnerFacade {
         let mut params = self.tool_call_event_base_params(run_id, step, call, turn_id);
         params.insert("output".to_string(), json!(result.output.clone()));
         params.insert("error".to_string(), json!(result.error.clone()));
+        if let Some(class) = &result.error_class {
+            params.insert("error_class".into(), json!(class));
+        }
         params.insert("metadata".to_string(), json!(result.metadata.clone()));
         for (key, value) in extra_params {
             params.insert(key, value);
@@ -2374,10 +2403,13 @@ impl LocalWorkspaceRuntime {
             None => self.boundary.canonical_root().to_path_buf(),
         };
         if !resolved_cwd.is_dir() {
-            return Err(ToolExecError::plain(format!(
-                "working directory no longer exists or is not a directory: {}",
-                path_to_string(&resolved_cwd)
-            )));
+            return Err(ToolExecError::with_kind(
+                "path_not_found",
+                format!(
+                    "working directory no longer exists or is not a directory: {}",
+                    path_to_string(&resolved_cwd)
+                ),
+            ));
         }
         command_boundary::check(command, &resolved_cwd, &self.boundary)?;
         let mut child_command = shell_command(command);
@@ -2695,6 +2727,7 @@ impl Toolkit {
                 call_id: call_id.to_string(),
                 output: String::new(),
                 error: Some(format!("Tool not found: {name}")),
+                error_class: Some(tool_error_class::UNKNOWN.into()),
                 metadata: BTreeMap::from([("tool".to_string(), json!(name))]),
             };
         };
@@ -2706,6 +2739,7 @@ impl Toolkit {
                     "Tool \"{name}\" is not available in {} mode.",
                     ctx.execution_mode
                 )),
+                error_class: Some(tool_error_class::POLICY_BLOCK.into()),
                 metadata: BTreeMap::from([
                     ("tool".to_string(), json!(tool.id)),
                     ("execution_mode".to_string(), json!(ctx.execution_mode)),
@@ -2745,6 +2779,14 @@ impl Toolkit {
                 ToolResult {
                     call_id: call_id.to_string(),
                     output: String::new(),
+                    error_class: Some(
+                        error
+                            .error_class
+                            .unwrap_or_else(|| {
+                                classify_tool_error(name, &message_report.redacted, &metadata)
+                            })
+                            .into(),
+                    ),
                     error: Some(message_report.redacted),
                     metadata,
                 }
@@ -2765,6 +2807,7 @@ impl Toolkit {
                 call_id: call_id.to_string(),
                 output: String::new(),
                 error: Some(format!("Tool not found: {name}")),
+                error_class: Some(tool_error_class::UNKNOWN.into()),
                 metadata: BTreeMap::from([("tool".to_string(), json!(name))]),
             });
         };
@@ -2776,6 +2819,7 @@ impl Toolkit {
                     "Tool \"{name}\" is not available in {} mode.",
                     ctx.execution_mode
                 )),
+                error_class: Some(tool_error_class::POLICY_BLOCK.into()),
                 metadata: BTreeMap::from([
                     ("tool".to_string(), json!(tool.id)),
                     ("execution_mode".to_string(), json!(ctx.execution_mode)),
@@ -2854,6 +2898,16 @@ impl Toolkit {
             metadata.insert("redaction_count".to_string(), json!(total_redactions));
         }
 
+        // Classify before truncation can hide stderr. Keep the error shown
+        // to the caller bounded by the same projection as the tool output.
+        let failed_exit = metadata
+            .get("returncode")
+            .and_then(Value::as_i64)
+            .filter(|code| *code != 0);
+        let error_class = redacted_error
+            .as_deref()
+            .or_else(|| failed_exit.map(|_| redacted_full_output.as_str()))
+            .map(|message| classify_tool_error(&tool.id, message, &metadata).into());
         let mut output_text = truncated_output.content;
         if output_truncated {
             match write_truncated_output(&ctx.session_root, call_id, &redacted_full_output) {
@@ -2866,10 +2920,14 @@ impl Toolkit {
             }
         }
 
+        let error = redacted_error.or_else(|| {
+            failed_exit.map(|code| format!("Command exited with code {code}: {output_text}"))
+        });
         ToolResult {
             call_id: call_id.to_string(),
             output: output_text,
-            error: redacted_error,
+            error,
+            error_class,
             metadata,
         }
     }
@@ -3027,6 +3085,7 @@ fn permission_tool_result(
         call_id: call_id.to_string(),
         output: String::new(),
         error: Some(format!("{}: {}", failure.message, tool.id)),
+        error_class: Some(tool_error_class::POLICY_BLOCK.into()),
         metadata,
     }
 }
@@ -3138,6 +3197,7 @@ fn skill_restriction_tool_result(
         call_id: call_id.to_string(),
         output: String::new(),
         error: Some(format!("{message}: {}", tool.id)),
+        error_class: Some(tool_error_class::POLICY_BLOCK.into()),
         metadata,
     }
 }
@@ -3626,6 +3686,15 @@ fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecR
     {
         return Err(ToolExecError::policy("tool_disabled_by_command_policy"));
     }
+    if !input.is_object()
+        || input
+            .as_object()
+            .is_some_and(|args| args.len() == 1 && args.contains_key("_raw"))
+    {
+        return Err(ToolExecError::invalid_args(
+            "Expected a JSON object of tool arguments",
+        ));
+    }
     match name {
         "read" => read_tool(input, ctx),
         READ_ARTIFACT_TOOL_ID => read_artifact_tool(input, ctx),
@@ -3639,7 +3708,7 @@ fn execute_builtin(name: &str, input: Value, ctx: &mut ToolContext) -> ToolExecR
         CUSTOM_TOOL_ID => custom_tool::execute(input, ctx),
         LIFECYCLE_HOOK_TOOL_ID => lifecycle_hook::execute(input, ctx),
         "bash" => bash_tool(input, ctx),
-        WEB_FETCH_TOOL_ID => web_fetch_tool(input).map_err(ToolExecError::from),
+        WEB_FETCH_TOOL_ID => web_fetch_tool(input),
         "code_search" => code_search_tool(input, ctx),
         "memory_read" => memory_read_tool(input, ctx).map_err(ToolExecError::from),
         "memory_write" => memory_write_tool(input, ctx).map_err(ToolExecError::from),
@@ -3659,7 +3728,7 @@ fn read_artifact_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<Too
         || artifact_id.contains('\\')
         || artifact_id.contains("..")
     {
-        return Err(ToolExecError::plain(format!(
+        return Err(ToolExecError::invalid_args(format!(
             "Invalid artifact_id: {artifact_id}"
         )));
     }
@@ -3678,9 +3747,10 @@ fn read_artifact_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<Too
     let artifact_boundary = WorkspaceBoundary::new(&artifacts_dir);
     let target = artifact_boundary.resolve(format!("{artifact_id}.txt"))?;
     if !target.exists() {
-        return Err(ToolExecError::plain(format!(
-            "Artifact not found: {artifact_id}"
-        )));
+        return Err(ToolExecError::with_kind(
+            "path_not_found",
+            format!("Artifact not found: {artifact_id}"),
+        ));
     }
     let text = read_text_checked(&target)?;
     let lines: Vec<&str> = text.lines().collect();
@@ -3730,10 +3800,10 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let root = boundary.canonical_root().to_path_buf();
     let target = boundary.resolve_file(&file_path)?;
     if !target.exists() {
-        return Err(ToolExecError::plain(format!(
-            "File not found: {}",
-            target.display()
-        )));
+        return Err(ToolExecError::with_kind(
+            "path_not_found",
+            format!("File not found: {}", target.display()),
+        ));
     }
     if target.is_dir() {
         return Err(ToolExecError::plain(format!(
@@ -3863,10 +3933,10 @@ fn edit_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
         return Ok(edited_output(&root, &target, replace_all)?);
     }
     if !target.exists() {
-        return Err(ToolExecError::plain(format!(
-            "File not found: {}",
-            target.display()
-        )));
+        return Err(ToolExecError::with_kind(
+            "path_not_found",
+            format!("File not found: {}", target.display()),
+        ));
     }
     if target.is_dir() {
         return Err(ToolExecError::plain(format!(
@@ -3881,12 +3951,25 @@ fn edit_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     Ok(edited_output(&root, &target, replace_all)?)
 }
 
+// Walkers skip missing descendants. Reject a missing explicit search root
+// before walking so it cannot look like an empty search.
+fn search_root(boundary: &WorkspaceBoundary, path: Option<&str>) -> ToolExecResult<PathBuf> {
+    let base = boundary.resolve_optional(path)?;
+    if path.is_some() && !base.try_exists().map_err(io_error)? {
+        return Err(ToolExecError::with_kind(
+            "path_not_found",
+            format!("Path not found: {}", base.display()),
+        ));
+    }
+    Ok(base)
+}
+
 fn glob_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     let pattern = string_arg(&input, "pattern")?;
     let path = optional_string_arg(&input, "path")?;
     let boundary = ctx.workspace_boundary();
     let root = boundary.canonical_root().to_path_buf();
-    let base = boundary.resolve_optional(path.as_deref())?;
+    let base = search_root(&boundary, path.as_deref())?;
     let mut matches = glob_paths(&boundary, &base, &pattern)?;
     let truncated = matches.len() > GLOB_LIMIT;
     matches.sort_by(|left, right| {
@@ -3925,7 +4008,7 @@ fn grep_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let include_glob =
         optional_string_arg(&input, "include")?.or(optional_string_arg(&input, "glob")?);
     let boundary = ctx.workspace_boundary();
-    let base = boundary.resolve_optional(path.as_deref())?;
+    let base = search_root(&boundary, path.as_deref())?;
     let mut matches = grep_paths(&boundary, &base, &pattern, include_glob.as_deref())?;
     matches.sort_by(|left, right| {
         right
@@ -3958,7 +4041,7 @@ fn ls_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> {
     ignore.extend(string_list_arg(&input, "ignore")?);
     let boundary = ctx.workspace_boundary();
     let root = boundary.canonical_root().to_path_buf();
-    let base = boundary.resolve_optional(path.as_deref())?;
+    let base = search_root(&boundary, path.as_deref())?;
     let (tree, count, truncated) = collect_ls_tree(&boundary, &base, &ignore)?;
     let output_text = render_ls_tree(&format!("{}/", base.display()), &tree, truncated);
     let mut output = ToolOutput::new(display_path(&root, &base), output_text);
@@ -4113,7 +4196,7 @@ fn resolve_bash_timeout_ms(
             .as_f64()
             .filter(|v| v.is_finite() && *v > 0.0)
             .ok_or_else(|| {
-                ToolExecError::plain("timeout_sec must be a positive number of seconds")
+                ToolExecError::invalid_args("timeout_sec must be a positive number of seconds")
             })?;
         return Ok((
             ((sec * 1000.0).round() as u64).clamp(1_000, MAX_BASH_TIMEOUT_MS),
@@ -4123,15 +4206,14 @@ fn resolve_bash_timeout_ms(
     let agent = policy == BareTimeoutPolicy::AutoSecondsWhenSmall;
     for key in ["timeout_ms", "timeout"] {
         if let Some(value) = input.get(key) {
-            let ms = value
-                .as_u64()
-                .filter(|v| *v > 0)
-                .ok_or_else(|| ToolExecError::plain(format!("{key} must be a positive integer")))?;
+            let ms = value.as_u64().filter(|v| *v > 0).ok_or_else(|| {
+                ToolExecError::invalid_args(format!("{key} must be a positive integer"))
+            })?;
             if agent && key == "timeout" && ms <= 600 {
                 return Ok((ms * 1000, "timeout_inferred_seconds"));
             }
             if agent && ms < MIN_AGENT_TIMEOUT_MS {
-                return Err(ToolExecError::plain(format!(
+                return Err(ToolExecError::invalid_args(format!(
                     "timeout_ms={ms} is below the {MIN_AGENT_TIMEOUT_MS}ms minimum. If you meant {ms} seconds, pass timeout_sec={ms} or timeout_ms={}",
                     ms * 1000
                 )));
@@ -4163,6 +4245,7 @@ fn cap_timeout_to_turn_deadline(
         return Err(ToolExecError {
             message: "Command timed out before launch because the turn wall-clock budget is exhausted (subprocess was not spawned, terminated immediately). Write any verified deliverable now and conclude.".into(),
             error_kind: Some("command_timeout"),
+            error_class: Some(tool_error_class::TIMEOUT),
             metadata: BTreeMap::from([
                 ("timed_out".into(), json!(true)),
                 ("timeout_ms".into(), json!(0)),
@@ -4207,9 +4290,10 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     if !benchmark_mode_allows_shell_command(ctx)
         && let Some(blocked) = command_boundary::blocked(&command, ctx.allow_workspace_delete)
     {
-        return Err(ToolExecError::plain(format!(
-            "{blocked} command is disabled for security reasons"
-        )));
+        return Err(ToolExecError::with_kind(
+            "command_blocked",
+            format!("{blocked} command is disabled for security reasons"),
+        ));
     }
     let runtime = LocalWorkspaceRuntime::new(&ctx.session_root)
         .with_boundary_config(ctx.boundary_config.clone())
@@ -4270,16 +4354,16 @@ fn bash_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     Ok(output)
 }
 
-fn web_fetch_tool(input: Value) -> ToolResultValue<ToolOutput> {
+fn web_fetch_tool(input: Value) -> ToolExecResult<ToolOutput> {
     let raw_url = string_arg(&input, "url")?;
     let url = reqwest::Url::parse(raw_url.trim())
-        .map_err(|error| format!("invalid web_fetch url: {error}"))?;
+        .map_err(|error| ToolExecError::invalid_args(format!("invalid web_fetch url: {error}")))?;
     match url.scheme() {
         "http" | "https" => {}
         scheme => {
-            return Err(format!(
+            return Err(ToolExecError::invalid_args(format!(
                 "web_fetch only supports http and https URLs, got: {scheme}"
-            ));
+            )));
         }
     }
     let timeout = Duration::from_millis(u64_arg(&input, "timeout", WEB_FETCH_DEFAULT_TIMEOUT_MS)?);
@@ -4302,7 +4386,15 @@ fn web_fetch_tool(input: Value) -> ToolResultValue<ToolOutput> {
         .get(url.clone())
         .header(reqwest::header::USER_AGENT, "openagent-web-fetch/0.1")
         .send()
-        .map_err(|error| format!("web_fetch request failed: {error:?}"))?;
+        .map_err(|error| {
+            let mut failure = ToolExecError::plain(format!("web_fetch request failed: {error:?}"));
+            if error.is_connect() {
+                failure.error_class = Some(tool_error_class::NETWORK);
+            } else if error.is_timeout() {
+                failure.error_class = Some(tool_error_class::TIMEOUT);
+            }
+            failure
+        })?;
     let status = response.status().as_u16();
     let final_url = response.url().to_string();
     let content_type = response
@@ -4344,7 +4436,7 @@ fn code_search_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolO
     let path = optional_string_arg(&input, "path")?;
     let boundary = ctx.workspace_boundary();
     let root = boundary.canonical_root().to_path_buf();
-    let base = boundary.resolve_optional(path.as_deref())?;
+    let base = search_root(&boundary, path.as_deref())?;
     let mut hits = Vec::new();
     let mut preview_hits = Vec::new();
     for file_path in walk_files(&boundary, &base)? {

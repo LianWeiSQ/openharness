@@ -209,7 +209,11 @@ fn two_gates_require_exit_integrity_and_clean_protocol_before_publication() {
         let mut action = register("guard", "before_finish", source);
         action["self_test_cmd"] = json!(cmd);
         action["timeout_ms"] = json!(500);
-        failure(ws.exec("alpha", action), error);
+        let result = ws.exec("alpha", action);
+        if source == "sleep 2" {
+            assert_eq!(result.error_class.as_deref(), Some("env.timeout"));
+        }
+        failure(result, error);
         assert!(!dir.join("guard.sh").exists());
         assert!(!dir.join("manifest.json").exists());
         assert_eq!(
@@ -376,6 +380,8 @@ fi"#,
     assert_eq!(p.hook_pre_tool_blocks, 1);
     assert_eq!(p.hook_post_tool_warnings, 2);
     assert_eq!(p.hook_before_finish_vetoes, 1);
+    // One pre-tool veto and one before-finish veto. The two warnings allow execution.
+    assert_eq!(json!(p.tool_error_classes), json!({"guard.hook_veto":2}));
     assert_eq!(p.hook_runtime_errors, 0);
     assert_eq!(p.hook_scopes_triggered, ["alpha"]);
     assert!(!p.hook_veto_exhausted);
@@ -400,6 +406,7 @@ fi"#,
         assert!(!raw.to_string().contains("verify the receipt"));
     }
     let blocked = driver.seen_messages[4].last().expect("observation");
+    assert_eq!(blocked.metadata["error_class"], "guard.hook_veto");
     assert_eq!(blocked.role, Role::Tool);
     assert!(
         blocked
@@ -499,6 +506,25 @@ fn wildcard_cannot_lock_out_list_or_removal_or_change_the_tool_fingerprint() {
 }
 
 #[test]
+fn post_tool_block_counts_the_veto_without_rewriting_the_completed_call() {
+    let ws = Workspace::new();
+    ws.register(register("audit", "post_tool_use", BLOCK));
+    let (out, _, _) = ws.run(&ws.config("post-block"), vec![write("kept")]);
+    assert_eq!(
+        json!(out.kernel_protection.tool_error_classes),
+        json!({"guard.hook_veto":1})
+    );
+    let receipts = ws
+        .store()
+        .effect_receipt_store()
+        .list("session")
+        .expect("receipts");
+    let result = receipts[0].result.as_ref().expect("completed write");
+    assert!(result["error"].is_null() && result.get("error_class").is_none());
+    assert!(ws.0.join("kept").exists());
+}
+
+#[test]
 fn before_finish_vetoes_have_a_hard_cap_and_recommend_the_verified_parent() {
     for (limit, attempts) in [(0, 2), (2, 3), (100, 6)] {
         let ws = Workspace::new();
@@ -535,6 +561,11 @@ fn before_finish_vetoes_have_a_hard_cap_and_recommend_the_verified_parent() {
         )
         .expect("row");
         assert_eq!(row["stop_reason"], "hook_veto_exhausted");
+        assert_eq!(row["schema_version"], "2.0");
+        assert_eq!(
+            row["kernel_protection"]["tool_error_classes"],
+            json!({"guard.hook_veto":attempts})
+        );
         assert_eq!(row["kernel_protection"], json!(out.kernel_protection));
     }
 }
@@ -961,6 +992,7 @@ else:
         call_id: "id".into(),
         output: text.clone(),
         error: None,
+        error_class: None,
         metadata: Default::default(),
     };
     for attempts in [
