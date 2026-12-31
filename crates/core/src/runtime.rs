@@ -14,14 +14,14 @@ use std::{
 use openharness_protocol::{
     ApprovalDecision, ApprovalRequestRecord, ChatMessage, KernelProtection, PermissionManager,
     PermissionRuleset, Role, SidecarEvent, ToolCall, ToolCallPolicy, ToolChoice, ToolResult,
-    ToolSchema, TurnStopReason, Usage, pattern_for,
+    ToolSchema, TurnStopReason, Usage, pattern_for, tool_error_class,
 };
 use openharness_provider::{NormalizedUsage, ProviderExecutionMetadata, ProviderStepResponse};
 use openharness_session::{
     FileSessionStore, Session, SessionArtifactRecord, SessionEventOptions, SessionLease,
     SessionStatus, StartRunOptions,
 };
-use openharness_tools::{SecretRedactor, Toolkit, mcp::McpConfig};
+use openharness_tools::{SecretRedactor, Toolkit, mcp::McpConfig, policy_error_class};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -37,7 +37,7 @@ use crate::{
         ToolCallGuardDecision,
     },
     live_model::accumulate_usage,
-    turn_tools::TurnTools,
+    turn_tools::{TurnTools, record_tool_error},
 };
 
 pub trait ModelDriver: Send {
@@ -648,6 +648,7 @@ pub fn run_leased_turn_with_exporter(
         .clamp(1, openharness_tools::MAX_BEFORE_FINISH_VETOES_CAP);
     let mut total_usage = NormalizedUsage::default();
     let mut total_tool_calls = 0_u64;
+    let mut tool_results = Vec::new();
     let mut failure = None;
     let save_status = |session: &mut Session, status| -> Result<(), String> {
         session.status = status;
@@ -831,6 +832,24 @@ pub fn run_leased_turn_with_exporter(
         // Discard the entire batch before ledger or execution, even if only
         // one parallel call was cut off. Partial changes are unsafe to retry.
         let errors = step_response.tool_call_errors();
+        // Argument assembly can fail before a ToolCall exists. Do not persist
+        // raw arguments or execute a partial batch to obtain its classification.
+        for error in &errors {
+            if matches!(
+                error.code.as_ref(),
+                "tool_call_invalid_json"
+                    | "tool_call_arguments_not_object"
+                    | "tool_call_invalid_shape"
+                    | "tool_call_invalid_parameters"
+                    | "tool_call_mixed_arguments"
+            ) {
+                record_tool_error(&mut protection, tool_error_class::INVALID_ARGS);
+                tool_results.push(json!({
+                    "step": step, "call_id": error.call_id, "name": error.name,
+                    "error_class": tool_error_class::INVALID_ARGS,
+                }));
+            }
+        }
         let truncated = step_response.finish_reason == "length"
             || errors.iter().any(|e| {
                 matches!(
@@ -967,7 +986,7 @@ pub fn run_leased_turn_with_exporter(
             {
                 protection.hook_before_finish_vetoes += 1;
                 let count = protection.hook_before_finish_vetoes;
-                let params = json!({"step":step,"name":veto.name,"message":veto.message,"vetoes":count,"max_vetoes":max_vetoes});
+                let params = json!({"step":step,"name":veto.name,"message":veto.message,"vetoes":count,"max_vetoes":max_vetoes,"error_class":veto.error_class});
                 if count <= max_vetoes && can_retry {
                     emit("hook/before_finish_vetoed", params);
                     steering_messages.push(veto.message);
@@ -999,9 +1018,10 @@ pub fn run_leased_turn_with_exporter(
                 } => {
                     protection.policy_blocked_commands += 1;
                     let reason = redactor.redact_str(&reason);
+                    let class = policy_error_class(&code);
                     let params = json!({
                         "step": step, "call_id": call.call_id, "tool": tool, "name": tool,
-                        "code": code, "reason": reason, "error": reason,
+                        "code": code, "reason": reason, "error": reason, "error_class": class,
                         "rule_id": rule_id.as_deref().map(|id| redactor.redact_str(id)),
                         "kernel_protection": protection,
                     });
@@ -1011,6 +1031,7 @@ pub fn run_leased_turn_with_exporter(
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(reason),
+                        error_class: Some(class.into()),
                         metadata: BTreeMap::from([("error_kind".into(), json!(code))]),
                     })
                 }
@@ -1023,12 +1044,14 @@ pub fn run_leased_turn_with_exporter(
                             "call_id": call.call_id,
                             "name": call.name,
                             "error": reason,
+                            "error_class": tool_error_class::POLICY_BLOCK,
                         }),
                     );
                     Some(ToolResult {
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(reason),
+                        error_class: Some(tool_error_class::POLICY_BLOCK.into()),
                         metadata: BTreeMap::from([("permission_denied".to_string(), json!(true))]),
                     })
                 }
@@ -1047,6 +1070,7 @@ pub fn run_leased_turn_with_exporter(
                         call_id: call.call_id.clone(),
                         output: String::new(),
                         error: Some(message),
+                        error_class: Some(tool_error_class::POLICY_BLOCK.into()),
                         metadata: BTreeMap::from([(
                             "repeat_loop_blocked".to_string(),
                             json!(true),
@@ -1112,6 +1136,7 @@ pub fn run_leased_turn_with_exporter(
                                         call_id: call.call_id.clone(),
                                         output: String::new(),
                                         error: Some(message),
+                                        error_class: Some(tool_error_class::POLICY_BLOCK.into()),
                                         metadata: BTreeMap::from([(
                                             "repeat_loop_blocked".to_string(),
                                             json!(true),
@@ -1122,6 +1147,7 @@ pub fn run_leased_turn_with_exporter(
                                     call_id: call.call_id.clone(),
                                     output: String::new(),
                                     error: Some("unexpected guard state".to_string()),
+                                    error_class: Some(tool_error_class::UNKNOWN.into()),
                                     metadata: BTreeMap::new(),
                                 }),
                             }
@@ -1142,6 +1168,7 @@ pub fn run_leased_turn_with_exporter(
                                 call_id: call.call_id.clone(),
                                 output: String::new(),
                                 error: Some(format!("Approval denied: {reason}")),
+                                error_class: Some(tool_error_class::POLICY_BLOCK.into()),
                                 metadata: BTreeMap::from([(
                                     "approval_denied".to_string(),
                                     json!(true),
@@ -1178,6 +1205,15 @@ pub fn run_leased_turn_with_exporter(
             }
             let timing = tool_start.map(|start| (start, now_ms()));
             total_tool_calls += 1;
+            // Keep only the call identity and classification in the trajectory.
+            // Outputs, inputs and diagnostic text belong in the redacted ledger.
+            let mut summary =
+                json!({"step": step, "call_id": tool_result.call_id, "name": call.name});
+            if let Some(class) = &tool_result.error_class {
+                record_tool_error(&mut protection, class);
+                summary["error_class"] = json!(class);
+            }
+            tool_results.push(summary);
             let succeeded = tool_result.error.is_none();
             if tool_start.is_some() {
                 if protection.effect_receipt_hits == prior_receipt_hits {
@@ -1236,6 +1272,9 @@ pub fn run_leased_turn_with_exporter(
                 trace.tool(step, call, &tool_result, &folded, start, end);
             }
             let mut tool_msg = ChatMessage::new(Role::Tool, folded.projected_content.clone());
+            if let Some(class) = &tool_result.error_class {
+                tool_msg.metadata.insert("error_class".into(), json!(class));
+            }
             if tool_result.metadata.contains_key("hook_blocked") {
                 tool_msg.metadata.extend(tool_result.metadata.clone());
             }
@@ -1387,6 +1426,7 @@ pub fn run_leased_turn_with_exporter(
         "lineage":lineage, "watchdog":watchdog,
         "schema_version": "2.0", "engine_type": "openharness",
         "session_id": config.session_id, "turn_id": config.turn_id,
+        "tool_results": tool_results,
         "usage": usage, "stop_reason": stop_reason, "kernel_protection": protection,
     });
     if let Some(route) = &config.bundle_routing {

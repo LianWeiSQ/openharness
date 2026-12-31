@@ -88,6 +88,8 @@ pub struct KernelProtection {
     pub domain_scope: Option<String>,
     pub lease_fencing_token: u64,
     pub policy_blocked_commands: u64,
+    #[serde(default)]
+    pub tool_error_classes: BTreeMap<String, u64>,
     pub effect_receipt_hits: u64,
     pub redacted_secrets_count: u64,
     pub compaction_runs: u64,

@@ -256,7 +256,16 @@ fn self_test_and_source_validation_fail_closed() {
         let mut bad = register();
         bad["self_test_cmd"] = json!(cmd);
         bad["timeout_ms"] = json!(500);
-        failure(ws.exec("global", bad), "custom_tool_self_test_failed");
+        let result = ws.exec("global", bad);
+        assert_eq!(
+            result.error_class.as_deref(),
+            Some(if cmd == "sleep 2" {
+                "env.timeout"
+            } else {
+                "unknown"
+            })
+        );
+        failure(result, "custom_tool_self_test_failed");
         assert!(!dir.join("manifest.json").exists());
         assert!(!dir.join("alpha_calc.sh").exists());
         assert_eq!(

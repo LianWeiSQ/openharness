@@ -2,6 +2,7 @@
 
 pub mod permissions;
 pub mod sidecar;
+pub mod tool_error_class;
 
 pub use permissions::*;
 pub use sidecar::*;
@@ -558,6 +559,12 @@ pub struct ToolResult {
     pub call_id: String,
     pub output: String,
     pub error: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "tool_error_class"
+    )]
+    pub error_class: Option<String>,
     pub metadata: BTreeMap<String, Value>,
 }
 

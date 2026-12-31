@@ -7,13 +7,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use openharness_protocol::{ToolCall, ToolResult, domain_scope_allows, valid_domain_scope};
+use openharness_protocol::{
+    ToolCall, ToolResult, domain_scope_allows, tool_error_class, valid_domain_scope,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    CustomToolRuntime, SecretRedactor, ToolContext, ToolExecError, ToolExecResult, ToolOutput,
-    WorkspaceBoundary, command_boundary,
+    CustomToolRuntime, SecretRedactor, SubprocessError, SubprocessOutput, ToolContext,
+    ToolExecError, ToolExecResult, ToolOutput, WorkspaceBoundary, classify_tool_error,
+    command_boundary,
     custom_tool::{
         BOUNDARY, MANIFEST, MARKER, Update, Workspace, can_modify, check_path, digest, io_error,
         valid_name, write_new,
@@ -132,6 +135,26 @@ fn valid_target(name: &str) -> bool {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)))
 }
 
+// The hook protocol deliberately hides process diagnostics. Capture just the
+// class here, before replacing the failure with a safe, fixed diagnostic.
+fn hook_process(
+    result: Result<SubprocessOutput, SubprocessError>,
+) -> Result<SubprocessOutput, &'static str> {
+    let out = result.map_err(|error| {
+        let metadata = [("error_kind".into(), json!(error.error_kind()))].into();
+        classify_tool_error(LIFECYCLE_HOOK_TOOL_ID, &error.to_string(), &metadata)
+    })?;
+    if out.returncode != 0 {
+        let metadata = [("returncode".into(), json!(out.returncode))].into();
+        return Err(classify_tool_error(
+            LIFECYCLE_HOOK_TOOL_ID,
+            &format!("{}\n{}", out.stdout, out.stderr),
+            &metadata,
+        ));
+    }
+    Ok(out)
+}
+
 impl LifecycleHookRecord {
     fn filename(&self) -> String {
         format!("{}.{}", self.name, self.runtime.extension())
@@ -204,27 +227,27 @@ impl LifecycleHookRecord {
         path: &Path,
         event: &[u8],
         probe: bool,
-    ) -> Option<HookOutput> {
+    ) -> Result<HookOutput, &'static str> {
         let mut cmd = self.command(ctx, self.runtime.interpreter());
         cmd.arg(path)
             .env("OPENHARNESS_DOMAIN_SCOPE", active_scope(ctx));
-        let out = run_command_bounded_with_stdin(
+        let out = hook_process(run_command_bounded_with_stdin(
             &mut cmd,
             Some(event),
             Duration::from_millis(self.timeout_ms),
             MAX_HOOK_CAPTURE_BYTES,
-        )
-        .ok()?;
-        if out.returncode != 0 || out.stdout_truncated {
-            return None;
+        ))?;
+        if out.stdout_truncated {
+            return Err(tool_error_class::UNKNOWN);
         }
-        let mut output: HookOutput = serde_json::from_str(&out.stdout).ok()?;
+        let mut output: HookOutput =
+            serde_json::from_str(&out.stdout).map_err(|_| tool_error_class::UNKNOWN)?;
         if probe
             && (SecretRedactor.redact_value(&json!(output)).1 != 0
                 || SecretRedactor.redact(&out.stderr).count != 0
                 || out.stderr_truncated)
         {
-            return None;
+            return Err(tool_error_class::UNKNOWN);
         }
         for value in [
             &mut output.reason,
@@ -236,7 +259,7 @@ impl LifecycleHookRecord {
         {
             *value = safe_text(value, MAX_HOOK_MESSAGE_CHARS);
         }
-        Some(output)
+        Ok(output)
     }
 }
 
@@ -461,19 +484,18 @@ fn register(
             .arg(&hook.self_test_cmd)
             .env("OPENHARNESS_HOOK_SCRIPT", &staged)
             .env("OPENHARNESS_HOOK_RUNTIME", hook.runtime.interpreter());
-        if !run_command_bounded(
+        hook_process(run_command_bounded(
             &mut cmd,
             Duration::from_millis(hook.timeout_ms),
             MAX_HOOK_CAPTURE_BYTES,
-        )
-        .is_ok_and(|out| out.returncode == 0)
-        {
-            return Err(ToolExecError::policy("lifecycle_hook_self_test_failed"));
-        }
+        ))
+        .map_err(|class| {
+            ToolExecError::rejection("lifecycle_hook_self_test_failed", Some(class))
+        })?;
         check_script(ws, &staged, &hook, true)?;
         let probe = event(ctx, hook.phase, 0, None, None, "__probe__");
         hook.invoke(ctx, &staged, probe.as_bytes(), true)
-            .ok_or_else(|| ToolExecError::policy(PROBE_FAILED))?;
+            .map_err(|class| ToolExecError::rejection(PROBE_FAILED, Some(class)))?;
         // Both the self-test and the probe can change the script or its parents.
         check_script(ws, &staged, &hook, true)?;
         hook.verified_self_test = true;
@@ -618,6 +640,7 @@ pub struct HookInvocation {
     pub name: String,
     pub domain_scope: String,
     pub output: Option<HookOutput>,
+    pub error_class: Option<&'static str>,
 }
 
 fn evaluate(
@@ -644,6 +667,7 @@ fn evaluate(
             name: "manifest".into(),
             domain_scope: active_scope(ctx).into(),
             output: None,
+            error_class: Some(tool_error_class::UNKNOWN),
         }];
     };
     let mut attempts = Vec::new();
@@ -656,17 +680,25 @@ fn evaluate(
         let path = ws.hooks.join(h.filename());
         let stdin =
             payload.get_or_insert_with(|| event(ctx, phase, step, call, result, final_text));
-        let output = check_script(&ws, &path, &h, false)
-            .ok()
+        let outcome = check_script(&ws, &path, &h, false)
+            .map_err(|_| tool_error_class::UNKNOWN)
             .and_then(|_| h.invoke(ctx, &path, stdin.as_bytes(), false));
+        let error_class = match &outcome {
+            Err(class) => Some(*class),
+            Ok(output) if output.decision == HookDecisionKind::Block => {
+                Some(tool_error_class::HOOK_VETO)
+            }
+            Ok(_) => None,
+        };
         let stop = phase != HookPhase::PostToolUse
-            && output
+            && !outcome
                 .as_ref()
-                .is_none_or(|o| o.decision == HookDecisionKind::Block);
+                .is_ok_and(|o| o.decision == HookDecisionKind::Allow);
         attempts.push(HookInvocation {
             name: h.name,
             domain_scope: h.domain_scope,
-            output,
+            output: outcome.ok(),
+            error_class,
         });
         if stop {
             break;

@@ -414,6 +414,10 @@ fn issue_3_approval_gate_suspends_and_resumes_on_approve_or_deny() {
     )
     .expect("denied turn runs");
     assert_eq!(outcome_deny.status, TurnStatus::Completed);
+    assert_eq!(
+        json!(outcome_deny.kernel_protection.tool_error_classes),
+        json!({"guard.policy_block":1})
+    );
     assert!(!workspace.join("blocked.txt").exists());
 
     let _ = fs::remove_dir_all(root);
@@ -565,6 +569,184 @@ fn context_pack_folds_large_tool_output_to_artifact_and_preserves_tool_pairs() {
     assert_eq!(repaired[2].tool_call_id.as_deref(), Some("call_ok"));
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn loopback_provider_persists_timeout_and_policy_block_in_one_turn() {
+    use openharness_core::HttpModelDriver;
+    use openharness_protocol::ToolResult;
+    use openharness_tools::CommandPolicy;
+    use serde_json::Value;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    let root = temp_dir("tool-errors");
+    let store = FileSessionStore::new(root.join("sessions"));
+    let mut session = Session::new("errors", &root);
+    let mut cfg = TurnConfig::new(&root, "errors", "first", "run checks");
+    cfg.permission_ruleset = PermissionRuleset::Full;
+    cfg.default_bash_timeout_ms = Some(500);
+    cfg.command_policy = Some(CommandPolicy {
+        strict_disable_shell: false,
+        disabled_tools: ["write".into()].into(),
+        ..Default::default()
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+    let mut driver = HttpModelDriver::new(
+        serde_json::from_value(json!({
+            "provider":"openai", "model":"loopback", "api_key":"",
+            "base_url":format!("http://{}",listener.local_addr().expect("address")),
+            "timeout_ms":5000
+        }))
+        .expect("provider config"),
+    );
+    let server = thread::spawn(move || {
+        let call = |id: &str, name: &str, input: Value| {
+            json!({
+                "id":id,"type":"function","function":{"name":name,"arguments":input.to_string()}
+            })
+        };
+        for choice in [
+            json!({"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[
+                call("slow","bash",json!({"command":"sleep 3"})),
+                call("blocked","write",json!({"file_path":"forbidden","content":"do not persist"})),
+                call("ok","ls",json!({}))
+            ]}}),
+            json!({"finish_reason":"stop","message":{"role":"assistant","content":"done"}}),
+        ] {
+            let (mut stream, _) = listener.accept().expect("request");
+            let mut reader = BufReader::new(&stream);
+            let mut length = 0;
+            for line in reader.by_ref().lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.parse().expect("length");
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).expect("body");
+            let body = json!({"choices":[choice]}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).expect("response");
+        }
+    });
+    let mut events = Vec::new();
+    let outcome = run_agent_turn(
+        &cfg,
+        &store,
+        &mut session,
+        cfg.permissions(),
+        &Toolkit::with_builtins(),
+        &mut driver,
+        &mut DenyAllApprovalGate,
+        &Arc::new(AtomicBool::new(false)),
+        &mut |event| events.push(event),
+    )
+    .expect("loopback turn");
+    assert_eq!(outcome.status, TurnStatus::Completed, "{outcome:?}");
+    server.join().expect("loopback server");
+    let expected = json!({"env.timeout":1,"guard.policy_block":1});
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|event| event.method == "item/toolCall/failed")
+        .map(|event| event.params["error_class"].as_str().expect("failure class"))
+        .collect();
+    assert_eq!(failed, ["env.timeout", "guard.policy_block"]);
+    assert_eq!(
+        json!(outcome.kernel_protection.tool_error_classes),
+        expected
+    );
+    assert_eq!(
+        events.last().expect("terminal").params["kernel_protection"]["tool_error_classes"],
+        expected
+    );
+    assert!(!root.join("forbidden").exists());
+    let receipts = store
+        .effect_receipt_store()
+        .list("errors")
+        .expect("receipts");
+    assert_eq!(receipts.len(), 1);
+    let result: ToolResult =
+        serde_json::from_value(receipts[0].result.clone().expect("receipt")).expect("result");
+    assert_eq!(result.error_class.as_deref(), Some("env.timeout"));
+    assert_eq!(result.metadata["timeout_source"], "default");
+    let raw =
+        fs::read_to_string(root.join("sessions/errors/trajectory.jsonl")).expect("trajectory");
+    assert!(!raw.contains("do not persist") && !raw.contains("sleep 3"));
+    let row: Value = serde_json::from_str(&raw).expect("one row");
+    assert_eq!(row["schema_version"], "2.0");
+    assert_eq!(row["kernel_protection"]["tool_error_classes"], expected);
+    assert_eq!(
+        row["tool_results"],
+        json!([
+            {"step":1,"call_id":"slow","name":"bash","error_class":"env.timeout"},
+            {"step":1,"call_id":"blocked","name":"write","error_class":"guard.policy_block"},
+            {"step":1,"call_id":"ok","name":"ls"}
+        ])
+    );
+    let tools: Vec<_> = session
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .collect();
+    assert_eq!(tools[0].metadata["error_class"], "env.timeout");
+    assert_eq!(tools[1].metadata["error_class"], "guard.policy_block");
+    assert!(!tools[2].metadata.contains_key("error_class"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn malformed_arguments_are_counted_without_executing_or_leaking_the_batch() {
+    let root = temp_dir("bad-arguments");
+    let store = FileSessionStore::new(root.join("sessions"));
+    let mut session = Session::new("errors", &root);
+    let mut cfg = TurnConfig::new(&root, "errors", "invalid", "try again");
+    let events = openharness_provider::normalize_openai_chat_response(&json!({
+        "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+            {"id":"bad","function":{"name":"read","arguments":"{broken_input"}}
+        ]}}]
+    }));
+    let invalid = ProviderStepResponse {
+        events,
+        ..final_step("")
+    };
+    for (id, steps, expected) in [
+        (
+            "invalid",
+            vec![invalid, final_step("recovered")],
+            json!({"usage.invalid_args":1}),
+        ),
+        ("clean", vec![final_step("done")], json!({})),
+    ] {
+        cfg.turn_id = id.into();
+        let outcome = run_agent_turn(
+            &cfg,
+            &store,
+            &mut session,
+            cfg.permissions(),
+            &Toolkit::with_builtins(),
+            &mut ScriptedModelDriver::new(steps),
+            &mut DenyAllApprovalGate,
+            &Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .expect("turn");
+        assert_eq!(outcome.tool_calls, 0);
+        assert_eq!(
+            json!(outcome.kernel_protection.tool_error_classes),
+            expected
+        );
+    }
+    let raw =
+        fs::read_to_string(root.join("sessions/errors/trajectory.jsonl")).expect("trajectory");
+    assert!(!raw.contains("broken_input"));
+    assert_eq!(raw.lines().count(), 2);
+    fs::remove_dir_all(root).expect("cleanup");
 }
 
 #[cfg(unix)]

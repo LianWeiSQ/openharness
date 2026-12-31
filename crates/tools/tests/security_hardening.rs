@@ -1083,6 +1083,7 @@ fn bash_timeout_terminates_hung_subprocess_promptly_with_diagnostics() -> Result
         "expected timeout diagnostic, got: {error}"
     );
     assert_eq!(result.metadata["error_kind"], json!("command_timeout"));
+    assert_eq!(result.error_class.as_deref(), Some("env.timeout"));
     assert_eq!(result.metadata["timed_out"], json!(true));
     assert_eq!(result.metadata["timeout_ms"], json!(150));
     assert!(error.contains("timeout_sec") && error.contains("deliverable"));
@@ -1182,6 +1183,7 @@ fn bash_operands_obey_the_workspace_even_with_full_permissions() -> Result<(), B
         for command in commands {
             let result = toolkit.execute("bash", json!({"command":command}), "deny", &mut ctx);
             assert_eq!(result.metadata["error_kind"], code, "{command} {result:?}");
+            assert_eq!(result.error_class.as_deref(), Some("guard.policy_block"));
             assert!(result.error.expect("denied command").contains(code));
         }
     }
@@ -1316,6 +1318,7 @@ fn bash_timeout_honors_explicit_units_and_reserves_turn_closeout_time() -> Resul
     );
     assert_eq!(capped.metadata["turn_budget_capped"], true);
     assert_eq!(capped.metadata["error_kind"], "command_timeout");
+    assert_eq!(capped.error_class.as_deref(), Some("env.timeout"));
     assert!((500..=750).contains(&capped.metadata["timeout_ms"].as_u64().expect("cap")));
     ctx.turn_deadline = Some(Instant::now());
     let expired = toolkit.execute(
@@ -1328,6 +1331,7 @@ fn bash_timeout_honors_explicit_units_and_reserves_turn_closeout_time() -> Resul
     assert_eq!(expired.metadata["timed_out"], true);
     assert_eq!(expired.metadata["turn_budget_capped"], true);
     assert_eq!(expired.metadata["timeout_ms"], 0);
+    assert_eq!(expired.error_class.as_deref(), Some("env.timeout"));
     assert!(!root.join("spawned").exists());
     fs::remove_dir_all(root)?;
     Ok(())

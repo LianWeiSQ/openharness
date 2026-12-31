@@ -86,7 +86,7 @@ impl Window {
 
 pub(super) fn log_window_tool(input: Value, ctx: &ToolContext) -> ToolExecResult<ToolOutput> {
     let req: Request = serde_json::from_value(input)
-        .map_err(|_| ToolExecError::plain("Invalid log_window arguments"))?;
+        .map_err(|_| ToolExecError::invalid_args("Invalid log_window arguments"))?;
     let before = req.before_lines.unwrap_or(5);
     let after = req.after_lines.unwrap_or(15);
     let max = req.max_windows.unwrap_or(10);
@@ -97,18 +97,27 @@ pub(super) fn log_window_tool(input: Value, ctx: &ToolContext) -> ToolExecResult
         || offset == 0
         || Path::new(&req.file_path).is_absolute()
     {
-        return Err(ToolExecError::plain("Invalid log_window limits or path"));
+        return Err(ToolExecError::invalid_args(
+            "Invalid log_window limits or path",
+        ));
     }
     let path = ctx.workspace_boundary().resolve_file(&req.file_path)?;
+    if !path.exists() {
+        return Err(ToolExecError::with_kind(
+            "path_not_found",
+            "Expected a UTF-8 log file",
+        ));
+    }
     if !path.is_file() || is_binary_file(&path)? {
         return Err(ToolExecError::plain("Expected a UTF-8 log file"));
     }
-    let bound =
-        |s: &str| timestamp(s, "0000").ok_or_else(|| ToolExecError::plain("Invalid log timestamp"));
+    let bound = |s: &str| {
+        timestamp(s, "0000").ok_or_else(|| ToolExecError::invalid_args("Invalid log timestamp"))
+    };
     let since = req.since.as_deref().map(bound).transpose()?;
     let until = req.until.as_deref().map(bound).transpose()?;
     if matches!((&since,&until),(Some(s),Some(t)) if s>t) {
-        return Err(ToolExecError::plain("Inverted time window"));
+        return Err(ToolExecError::invalid_args("Inverted time window"));
     }
     let year = since
         .as_ref()
@@ -120,7 +129,7 @@ pub(super) fn log_window_tool(input: Value, ctx: &ToolContext) -> ToolExecResult
         .as_deref()
         .or_else(|| (query.is_none() && req.trace_id.is_none()).then_some(DEFAULT_PATTERN));
     if pattern.is_some_and(|p| p.len() > LIMIT) {
-        return Err(ToolExecError::plain("Oversized severity_pattern"));
+        return Err(ToolExecError::invalid_args("Oversized severity_pattern"));
     }
     let severity = pattern
         .map(|s| {
@@ -130,7 +139,7 @@ pub(super) fn log_window_tool(input: Value, ctx: &ToolContext) -> ToolExecResult
                 .build()
         })
         .transpose()
-        .map_err(|_| ToolExecError::plain("Invalid or oversized severity_pattern"))?;
+        .map_err(|_| ToolExecError::invalid_args("Invalid or oversized severity_pattern"))?;
     let mut file = BufReader::new(File::open(path).map_err(io_error)?);
     let mut previous = VecDeque::<(usize, String)>::with_capacity(before);
     let mut windows = Vec::<Window>::new();

@@ -523,6 +523,8 @@ pub fn restore_workspace_assets(
 pub(crate) fn io_error(e: io::Error) -> ToolExecError {
     if e.to_string() == BOUNDARY {
         ToolExecError::policy(BOUNDARY)
+    } else if e.kind() == io::ErrorKind::NotFound {
+        ToolExecError::with_kind("path_not_found", e.to_string())
     } else {
         ToolExecError::plain(e.to_string())
     }
@@ -568,13 +570,13 @@ fn command(ctx: &ToolContext, program: &str, record: &CustomToolRecord) -> Comma
     cmd
 }
 
-fn output(result: Result<SubprocessOutput, SubprocessError>) -> (i32, String, String) {
+fn output(result: Result<SubprocessOutput, SubprocessError>) -> (i32, String, String, bool) {
     match result {
-        Ok(out) => (out.returncode, out.stdout, out.stderr),
+        Ok(out) => (out.returncode, out.stdout, out.stderr, false),
         Err(SubprocessError::TimedOut { stdout, stderr, .. }) => {
-            (-1, stdout, format!("timeout: {stderr}"))
+            (-1, stdout, format!("timeout: {stderr}"), true)
         }
-        Err(e) => (-1, String::new(), e.to_string()),
+        Err(e) => (-1, String::new(), e.to_string(), false),
     }
 }
 
@@ -611,7 +613,7 @@ fn invoke(
             "OPENHARNESS_DOMAIN_SCOPE",
             ctx.active_domain_scope.as_deref().unwrap_or("global"),
         );
-    let (code, stdout, stderr) = output(run_command_bounded_with_stdin(
+    let (code, stdout, stderr, timed_out) = output(run_command_bounded_with_stdin(
         &mut cmd,
         Some(args_json.as_bytes()),
         timeout(input)?,
@@ -619,6 +621,9 @@ fn invoke(
     ));
     let mut result = event(record, "invoked", format!("{stdout}{stderr}"));
     result.metadata.insert("returncode".into(), json!(code));
+    if timed_out {
+        result.metadata.insert("timed_out".into(), json!(true));
+    }
     if code != 0 {
         result.error = Some(format!(
             "custom tool exited with code {code}: {}",
@@ -705,7 +710,7 @@ fn register(
         .arg(&record.self_test_cmd)
         .env("OPENHARNESS_CUSTOM_TOOL_SCRIPT", &staged)
         .env("OPENHARNESS_CUSTOM_TOOL_RUNTIME", runtime.interpreter());
-    let (code, stdout, stderr) = output(run_command_bounded(
+    let (code, stdout, stderr, timed_out) = output(run_command_bounded(
         &mut cmd,
         limit,
         DEFAULT_SUBPROCESS_MAX_CAPTURE_BYTES,
@@ -718,7 +723,10 @@ fn register(
     }
     let result = (|| {
         if code != 0 {
-            let mut error = ToolExecError::policy("custom_tool_self_test_failed");
+            let mut error = ToolExecError::rejection("custom_tool_self_test_failed", None);
+            if timed_out {
+                error.metadata.insert("timed_out".into(), json!(true));
+            }
             error.metadata.insert("returncode".into(), json!(code));
             for (key, raw) in [("stdout", stdout), ("stderr", stderr)] {
                 let safe: String = SecretRedactor::new()
