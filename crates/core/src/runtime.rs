@@ -222,7 +222,7 @@ impl ToolSurface {
     #[must_use]
     pub fn for_preset(preset: Option<&str>) -> Self {
         match preset.map(crate::presets::canonical_preset_name) {
-            Some("open-evolve" | "coding-sandbox") => Self::Slim,
+            Some("sandbox") => Self::Slim,
             _ => Self::Full,
         }
     }
@@ -251,7 +251,7 @@ pub struct TurnConfig {
     pub(crate) route_offline: bool,
     #[serde(default)]
     pub parent_sha256: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_strict")]
     pub strict: bool,
     pub workspace: PathBuf,
     pub session_id: String,
@@ -309,8 +309,12 @@ fn default_experience_store() -> PathBuf {
     crate::DEFAULT_EXPERIENCE_STORE.into()
 }
 
+fn default_strict() -> bool {
+    true
+}
+
 fn default_permission_ruleset() -> PermissionRuleset {
-    PermissionRuleset::Full
+    PermissionRuleset::PlanOnly
 }
 
 impl TurnConfig {
@@ -360,7 +364,7 @@ impl TurnConfig {
         turn_id: impl Into<String>,
         prompt: impl Into<String>,
     ) -> Self {
-        Self {
+        let mut turn = Self {
             generation: GenerationConfig::default(),
             handover_hygiene: HandoverHygieneConfig::default(),
             workspace: workspace.into(),
@@ -389,7 +393,7 @@ impl TurnConfig {
             route_has_tool_tombstones: false,
             route_offline: false,
             parent_sha256: None,
-            strict: false,
+            strict: true,
             mcp: McpConfig::default(),
             provider_name: "openai".to_string(),
             model_id: "gpt-4o-mini".to_string(),
@@ -397,8 +401,10 @@ impl TurnConfig {
             fold: ToolOutputFoldConfig::default(),
             context_token_budget: Some(crate::DEFAULT_MAX_INPUT_TOKENS),
             compaction: None,
-            permission_ruleset: PermissionRuleset::Full,
-        }
+            permission_ruleset: default_permission_ruleset(),
+        };
+        turn.apply_preset("default").expect("built-in default");
+        turn
     }
 }
 
@@ -667,19 +673,11 @@ pub fn run_leased_turn_with_exporter(
     let mut steps_completed = 0_u64;
 
     let active_compaction_budget = config.compaction.clone().unwrap_or_else(|| {
-        let mut budget = ContextBudgetConfig::from_input_limit(
+        ContextBudgetConfig::from_input_limit(
             config
                 .context_token_budget
                 .unwrap_or(crate::DEFAULT_MAX_INPUT_TOKENS),
-        );
-        if matches!(
-            config.preset.as_deref(),
-            Some("log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag")
-        ) {
-            budget.compaction_trigger_ratio = 0.75;
-            budget.recent_verbatim_turns = 3;
-        }
-        budget
+        )
     });
     let compactor = MicroCompactor::new(active_compaction_budget);
     let mut recall = crate::experience::TurnRecall::new(config);

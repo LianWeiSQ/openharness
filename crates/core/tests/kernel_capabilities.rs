@@ -625,7 +625,7 @@ fn r10_handover_nudges_once_and_respects_requested_tests() {
     let store = FileSessionStore::new(root.join("sessions"));
     let mut session = Session::new("handover", &workspace);
     let mut cfg = TurnConfig::new(&workspace, "handover", "first", "repair the source");
-    cfg.apply_preset("coding-sandbox").expect("coding");
+    cfg.apply_preset("sandbox").expect("coding");
     let mut driver = ScriptedModelDriver::new(vec![
         step_with_calls(
             "",

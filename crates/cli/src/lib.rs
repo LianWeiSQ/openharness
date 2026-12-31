@@ -118,15 +118,16 @@ Options:\n  \
   --tool-surface <slim|full>    Override the preset's model tool list\n  \
   --default-bash-timeout-ms <ms>  Default bash timeout (500..=600000, default 30000)\n  \
   --turn-timeout-ms <ms>  Cap bash calls by remaining turn time (minimum 1000)\n  \
-  --strict                Default to guarded-fix approval mode\n  \
-  --preset <name>         open-evolve (default) | repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
+  --strict                Enforce approvals (default, conflicts with sandbox)\n  \
+  --sandbox               Shorthand for --preset sandbox (external isolation required)\n  \
+  --preset <name>         guarded-fix (default) | repo-doctor | sandbox\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
   --bundle-library <dir>  Load a verified bundle library (excludes --bundle)\n  \
   --domain-scope-hint <scope>  Optional routing hint\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
-  --experience-store <path>   Workspace JSONL experience bank\n  \
+  --experience-store <path>   Legacy store path (does not enable recall)\n  \
   --no-experience             Disable recall\n  \
   --exp-threshold <0..1>      Minimum similarity (default 0.60)\n  \
   --exp-top-k <n>             Maximum references (default 1)\n  \
@@ -135,7 +136,7 @@ Options:\n  \
   --no-exp-guardrail          Omit the historical reference warning\n  \
   --mcp-config <path>     Trusted MCP server JSON configuration\n  \
   --auth-token <token>    Optional Bearer / X-OpenHarness-Token secret\n  \
-  --permission <ruleset>  plan_only | readonly | full (default: full)\n"
+  --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n"
     )
 }
 
@@ -148,15 +149,16 @@ Options:\n  \
   --tool-surface <slim|full>    Override the preset's model tool list\n  \
   --default-bash-timeout-ms <ms>  Default bash timeout (500..=600000, default 30000)\n  \
   --turn-timeout-ms <ms>  Cap bash calls by remaining turn time (minimum 1000)\n  \
-  --strict                Default to guarded-fix approval mode\n  \
-  --preset <name>         open-evolve (default) | repo-doctor | guarded-fix | log-triage | k8s-triage | gpu-doctor | airgap-diag | coding-sandbox\n  \
+  --strict                Enforce approvals (default, conflicts with sandbox)\n  \
+  --sandbox               Shorthand for --preset sandbox (external isolation required)\n  \
+  --preset <name>         guarded-fix (default) | repo-doctor | sandbox\n  \
   --context-budget <n>    Input token budget\n  \
   --fallback-model <id>   Backup model or JSON endpoint (repeatable)\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
   --bundle-library <dir>  Load a verified bundle library (excludes --bundle)\n  \
   --domain-scope-hint <scope>  Optional routing hint\n  \
   --langfuse-host <url>   Override the Langfuse ingestion host\n  \
-  --experience-store <path>   Workspace JSONL experience bank\n  \
+  --experience-store <path>   Legacy store path (does not enable recall)\n  \
   --no-experience             Disable recall\n  \
   --exp-threshold <0..1>      Minimum similarity (default 0.60)\n  \
   --exp-top-k <n>             Maximum references (default 1)\n  \
@@ -177,7 +179,7 @@ Options:\n  \
   --max-steps <n>         Explicit step budget override\n  \
   --require-cmd <cmd>     Require a successful command before completion (repeatable)\n  \
   --require-file <path>   Required closeout deliverable file (repeatable)\n  \
-  --permission <ruleset>  plan_only | readonly | full (default: full)\n  \
+  --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n  \
   --yes                   Approve tools matching `ask` rules automatically\n  \
   --format <text|json>    Output format (default: text)\n"
     )
@@ -192,7 +194,8 @@ Options:\n  \
   --tool-surface <slim|full>    Override the preset's model tool list\n  \
   --default-bash-timeout-ms <ms>  Default bash timeout (500..=600000, default 30000)\n  \
   --turn-timeout-ms <ms>  Cap bash calls by remaining turn time (minimum 1000)\n  \
-  --strict                Default to guarded-fix approval mode\n  \
+  --strict                Enforce approvals (default, conflicts with sandbox)\n  \
+  --sandbox               Shorthand for --preset sandbox (external isolation required)\n  \
   --preset <name>         Inspect a specific scenario preset\n  \
   --bundle <dir>          Verify and load a snapshot directory\n  \
   --bundle-library <dir>  Load a verified bundle library (excludes --bundle)\n  \
@@ -232,9 +235,6 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.tool_surface = settings.cluster.tool_surface;
     cfg.default_bash_timeout_ms = settings.cluster.default_bash_timeout_ms;
     cfg.turn_timeout_ms = settings.cluster.turn_timeout_ms;
-    if cfg.strict {
-        cfg.permission_ruleset = openharness_protocol::PermissionRuleset::PlanOnly;
-    }
     cfg.parent_sha256 = settings
         .cluster
         .manifest
@@ -252,6 +252,7 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.mcp = settings.mcp;
     cfg.telemetry = settings.telemetry;
     cfg.experience = settings.experience;
+    cfg.disable_experience = settings.disable_experience;
     cfg.experience_store = settings.experience_store;
     if let Some(host) = flag_value(args, "--host") {
         cfg.host = host;
@@ -403,6 +404,9 @@ fn cmd_run(args: &[String]) -> CliOutput {
     } else {
         settings.cluster.runtime_policy
     };
+    if settings.disable_experience {
+        turn_cfg.experience.enabled = false;
+    }
     turn_cfg.set_budget(complexity, explicit_max_steps);
     if let Some(runtime) = runtime_policy {
         runtime.apply(&mut turn_cfg);
@@ -811,7 +815,7 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
             | "--domain-scope-hint",
         ) => Some(true),
         ("bundle", "--strict") => Some(false),
-        ("init" | "run" | "serve" | "doctor", "--strict") => Some(false),
+        ("init" | "run" | "serve" | "doctor", "--strict" | "--sandbox") => Some(false),
         ("run" | "serve", "--no-experience" | "--no-exp-guardrail") => Some(false),
         (_, "-h" | "--help") | ("run", "-y" | "--yes") | ("init", "--force") => Some(false),
         ("init" | "run" | "serve" | "doctor" | "session", "--workspace")

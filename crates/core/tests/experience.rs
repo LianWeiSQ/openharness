@@ -22,7 +22,10 @@ fn deterministic_mixed_language_recall_is_thresholded_and_respects_status() {
         record("d", "database insert unique constraint"),
     ]);
     assert_eq!(bank.records().len(), 3);
-    let config = ExperienceConfig::default();
+    let config = ExperienceConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let query = "http_server ParseError lib.rs E0425 编译失败";
     let hits = bank.search(query, &config);
     assert_eq!(hits.len(), 1);
@@ -61,7 +64,10 @@ fn scrub_decoded_experiences_before_indexing_and_recall() {
     assert_eq!(stored.scenario_summary, "账号[REDACTED:AWS_KEY]异常");
     assert_eq!(stored.pitfall, "令牌[REDACTED:GITHUB_TOKEN]完成");
     assert_eq!(stored.strategy, "汉[REDACTED:API_KEY]汉");
-    let cfg = ExperienceConfig::default();
+    let cfg = ExperienceConfig {
+        enabled: true,
+        ..Default::default()
+    };
     assert!(bank.search("secret1234567890abcdef", &cfg).is_empty());
     let hits = bank.search("inspect", &cfg);
     assert_eq!(hits[0].record, stored);
@@ -74,7 +80,10 @@ fn fingerprint_jaccard_cosine_and_inclusive_threshold() {
     item.tool_error_fingerprint = Some("read ENOENT".into());
     item.embedding = Some(vec![1., 0.]);
     let bank = ExperienceBank::from_records(vec![item]);
-    let mut cfg = ExperienceConfig::default();
+    let mut cfg = ExperienceConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let score = bank.search("read ENOENT missing", &cfg)[0].similarity;
     assert!((score - (0.65 + 0.35 * 2. / 3.)).abs() < 1e-10);
     cfg.min_similarity_threshold = score;
@@ -100,7 +109,10 @@ fn search_500_records() {
             })
             .collect(),
     );
-    let cfg = ExperienceConfig::default();
+    let cfg = ExperienceConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let query = "cargo check E0425 构建失败";
     assert_eq!(bank.search(query, &cfg)[0].record.exp_id, "exp425");
     let mut samples = Vec::new();
@@ -137,6 +149,7 @@ fn scope_is_checked_before_top_k_and_matches_only_whole_segments() {
         scoped("f", "coding/python/plugins"),
     ]);
     let mut config = ExperienceConfig {
+        enabled: true,
         top_k: 10,
         active_domain_scope: Some("coding/python".into()),
         ..Default::default()
@@ -153,4 +166,18 @@ fn scope_is_checked_before_top_k_and_matches_only_whole_segments() {
     config.active_domain_scope = Some("global".into());
     config.top_k = 10;
     assert_eq!(ids(&config).len(), 7);
+}
+
+#[test]
+fn recall_requires_explicit_opt_in_even_when_records_match() {
+    let bank = ExperienceBank::from_records(vec![record("hit", "inspect")]);
+    for config in [
+        ExperienceConfig::default(),
+        toml::from_str("top_k = 3").expect("partial policy"),
+    ] {
+        assert!(!config.enabled);
+        assert!(bank.search("inspect", &config).is_empty());
+    }
+    let config = toml::from_str("enabled = true").expect("explicit policy");
+    assert_eq!(bank.search("inspect", &config).len(), 1);
 }

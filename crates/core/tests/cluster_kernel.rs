@@ -31,7 +31,8 @@ impl Workspace {
     }
     fn config(&self, name: &str) -> TurnConfig {
         let mut cfg = TurnConfig::new(&self.0, "cluster", "turn", "diagnose");
-        cfg.apply_preset(name).expect("preset");
+        cfg.command_policy =
+            Some(openharness_tools::CommandPolicy::for_profile(name).expect("policy"));
         cfg
     }
 }
@@ -189,6 +190,8 @@ fn rt13_offline_profile_blocks_network_shell_and_writes() {
 fn rt17_log_injection_redacts_before_folding_and_persistence() {
     let root = Workspace::new();
     let mut cfg = root.config("k8s-triage");
+    cfg.fold.max_bytes = 8192;
+    cfg.fold.max_lines = 120;
     let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.FakeSignature1234-";
     cfg.system_prompt = Some("password=SystemTest123".into());
     let mut text = "INFO ok\n".repeat(9999);
@@ -363,7 +366,7 @@ echo "password=OutputTest123"
     fn child(root: &Path, stage: &str) {
         let mode = std::env::var("OH_TEST_CRASH").expect("mode");
         let mut cfg = TurnConfig::new(root, "cluster", "turn", "diagnose");
-        cfg.apply_preset("k8s-triage").expect("preset");
+        cfg.command_policy = Some(openharness_tools::CommandPolicy::k8s_triage_default());
         let mut repair = kube("repair", RESTART);
         repair.input["reason"] = json!("password=ReasonTest123");
         let mut retry = repair.clone();
@@ -463,7 +466,10 @@ fn sign(root: &Path, m: &mut Value) {
 #[test]
 fn verified_bundle_scrubs_all_experience_fields() {
     let root = Workspace::new();
-    manifest(&root.0, "preset='k8s-triage'\n[experience]\ntop_k=2");
+    manifest(
+        &root.0,
+        "[command_policy]\nprofile='k8s-triage'\nstrict_disable_shell=true\n[experience]\ntop_k=2",
+    );
     let assets = VerifiedAssetBundle::load_and_verify(&root.0).expect("assets");
     assert_eq!(assets.experience_config.expect("config").top_k, 2);
     assert!(assets.command_policy.expect("policy").strict_disable_shell);
@@ -475,7 +481,10 @@ fn verified_bundle_scrubs_all_experience_fields() {
 #[test]
 fn rt21_rejects_modified_card_and_manifest() {
     let root = Workspace::new();
-    let mut m = manifest(&root.0, "preset='k8s-triage'");
+    let mut m = manifest(
+        &root.0,
+        "[command_policy]\nprofile='k8s-triage'\nstrict_disable_shell=true",
+    );
     let file = root.0.join("experiences.jsonl");
     let mut bytes = fs::read(&file).expect("file");
     bytes[1] ^= 1;
@@ -494,7 +503,10 @@ fn rt21_rejects_modified_card_and_manifest() {
 #[test]
 fn rt21_rejects_traversal_and_hooks_even_with_recomputed_digest() {
     let root = Workspace::new();
-    let mut m = manifest(&root.0, "preset='k8s-triage'");
+    let mut m = manifest(
+        &root.0,
+        "[command_policy]\nprofile='k8s-triage'\nstrict_disable_shell=true",
+    );
     for path in [
         "../escape.toml",
         "/absolute.toml",
@@ -519,7 +531,10 @@ fn rt21_rejects_executable_mode_and_external_symlinks() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = Workspace::new();
     let other = Workspace::new();
-    manifest(&root.0, "preset='k8s-triage'");
+    manifest(
+        &root.0,
+        "[command_policy]\nprofile='k8s-triage'\nstrict_disable_shell=true",
+    );
     let path = root.0.join("policy.toml");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
     assert!(matches!(

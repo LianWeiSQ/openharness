@@ -7,7 +7,8 @@ use std::{
 
 use openharness_core::{BundleManifestV1, ExperienceBank, ToolSurface, VerifiedAssetBundle};
 use openharness_core::{
-    DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, TelemetryConfig, scenario_preset,
+    DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, ScenarioPreset, TelemetryConfig,
+    scenario_preset,
 };
 use openharness_provider::{ProviderRequestConfig, normalize_thinking_option};
 use openharness_tools::CommandPolicy;
@@ -18,15 +19,28 @@ use std::sync::Arc;
 use crate::{CliOutput, default_workspace, flag_value, has_help, repeated_flag_values};
 
 const FILE: &str = ".openharness.toml";
-const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--strict] [--preset open-evolve|repo-doctor|guarded-fix|log-triage|k8s-triage|gpu-doctor|airgap-diag|coding-sandbox] [--namespace <ns>] [--force]\n";
+const INIT_HELP: &str = "Usage: openharness init [--workspace <dir>] [--strict] [--preset guarded-fix|repo-doctor|sandbox | --sandbox] [--force]\n";
 
-fn choose_preset(requested: Option<String>, strict: bool) -> Result<String, String> {
-    let default = if strict { "guarded-fix" } else { "open-evolve" };
-    let preset = scenario_preset(requested.as_deref().unwrap_or(default))?;
-    if strict && matches!(preset.name.as_str(), "open-evolve" | "coding-sandbox") {
-        return Err("strict mode conflicts with open-evolve / coding-sandbox preset".into());
+fn requested_preset(args: &[String]) -> Result<Option<String>, String> {
+    let preset = flag_value(args, "--preset");
+    if args.iter().any(|arg| arg == "--sandbox") {
+        if preset.is_some() {
+            return Err("--sandbox and --preset are mutually exclusive".into());
+        }
+        return Ok(Some("sandbox".into()));
     }
-    Ok(preset.name.clone())
+    Ok(preset)
+}
+
+fn choose_preset(
+    requested: Option<String>,
+    strict: bool,
+) -> Result<&'static ScenarioPreset, String> {
+    let preset = scenario_preset(requested.as_deref().unwrap_or("default"))?;
+    if strict && preset.permission_ruleset == "full" {
+        return Err("strict mode conflicts with sandbox preset".into());
+    }
+    Ok(preset)
 }
 
 pub(super) fn init(args: &[String]) -> CliOutput {
@@ -37,19 +51,17 @@ pub(super) fn init(args: &[String]) -> CliOutput {
         .map(PathBuf::from)
         .unwrap_or_else(default_workspace);
     let strict = args.iter().any(|arg| arg == "--strict");
-    let name = match choose_preset(flag_value(args, "--preset"), strict) {
-        Ok(name) => name,
-        Err(e) => return CliOutput::err(2, format!("{e}\n")),
-    };
-    let preset = match scenario_preset(&name) {
+    let preset = match requested_preset(args).and_then(|p| choose_preset(p, strict)) {
         Ok(preset) => preset,
         Err(e) => return CliOutput::err(2, format!("{e}\n")),
     };
+    let name = &preset.name;
+    let strict = preset.permission_ruleset != "full";
     let mut template = format!(
         r#"# OpenHarness workspace defaults / 工作区默认设置
 # CLI flags override this file. / 命令行参数可覆盖此文件。
-# repo-doctor (只读体检) | guarded-fix (审批修复) | log-triage (日志排障)
-# Use external isolation for open-evolve and coding-sandbox. / 开放模式请使用外部隔离。
+# guarded-fix (默认审批修复) | repo-doctor (只读体检) | sandbox (全权限)
+# Use external isolation for sandbox. / 全权限模式请使用外部隔离。
 preset = "{name}"
 strict = {strict}
 # tool_surface = "full" # Use full for in-band tool and hook registration.
@@ -78,10 +90,8 @@ strict = {strict}
 # flush_interval_ms = 500
 # max_queue_size = 1024
 
-# Local references only when the store exists. / 经验库文件存在时启用本地检索。
+# Only a verified snapshot's policy.toml can enable recall. / 仅已验证的快照策略可开启经验召回。
 # [experience]
-# enabled = true
-# store_path = "{DEFAULT_EXPERIENCE_STORE}"
 # active_domain_scope = "coding/python"
 # min_similarity_threshold = 0.60
 # top_k = 1
@@ -96,8 +106,8 @@ strict = {strict}
     let result = (|| -> std::io::Result<()> {
         fs::create_dir_all(&workspace)?;
         let namespace = flag_value(args, "--namespace").unwrap_or_else(|| "default".into());
-        let mut files = crate::rbac::manifests(&workspace, &name, &namespace)?;
-        if let Some(policy) = CommandPolicy::for_profile(&name) {
+        let mut files = crate::rbac::manifests(&workspace, name, &namespace)?;
+        if let Some(policy) = CommandPolicy::for_profile(name) {
             let table = toml::to_string(&PolicyTemplate {
                 command_policy: policy,
             })
@@ -201,6 +211,7 @@ pub(super) struct Settings {
     pub context_budget: Option<u64>,
     pub mcp: McpConfig,
     pub telemetry: TelemetryConfig,
+    pub disable_experience: bool,
     pub experience: ExperienceConfig,
     pub experience_store: PathBuf,
 }
@@ -238,14 +249,15 @@ impl Settings {
         {
             return Err("strict mode conflicts with --permission full".into());
         }
-        let mut experience = cluster.experience.clone().unwrap_or(defaults.experience);
+        // Workspace settings alone never authorize recall.
+        let mut experience = cluster.experience.clone().unwrap_or(ExperienceConfig {
+            enabled: false,
+            ..defaults.experience
+        });
         let experience_store = flag_value(args, "--experience-store")
             .map(PathBuf::from)
             .or(defaults.experience_store)
             .unwrap_or_else(|| DEFAULT_EXPERIENCE_STORE.into());
-        if args.iter().any(|v| v == "--no-experience") {
-            experience.enabled = false;
-        }
         if args.iter().any(|v| v == "--no-exp-guardrail") {
             experience.include_guardrail = false;
         }
@@ -343,6 +355,7 @@ impl Settings {
         Ok(Self {
             cluster,
             telemetry,
+            disable_experience: args.iter().any(|arg| arg == "--no-experience"),
             experience,
             experience_store,
             preset,
@@ -500,21 +513,9 @@ impl ClusterSettings {
                     openharness_tools::redact_secrets(&e.to_string())
                 )
             })?;
-        let locked = bundle.as_ref().and_then(|b| {
-            b.manifest.preset.clone().or_else(|| {
-                b.command_policy
-                    .as_ref()?
-                    .profile
-                    .clone()
-                    .filter(|p| CommandPolicy::for_profile(p).is_some())
-            })
-        });
+        let locked = bundle.as_ref().and_then(|b| b.resolved_preset.clone());
         let strict_flag = args.iter().any(|arg| arg == "--strict");
-        let strict = strict_flag || defaults.strict;
-        if let Some(b) = &bundle {
-            b.check_tools_policy(strict).map_err(|e| e.to_string())?;
-        }
-        let requested = flag_value(args, "--preset")
+        let requested = requested_preset(args)?
             .or_else(|| locked.clone())
             .or_else(|| {
                 // An explicit strict launch upgrades a previously initialized open workspace.
@@ -523,7 +524,12 @@ impl ClusterSettings {
                         || !scenario_preset(s).is_ok_and(|p| p.permission_ruleset == "full")
                 })
             });
-        let preset = Some(choose_preset(requested, strict)?);
+        let selected = choose_preset(requested, strict_flag || defaults.strict)?;
+        let strict = selected.permission_ruleset != "full";
+        let preset = Some(selected.name.clone());
+        if let Some(b) = &bundle {
+            b.check_tools_policy(strict).map_err(|e| e.to_string())?;
+        }
         if locked.is_some() && preset != locked {
             return Err("preset conflicts with verified bundle".into());
         }
@@ -531,7 +537,9 @@ impl ClusterSettings {
             .as_ref()
             .and_then(|b| b.command_policy.clone())
             .or_else(|| defaults.command_policy.clone());
-        let policy = CommandPolicy::for_configuration(preset.as_deref(), configured)?;
+        // Command profiles remain independent of the three scenario presets.
+        let profile = configured.as_ref().and_then(|p| p.profile.clone());
+        let policy = CommandPolicy::for_configuration(profile.as_deref(), configured)?;
         let library = library_dir
             .as_deref()
             .map(|path| {

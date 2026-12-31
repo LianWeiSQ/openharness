@@ -1,4 +1,6 @@
 //! Exercise the real CLI/Sidecar with process-local synthetic credentials.
+mod support;
+
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -32,6 +34,14 @@ impl Workspace {
         fs::create_dir(&root)?;
         fs::write(root.join(".openharness.toml"), config)?;
         Ok(Self(root))
+    }
+    fn with_command_policy(settings: &str) -> TestResult<Self> {
+        let mut doc: toml::Table = toml::from_str(settings)?;
+        doc.insert(
+            "command_policy".into(),
+            toml::Value::try_from(openharness_tools::CommandPolicy::k8s_triage_default())?,
+        );
+        Self::new(&toml::to_string(&doc)?)
     }
     fn command(&self, command: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_openharness"));
@@ -193,11 +203,10 @@ fn capture(listener: &TcpListener) -> TestResult<(TcpStream, String)> {
 fn live_turn_exports_redacted_correlated_observations_and_flushes_at_completion() -> TestResult {
     const EXPERIENCE_KEY: &str = "sk-live-secret1234567890abcdef";
     let work = Workspace::new(
-        "preset='guarded-fix'\n[telemetry]\nflush_interval_ms=60_000\nmax_queue_size=32\n",
+        "preset='guarded-fix'\n[bundle]\ndir='snapshot'\n[telemetry]\nflush_interval_ms=60_000\nmax_queue_size=32\n",
     )?;
-    fs::create_dir(work.0.join(".openharness"))?;
-    fs::write(work.0.join(".openharness/experiences.jsonl"),
-        json!({"exp_id":"real-hit","trigger_keywords":["inspect"],"strategy":format!("Read the log 汉{EXPERIENCE_KEY}汉")}).to_string())?;
+    support::experience_snapshot(&work.0.join("snapshot"), "[experience]\nenabled=true",
+        &json!({"exp_id":"real-hit","trigger_keywords":["inspect"],"strategy":format!("Read the log 汉{EXPERIENCE_KEY}汉")}).to_string());
     fs::write(
         work.0.join("large.log"),
         format!("{API} {GITHUB}\n").repeat(200),
@@ -596,7 +605,7 @@ fn doctor_resolves_precedence_and_disables_export_without_exposing_keys() -> Tes
 
 #[test]
 fn rt17_log_window_redacts_model_wire_and_langfuse_and_reports_policy_warning() -> TestResult {
-    let work = Workspace::new("preset='k8s-triage'\n[telemetry]\nflush_interval_ms=60_000\n")?;
+    let work = Workspace::with_command_policy("[telemetry]\nflush_interval_ms=60_000\n")?;
     let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.FakeSignature1234-";
     let sensitive = [
         jwt,
@@ -688,7 +697,9 @@ fn rt17_log_window_redacts_model_wire_and_langfuse_and_reports_policy_warning() 
 
 #[test]
 fn rt18_hosted_approval_pauses_with_risk_metadata_even_under_full() -> TestResult {
-    let work = Workspace::new("preset='k8s-triage'\ntelemetry_enabled=false\n")?;
+    let work = Workspace::with_command_policy(
+        "preset='sandbox'\ntool_surface='full'\ntelemetry_enabled=false\n",
+    )?;
     let model = provider(vec![
         json!({"choices":[{"finish_reason":"tool_calls","message":{
            "role":"assistant","content":"","tool_calls":[{

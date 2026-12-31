@@ -18,7 +18,6 @@ use std::{
 };
 
 use openharness_http::{SidecarConfig, SidecarServer};
-use openharness_protocol::PermissionRuleset;
 use serde_json::{Value, json};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -193,7 +192,6 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
 
     let mut cfg = SidecarConfig::new(&workspace);
     cfg.port = 0;
-    cfg.permission_ruleset = PermissionRuleset::PlanOnly;
     let mut handle = SidecarServer::spawn(cfg).expect("spawn sidecar");
     let addr = handle.addr().to_string();
 
@@ -211,7 +209,7 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
         "POST",
         "/v1/sessions",
         &[],
-        Some(&json!({"title": "Approval Demo", "preset":"guarded-fix"})),
+        Some(&json!({"title": "Approval Demo"})),
     );
     assert_eq!(status, 201);
     let session_json: Value = serde_json::from_str(&body).expect("session json");
@@ -434,7 +432,8 @@ fn sidecar_folds_large_tool_output_and_serves_artifact_slice_and_recovers_on_res
 
     let mut cfg = SidecarConfig::new(&workspace);
     cfg.port = 0;
-    cfg.permission_ruleset = PermissionRuleset::Full;
+    cfg.preset = Some("sandbox".into());
+    cfg.strict = false;
     let mut handle = SidecarServer::spawn(cfg.clone()).expect("spawn sidecar");
     let addr = handle.addr().to_string();
 
@@ -548,8 +547,15 @@ fn answer(text: &str) -> Value {
     json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}]})
 }
 
-fn server(root: &std::path::Path) -> openharness_http::SidecarHandle {
+fn sandbox_config(root: &std::path::Path) -> SidecarConfig {
     let mut cfg = SidecarConfig::new(root);
+    cfg.preset = Some("sandbox".into());
+    cfg.strict = false;
+    cfg
+}
+
+fn sandbox_server(root: &std::path::Path) -> openharness_http::SidecarHandle {
+    let mut cfg = sandbox_config(root);
     cfg.port = 0;
     SidecarServer::spawn(cfg).expect("server")
 }
@@ -557,7 +563,9 @@ fn server(root: &std::path::Path) -> openharness_http::SidecarHandle {
 #[test]
 fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     let root = temp_dir("catalog");
-    let handle = server(&root);
+    let mut cfg = SidecarConfig::new(&root);
+    cfg.port = 0;
+    let handle = SidecarServer::spawn(cfg).expect("default server");
     let addr = handle.addr().to_string();
     for path in ["/", "/studio"] {
         let (status, head, html) = request_raw(&addr, "GET", path, &[], None);
@@ -574,32 +582,30 @@ fn studio_fallback_and_workspace_mount_and_preset_catalog() {
     );
     let presets = get_json(&addr, "/v1/presets");
     let presets = presets["presets"].as_array().expect("list");
-    assert_eq!(presets.len(), 8);
+    assert_eq!(presets.len(), 3);
     for preset in presets {
-        let cluster = matches!(
-            preset["name"].as_str(),
-            Some("k8s-triage" | "gpu-doctor" | "airgap-diag")
-        );
-        assert_eq!(preset["strict_disable_shell"], cluster);
-        if cluster {
-            assert_eq!(preset["command_policy_profile"], preset["name"]);
-        } else {
-            assert!(preset["command_policy_profile"].is_null());
-        }
+        assert_eq!(preset["strict_disable_shell"], false);
+        assert!(preset["command_policy_profile"].is_null());
     }
     let off = get_json(&addr, "/v1/policy");
     assert_eq!(off["enabled"], false);
-    assert_eq!(off["host_locked"], false);
+    assert_eq!(off["host_locked"], true);
+    assert_eq!(off["strict"], true);
+    assert_eq!(off["preset"], "guarded-fix");
+    for name in ["sandbox", "open-evolve", "coding-sandbox", "swe-bench"] {
+        post(&addr, "/v1/sessions", json!({"preset":name}), 403);
+    }
+    post(&addr, "/v1/sessions", json!({"preset":"default"}), 201);
     assert!(off["bundle"].is_null());
     let named = |name: &str| presets.iter().find(|p| p["name"] == name).expect("preset");
-    for name in ["k8s-triage", "gpu-doctor", "airgap-diag"] {
-        assert_eq!(named(name)["strict_disable_shell"], true);
+    for name in ["log-triage", "k8s-triage", "gpu-doctor", "airgap-diag"] {
+        post(&addr, "/v1/sessions", json!({"preset":name}), 400);
     }
-    assert_eq!(named("open-evolve")["max_steps"], 48);
+    assert_eq!(named("sandbox")["max_steps"], 48);
     assert_eq!(named("repo-doctor")["max_steps"], 12);
     assert_eq!(named("guarded-fix")["max_steps"], 24);
-    assert_eq!(named("log-triage")["fold_max_bytes"], 8192);
-    assert_eq!(named("log-triage")["fold_max_lines"], 120);
+    assert_eq!(named("repo-doctor")["fold_max_bytes"], 16384);
+    assert_eq!(named("repo-doctor")["fold_max_lines"], 200);
     post(&addr, "/v1/sessions", json!({"preset":"unknown"}), 400);
     drop(handle);
     let _ = fs::remove_dir_all(root);
@@ -629,22 +635,22 @@ fn session_preset_redacts_before_ledger_and_folding_and_blocks_writes() {
         ]),
         answer(&format!("Found {secret}")),
     ]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     post(
         &addr,
         "/v1/sessions",
-        json!({"session_id":"diag","preset":"repo-doctor","base_url":url,"provider":"openai","wire_api":"chat_completions","context_budget":12000}),
+        json!({"session_id":"diag","preset":"guarded-fix","base_url":url,"provider":"openai","wire_api":"chat_completions","context_budget":12000}),
         201,
     );
     let result = post(
         &addr,
         "/v1/sessions/diag/turns",
-        json!({"prompt":"inspect","async":false,"preset":"log-triage","max_steps":4}),
+        json!({"prompt":"inspect","async":false,"preset":"repo-doctor","fold_max_bytes":8192,"fold_max_lines":120,"repeat_call_threshold":2,"max_steps":4}),
         200,
     );
     assert_eq!(result["status"], "completed", "{result}");
-    assert_eq!(result["preset"], "log-triage");
+    assert_eq!(result["preset"], "repo-doctor");
     assert_eq!(result["context_token_budget"], 12000);
     assert_eq!(result["guard_metrics"]["max_steps"], 4);
     assert_eq!(result["guard_metrics"]["repeat_blocks"], 1);
@@ -691,7 +697,7 @@ fn retries_then_fails_over_with_normalized_usage_and_takes_over_expired_lease() 
     let mut success = answer("backup");
     success["usage"] = json!({"prompt_tokens":40,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":9},"completion_tokens_details":{"reasoning_tokens":4}});
     let (backup, fallback) = spawn_mock_openai(vec![success]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     post(
         &addr,
@@ -739,7 +745,7 @@ fn guarded_command_replay_is_fenced_and_failed_commands_cannot_close_out() {
         calls(vec![tool("fail", "bash", json!({"command":"exit 5"}))]),
         answer("failed"),
     ]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     post(
         &addr,
@@ -783,7 +789,7 @@ fn remote_mcp_results_are_redacted_before_receipts_and_transcript() {
         calls(vec![tool("info", "mcp_tool_demo_info", json!({}))]),
         answer("checked"),
     ]);
-    let mut cfg = SidecarConfig::new(&root);
+    let mut cfg = sandbox_config(&root);
     cfg.port = 0;
     cfg.mcp = openharness_tools::mcp::load_mcp_config_from_value(
         &json!({"mcpServers":{"demo":{"url":endpoint,"transport":"http"}}}),
@@ -827,12 +833,12 @@ fn multi_turn_compaction_reports_savings_and_preserves_full_history() {
     let root = temp_dir("compact");
     let large = "payload ".repeat(3500);
     let (url, mock) = spawn_mock_openai(vec![answer(&large), answer("done")]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     post(
         &addr,
         "/v1/sessions",
-        json!({"session_id":"logs","preset":"log-triage","provider":"openai","wire_api":"chat_completions",
+        json!({"session_id":"logs","preset":"repo-doctor","fold_max_bytes":8192,"fold_max_lines":120,"provider":"openai","wire_api":"chat_completions",
         "base_url":url,"context_token_budget":4500}),
         201,
     );
@@ -943,7 +949,7 @@ fn strict_chat_server_accepts_three_step_tool_history() {
         }
         history == step && messages.iter().filter(|m| m["role"] == "tool").count() == step
     });
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "repo-doctor");
     let result = post(
@@ -1055,7 +1061,7 @@ fn strict_chat_replays_live_tools_after_resuming_the_same_session() {
                 }
             },
         );
-        let handle = server(&root);
+        let handle = sandbox_server(&root);
         let addr = handle.addr().to_string();
         test_session(&addr, &url, "repo-doctor");
         for (prompt, expected) in [("first task", "T1-DONE"), ("second task", "T2-DONE")] {
@@ -1108,7 +1114,7 @@ fn synchronous_approvals_return_pending_and_resume_or_cancel() {
         answer("done"),
         write("third"),
     ]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "guarded-fix");
     for (file, timeout) in [("first", None), ("second", Some(80)), ("third", Some(0))] {
@@ -1164,7 +1170,7 @@ fn incomplete_and_failed_turns_match_execution_and_sse() {
         (200, answer("missing")),
         (400, json!({"error":"invalid request"})),
     ]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "repo-doctor");
     for (status, reason) in [
@@ -1218,7 +1224,7 @@ fn prompt_and_answer_are_redacted_before_every_durable_and_streamed_copy() {
             !body.to_string().contains(prompt) && body.to_string().contains("[REDACTED:API_KEY]")
         },
     );
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "repo-doctor");
     let result = post(
@@ -1256,7 +1262,7 @@ fn prompt_and_answer_are_redacted_before_every_durable_and_streamed_copy() {
 }
 
 #[test]
-fn log_triage_folds_the_complete_log_and_reports_the_hard_cap() {
+fn explicit_log_limits_fold_the_complete_log_and_reports_the_hard_cap() {
     let root = temp_dir("full-log");
     let payload = "x".repeat(124);
     let log = (1..=3000)
@@ -1272,13 +1278,13 @@ fn log_triage_folds_the_complete_log_and_reports_the_hard_cap() {
         ]),
         answer("done"),
     ]);
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
-    test_session(&addr, &url, "log-triage");
+    test_session(&addr, &url, "repo-doctor");
     let result = post(
         &addr,
         "/v1/sessions/test/turns",
-        json!({"prompt":"inspect","async":false}),
+        json!({"prompt":"inspect","async":false,"fold_max_bytes":8192,"fold_max_lines":120,"context_token_budget":8192}),
         200,
     );
     assert_eq!(result["status"], "completed", "{result}");
@@ -1341,7 +1347,7 @@ fn full_permissions_do_not_disable_bash_boundary_checks() {
         ]),
         answer("done"),
     ]);
-    let handle = server(&workspace);
+    let handle = sandbox_server(&workspace);
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "guarded-fix");
     let turn = post(
@@ -1362,6 +1368,18 @@ fn full_permissions_do_not_disable_bash_boundary_checks() {
     mock.join().expect("provider");
     drop(handle);
     fs::remove_dir_all(root).expect("cleanup");
+}
+
+fn snapshot_config(root: &std::path::Path) -> SidecarConfig {
+    let mut cfg = sandbox_config(root);
+    cfg.port = 0;
+    cfg.experience.enabled = true;
+    cfg.bundle_manifest_sha256 = Some("a".repeat(64));
+    cfg.experience_bank = Some(std::sync::Arc::new(openharness_core::ExperienceBank::load(
+        root,
+        &cfg.experience_store,
+    )));
+    cfg
 }
 
 fn experience_fixture(label: &str, records: Vec<Value>) -> PathBuf {
@@ -1405,7 +1423,7 @@ fn unicode_secrets_are_scrubbed_before_experience_clipping_and_counted_once() {
         ],
         move |_, body| tx.send(body.to_string()).is_ok(),
     );
-    let handle = server(&root);
+    let handle = SidecarServer::spawn(snapshot_config(&root)).expect("snapshot");
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "repo-doctor");
     let catalog = get_json(&addr, "/v1/experiences");
@@ -1488,7 +1506,7 @@ fn readonly_experience_ablations_affect_only_the_wire_projection() {
     let (url, mock) = spawn_validating_mock(vec![(200, answer("ok")); 5], move |_, body| {
         tx.send(body["messages"].clone()).is_ok()
     });
-    let handle = server(&root);
+    let handle = SidecarServer::spawn(snapshot_config(&root)).expect("snapshot");
     let addr = handle.addr().to_string();
     let catalog = get_json(&addr, "/v1/experiences");
     assert_eq!(catalog["active_count"], 3);
@@ -1626,7 +1644,7 @@ fn experience_is_activated_once_on_the_projection_after_a_matching_tool_error() 
         ],
         move |_, body| tx.send(body["messages"].clone()).is_ok(),
     );
-    let handle = server(&root);
+    let handle = SidecarServer::spawn(snapshot_config(&root)).expect("snapshot");
     let addr = handle.addr().to_string();
     test_session(&addr, &url, "repo-doctor");
     let result = post(
@@ -1669,7 +1687,7 @@ fn experience_is_activated_once_on_the_projection_after_a_matching_tool_error() 
 }
 
 #[test]
-fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_access() {
+fn session_and_turn_cannot_enable_workspace_recall_without_snapshot_opt_in() {
     let root = experience_fixture(
         "defaults",
         vec![json!({
@@ -1679,7 +1697,7 @@ fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_acces
     );
     let mut cfg = SidecarConfig::new(&root);
     cfg.port = 0;
-    cfg.experience.enabled = false;
+    assert!(!cfg.experience.enabled);
     cfg.experience.min_similarity_threshold = 0.9;
     let handle = SidecarServer::spawn(cfg).expect("server");
     let addr = handle.addr().to_string();
@@ -1696,11 +1714,10 @@ fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_acces
             400,
         );
     }
-    let (url, mock) = spawn_validating_mock(vec![(200, answer("ok")); 2], |step, body| {
-        body["messages"]
+    let (url, mock) = spawn_validating_mock(vec![(200, answer("ok")); 2], |_, body| {
+        !body["messages"]
             .to_string()
             .contains("Review the build command")
-            == (step == 1)
     });
     post(
         &addr,
@@ -1709,7 +1726,10 @@ fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_acces
         "wire_api":"chat_completions","experience_enabled":true}),
         201,
     );
-    for (patch, count) in [(json!({}), 0), (json!({"min_similarity_threshold":0.6}), 1)] {
+    for (patch, count) in [
+        (json!({}), 0),
+        (json!({"enabled":true,"min_similarity_threshold":0.6}), 0),
+    ] {
         let result = post(
             &addr,
             "/v1/sessions/test/turns",
@@ -1726,7 +1746,7 @@ fn experience_defaults_can_be_overridden_per_session_and_turn_without_path_acces
         );
     }
     mock.join().expect("provider");
-    assert_eq!(get_json(&addr, "/v1/experiences")["active_count"], 1);
+    assert_eq!(get_json(&addr, "/v1/experiences")["active_count"], 0);
     drop(handle);
     fs::remove_dir_all(root).expect("cleanup");
 }
@@ -1810,7 +1830,7 @@ fn worker_options_validate_and_only_narrow_explicit_limits_under_policy_locks() 
         let mut cfg = SidecarConfig::new(&root);
         cfg.port = 0;
         cfg.strict = preset == "guarded-fix";
-        cfg.preset = Some(preset.into());
+        cfg.command_policy = openharness_tools::CommandPolicy::for_profile(preset);
         cfg.tool_surface = Some(openharness_core::ToolSurface::Slim);
         cfg.default_bash_timeout_ms = Some(2000);
         cfg.turn_timeout_ms = Some(10000);
@@ -1876,7 +1896,8 @@ fn rt14_host_and_session_locks_only_accept_narrower_overrides() {
     let root = temp_dir("locked");
     let mut cfg = SidecarConfig::new(&root);
     cfg.port = 0;
-    cfg.preset = Some("k8s-triage".into());
+    cfg.strict = false;
+    cfg.command_policy = Some(openharness_tools::CommandPolicy::k8s_triage_default());
     let handle = SidecarServer::spawn(cfg).expect("sidecar");
     let addr = handle.addr().to_string();
     assert_eq!(get_json(&addr, "/v1/policy")["host_locked"], true);
@@ -1884,7 +1905,7 @@ fn rt14_host_and_session_locks_only_accept_narrower_overrides() {
         &addr,
         "/v1/sessions",
         json!({
-            "session_id":"test","preset":"k8s-triage","command_policy_profile":"k8s-triage",
+            "session_id":"test","command_policy_profile":"k8s-triage",
             "allowed_namespaces":["prod-app","staging-app"],"permission_ruleset":"full"
         }),
         201,
@@ -1938,7 +1959,7 @@ fn rt14_host_and_session_locks_only_accept_narrower_overrides() {
 #[test]
 fn rt14_session_profile_locks_an_initially_unrestricted_host() {
     let root = temp_dir("opt-in");
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     post(
         &addr,
@@ -1988,7 +2009,7 @@ fn rt14_session_profile_locks_an_initially_unrestricted_host() {
         }),
         200,
     );
-    assert_eq!(turn["preset"], "airgap-diag");
+    assert_eq!(turn["preset"], "sandbox");
     assert_eq!(turn["kernel_protection"]["policy_blocked_commands"], 1);
     assert!(!root.join("forbidden").exists());
     mock.join().expect("mock");
@@ -2052,7 +2073,8 @@ fn rt14_rt18_full_still_blocks_shell_and_pauses_remediation() {
     ]);
     let mut cfg = SidecarConfig::new(&root);
     cfg.port = 0;
-    cfg.preset = Some("k8s-triage".into());
+    cfg.strict = false;
+    cfg.command_policy = Some(openharness_tools::CommandPolicy::k8s_triage_default());
     let handle = SidecarServer::spawn(cfg).expect("sidecar");
     let addr = handle.addr().to_string();
     post(
@@ -2149,7 +2171,7 @@ fn captured_turns(
             true
         },
     );
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     options["base_url"] = json!(url);
     options["provider"] = json!("openai");
@@ -2348,18 +2370,18 @@ fn r4_final_step_keeps_tools_and_reports_budget_without_executing_calls() {
 #[test]
 fn coding_budget_overrides_compact_to_five_eighths_on_the_wire() {
     let explicit_defaults = json!({
-        "preset": "coding-sandbox",
+        "preset": "sandbox",
         "compaction_high_watermark_tokens": 128_000,
         "compaction_low_watermark_tokens": 80_000,
     });
     for (session, last_turn, high) in [
         (
-            json!({"preset":"coding-sandbox","compaction_high_watermark_tokens":64000}),
+            json!({"preset":"sandbox","compaction_high_watermark_tokens":64000}),
             json!({"prompt":"finish"}),
             64_000_usize,
         ),
         (
-            json!({"preset":"coding-sandbox"}),
+            json!({"preset":"sandbox"}),
             json!({"prompt":"finish","context_token_budget":32000}),
             32_000,
         ),
@@ -2414,17 +2436,17 @@ fn coding_budget_overrides_compact_to_five_eighths_on_the_wire() {
 #[test]
 fn r8_coding_preset_and_invalid_generation_settings() {
     let root = temp_dir("coding");
-    let handle = server(&root);
+    let handle = sandbox_server(&root);
     let addr = handle.addr().to_string();
     let catalog = get_json(&addr, "/v1/presets");
     let coding = catalog["presets"]
         .as_array()
         .expect("presets")
         .iter()
-        .find(|p| p["name"] == "coding-sandbox")
+        .find(|p| p["name"] == "sandbox")
         .expect("coding");
     for (key, expected) in [
-        ("name", json!("coding-sandbox")),
+        ("name", json!("sandbox")),
         ("max_steps", json!(48)),
         ("context_token_budget", json!(128000)),
         ("compaction_low_watermark_tokens", json!(80000)),
@@ -2440,7 +2462,7 @@ fn r8_coding_preset_and_invalid_generation_settings() {
         json!({"temperature":2.1}),
         json!({"max_tokens":0}),
         json!({"compaction_low_watermark_tokens":101,"compaction_high_watermark_tokens":100}),
-        json!({"preset":"coding-sandbox","compaction_high_watermark_tokens":64000,"compaction_low_watermark_tokens":80000}),
+        json!({"preset":"sandbox","compaction_high_watermark_tokens":64000,"compaction_low_watermark_tokens":80000}),
         json!({"compaction_high_watermark_tokens":0}),
     ] {
         post(&addr, "/v1/sessions", invalid, 400);
@@ -2473,8 +2495,7 @@ fn scoped_host_filters_catalog_and_traces_only_eligible_recall() {
             json!({"exp_id":"right","domain_scope":"coding/python","strategy":"right","trigger_keywords":["inspect"]}),
         ],
     );
-    let mut cfg = SidecarConfig::new(&root);
-    cfg.port = 0;
+    let mut cfg = snapshot_config(&root);
     cfg.experience.active_domain_scope = Some("coding/python".into());
     cfg.bundle_manifest_sha256 = Some("a".repeat(64));
     cfg.parent_sha256 = Some("b".repeat(64));
@@ -2490,7 +2511,7 @@ fn scoped_host_filters_catalog_and_traces_only_eligible_recall() {
         403,
     );
     let (url, mock) = spawn_mock_openai(vec![answer("done")]);
-    test_session(&addr, &url, "open-evolve");
+    test_session(&addr, &url, "sandbox");
     post(
         &addr,
         "/v1/sessions/test/turns",
@@ -2583,7 +2604,7 @@ fn slim_worker_cleans_scratch_and_writes_verified_output_after_timeout() {
             )]),
             answer("verified"),
         ],
-        json!({"preset":"open-evolve","default_bash_timeout_ms":1000,"required_files":["output.json"]}),
+        json!({"preset":"sandbox","default_bash_timeout_ms":1000,"required_files":["output.json"]}),
         vec![json!({"prompt":"verify","turn_timeout_ms":15000})],
     );
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -2691,7 +2712,7 @@ fn slim_worker_consumes_mounted_tools_and_keeps_all_three_hook_phases() {
             answer("premature"),
             answer("done"),
         ],
-        json!({"preset":"coding-sandbox","tool_surface":"full"}),
+        json!({"preset":"sandbox","tool_surface":"full"}),
         vec![
             json!({"prompt":"mount"}),
             json!({"prompt":"work","tool_surface":"slim"}),
@@ -2730,7 +2751,7 @@ fn custom_tool_wire_schema_is_stable_and_watchdog_precedes_terminal_event() {
             )]),
             answer("finished"),
         ],
-        json!({"preset":"open-evolve","tool_surface":"full","experience":{"active_domain_scope":"alpha"}}),
+        json!({"preset":"sandbox","tool_surface":"full","experience":{"active_domain_scope":"alpha"}}),
         vec![json!({"prompt":"register"}), json!({"prompt":"probe"})],
     );
     assert!(requests.iter().all(|r| r["tools"] == requests[0]["tools"]));
@@ -2777,17 +2798,8 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
         let root = temp_dir("custom-disabled");
         let mut cfg = SidecarConfig::new(&root);
         cfg.port = 0;
-        cfg.preset = Some(preset.into());
+        cfg.command_policy = openharness_tools::CommandPolicy::for_profile(preset);
         cfg.strict = preset == "guarded-fix";
-        if !cfg.strict {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../bundles")
-                .join(preset);
-            let bundle =
-                openharness_core::VerifiedAssetBundle::load_and_verify(&path).expect("bundle");
-            cfg.command_policy = bundle.command_policy;
-            cfg.bundle_manifest_sha256 = Some(bundle.manifest.bundle_sha256);
-        }
         let (url, mock) = spawn_validating_mock(
             vec![
                 (
@@ -2820,7 +2832,12 @@ fn strict_and_cluster_hide_custom_tool_and_block_forged_registration() {
         );
         let handle = SidecarServer::spawn(cfg).expect("sidecar");
         let addr = handle.addr().to_string();
-        test_session(&addr, &url, preset);
+        post(
+            &addr,
+            "/v1/sessions",
+            json!({"session_id":"test","provider":"openai","wire_api":"chat_completions","base_url":url}),
+            201,
+        );
         for patch in [
             json!({"allow_custom_tool":true}),
             json!({"allow_custom_tool_mutations":true}),
@@ -2901,7 +2918,7 @@ fn lifecycle_hook_sse_steering_and_terminal_state_share_the_same_wire_schema() {
             answer("still early"),
             answer("again"),
         ],
-        json!({"preset":"open-evolve","tool_surface":"full","max_steps":12}),
+        json!({"preset":"sandbox","tool_surface":"full","max_steps":12}),
         vec![json!({"prompt":"verify"}), json!({"prompt":"finish"})],
     );
     for request in &requests {
@@ -3037,7 +3054,7 @@ fn check_router_wire(mounted: bool) {
         }
         let hash = canonical_json_fingerprint(&json!(files));
         let manifest = json!({"schema_version":"openharness.bundle.v2","bundle_id":id,"version":"1",
-            "domain":"test","domain_scope":scope,"parent_sha256":parent,"preset":"open-evolve",
+            "domain":"test","domain_scope":scope,"parent_sha256":parent,"preset":"sandbox",
             "issuer":"fixture","created_at_ms":1,"gate_summary":null,"files":files,"bundle_sha256":hash});
         fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
         hash
@@ -3046,7 +3063,7 @@ fn check_router_wire(mounted: bool) {
     let alpha = make("alpha", "alpha", Some(&base), 100, false);
     let beta = make("beta", "beta", Some(&base), 100, false);
     let poison = make("poison", "beta", Some(&beta), 1, true);
-    let mut cfg = SidecarConfig::new(root.join("workspace"));
+    let mut cfg = sandbox_config(&root.join("workspace"));
     cfg.port = 0;
     cfg.session_root = root.join("sessions");
     cfg.bundle_library = Some(std::sync::Arc::new(
@@ -3065,7 +3082,7 @@ fn check_router_wire(mounted: bool) {
         summary["bundle_library"],
         json!({"bundle_count":4,"base_bundle_sha256":base,"max_depth":2})
     );
-    test_session(&addr, &url, "open-evolve");
+    test_session(&addr, &url, "sandbox");
     let endpoint = "/v1/sessions/test/turns";
     for key in [
         "bundle_library",

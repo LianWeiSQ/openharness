@@ -88,7 +88,7 @@ impl Fixture {
             write(&dir.join(path), &data);
             files.push(json!({"role":role,"path":path,"bytes":data.len(),"sha256":digest(&data)}));
         };
-        let preset = spec["preset"].as_str().unwrap_or("open-evolve");
+        let preset = spec["preset"].as_str().unwrap_or("sandbox");
         let policy = spec["policy"].as_str().unwrap_or_default();
         file(
             "policy",
@@ -144,6 +144,7 @@ impl Fixture {
     fn run(&self, lib: &BundleLibrary, id: &str, prompt: &str) -> (TurnOutcome, Vec<SidecarEvent>) {
         let sessions = self.0.join("sessions");
         let mut cfg = TurnConfig::new(&self.0, id, id, prompt);
+        cfg.apply_preset("sandbox").expect("sandbox");
         if let Some(policy) = lib
             .prepare_turn(&mut cfg, &sessions, None)
             .expect("prepare")
@@ -345,10 +346,7 @@ fn permissions_shell_and_explicit_runtime_budgets_cannot_be_widened() {
             json!({"preset":"repo-doctor"}),
             json!({"preset":"guarded-fix"}),
         ),
-        (
-            json!({"preset":"guarded-fix"}),
-            json!({"preset":"open-evolve"}),
-        ),
+        (json!({"preset":"guarded-fix"}), json!({"preset":"sandbox"})),
         (
             json!({"policy":"[runtime]\nmax_steps=5"}),
             json!({"policy":"[runtime]\nmax_steps=6"}),
@@ -379,7 +377,7 @@ fn permissions_shell_and_explicit_runtime_budgets_cannot_be_widened() {
     }
     for preset in ["k8s-triage", "gpu-doctor", "airgap-diag"] {
         let f = Fixture::new();
-        let base = f.node("base", "global", None, json!({"preset":preset}));
+        let base = f.node("base", "global", None, json!({"policy":format!("[command_policy]\nprofile='{preset}'\nstrict_disable_shell=true")}));
         f.node("child", "ops", Some(&base), json!({"preset":"repo-doctor"}));
         assert!(matches!(
             f.load(),
@@ -760,6 +758,7 @@ fn concurrent_sessions_preserve_every_quarantine_entry() {
             let workspace = f.0.join(id);
             fs::create_dir(&workspace).expect("workspace");
             let mut turn = TurnConfig::new(&workspace, id, id, id);
+            turn.apply_preset("sandbox").expect("sandbox");
             library
                 .prepare_turn(&mut turn, &sessions, None)
                 .expect("route");
@@ -852,4 +851,52 @@ fn routed_permission_and_budget_caps_survive_explicit_overrides() {
     );
     f.edit("base", "issuer", json!("password=fixture_only"));
     assert!(matches!(f.load(), Err(BundleError::InvalidManifest(_))));
+}
+
+#[test]
+fn routed_recall_needs_an_explicit_policy_and_honors_child_opt_out() {
+    let f = Fixture::new();
+    let base = f.node("base", "global", None, json!({
+        "experiences":[{"exp_id":"hit","strategy":"inspect build output","trigger_keywords":["build"]}],
+        "policy":"[experience]\ntop_k=2"
+    }));
+    let enabled = f.node(
+        "enabled",
+        "code",
+        Some(&base),
+        json!({
+            "route":{"prompt_signals":{"any_keywords":["compile"]}},
+            "policy":"[experience]\nenabled=true"
+        }),
+    );
+    f.node(
+        "disabled",
+        "code/test",
+        Some(&enabled),
+        json!({
+            "route":{"prompt_signals":{"any_keywords":["unittest"]},"priority":100},
+            "policy":"[experience]\nenabled=false"
+        }),
+    );
+    let library = f.load().expect("library");
+    for (id, prompt, hits) in [
+        ("base", "build", 0),
+        ("enabled", "build compile", 1),
+        ("disabled", "build unittest", 0),
+    ] {
+        let (turn, _) = f.run(&library, id, prompt);
+        assert_eq!(
+            turn.kernel_protection.domain_scope.as_deref(),
+            Some(match id {
+                "enabled" => "code",
+                "disabled" => "code/test",
+                _ => "global",
+            })
+        );
+        assert_eq!(
+            turn.kernel_protection.recalled_experiences.len(),
+            hits,
+            "{id}"
+        );
+    }
 }

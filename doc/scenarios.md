@@ -1,23 +1,18 @@
 # Scenario Playbooks: CLI, Web Studio & 5-Line Embed SDKs
 
-OpenHarness provides eight scenario presets across its CLI (`openharness`), single-file interactive Web Console (`crates/http/assets/studio.html`), and zero-dependency Python / TypeScript client SDKs (`sdk/python/openharness.py`, `sdk/ts/openharness.ts`).
+OpenHarness provides three scenario presets across its CLI (`openharness`), single-file interactive Web Console (`crates/http/assets/studio.html`), and zero-dependency Python / TypeScript client SDKs (`sdk/python/openharness.py`, `sdk/ts/openharness.ts`).
 
 | Preset ID | Scenario | Permissions | Complexity Budget | Output Folding | Key Guardrails |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `open-evolve` | Default tool building and verification | `full` | `multi_file` (48 steps) | 16 KiB / 200 lines | 128k/80k compaction and workspace cleanup |
-| `coding-sandbox` | Externally isolated coding | `full` | `multi_file` (48 steps) | 16 KiB / 200 lines | Coding prompt and Git hygiene check |
+| `sandbox` | Externally isolated coding | `full` | `multi_file` (48 steps) | 16 KiB / 200 lines | Coding prompt, 128k/80k compaction and Git hygiene check |
 | `repo-doctor` | Repository security & health check | `readonly` | `inspection` (12 steps) | 16 KiB / 200 lines | Workspace path boundary, automatic secret redaction |
 | `guarded-fix` | Controlled bugfix with inline approval | `plan_only` | `engineering` (24 steps) | 16 KiB / 200 lines | Auto-allow reads, pause writes/commands for approval, `required_commands` closeout |
-| `log-triage` | Multi-thousand-line error log triage | `readonly` | `inspection` (12 steps) | 8 KiB / 120 lines | Compact folding, `8192` token budget and paginated artifact slices |
-| `k8s-triage` | Kubernetes workload diagnosis | `plan_only` | `engineering` (16 steps) | 8 KiB / 120 lines | Namespaced inspections and approval for targeted recovery |
-| `gpu-doctor` | GPU and node diagnosis | `plan_only` | `engineering` (16 steps) | 8 KiB / 120 lines | Restricted GPU queries and approval for node isolation |
-| `airgap-diag` | Local logs and disk usage | `readonly` | `inspection` (14 steps) | 8 KiB / 120 lines | Disables shell, web fetch and file edits |
 
 ---
 
 ## Quick Setup
 
-Use an isolated workspace with the default `open-evolve` preset. For manual approval use `openharness serve --strict`. Use `openharness init --strict` to persist this choice.
+The default `guarded-fix` host locks permissions and requests approval for writes and shell commands. For read-only examples, start the host with `--preset repo-doctor`. For full access, use `--sandbox` only in an externally isolated workspace and select `sandbox` explicitly in the SDK.
 
 ```bash
 cargo build --release --bin openharness
@@ -136,16 +131,16 @@ console.log(turn.closeout_status, turn.answer);
 
 ---
 
-## 3. Incident Log Triage (`log-triage`)
+## 3. Incident logs with `repo-doctor`
 
-Keeps multi-thousand-line crash dumps and service logs from blowing up prompt context. `ContextPack` folds tool outputs exceeding `8 KiB` (`120` lines) into a head/tail digest while persisting the full raw output as a content-addressed session artifact (`art_...`) that you or your host app can paginate line-by-line.
+Start the sidecar with `--preset repo-doctor`. The SDK examples below set the former 8 KiB and 120-line folding limits explicitly. The runtime persists folded output as a paginated session artifact.
 
 ### CLI
 
 ```bash
 openharness run "Isolate the first root-cause stack trace in incident.log" \
   --workspace /var/log/my-service \
-  --preset log-triage
+  --preset repo-doctor --context-budget 8192
 
 # Inspect folded artifacts recorded for a session
 openharness session list --workspace /var/log/my-service
@@ -154,7 +149,7 @@ openharness session artifacts <session_id> --workspace /var/log/my-service
 
 ### Web Studio
 
-1. Click **Incident Log Triage / 大日志故障排障** (`readonly · 8 KiB fold`).
+1. Click **Repo Doctor** and ask it to inspect the log.
 2. When `tool/output_folded` fires in the stream, click **Inspect Slice →** on the event row (or pick any artifact under **Folded Output Artifacts** in the right drawer).
 3. Browse line-numbered raw log pages (`GET /v1/sessions/{sid}/artifacts/{aid}?offset=0&limit=100`) using `‹` / `›` or jumping directly to a line offset.
 
@@ -166,7 +161,8 @@ openharness session artifacts <session_id> --workspace /var/log/my-service
 from openharness import OpenHarnessClient
 
 client = OpenHarnessClient("http://127.0.0.1:8787")
-turn = client.run_with_approval("Pinpoint the first root-cause error in incident.log", preset="log-triage")
+turn = client.run_with_approval("Pinpoint the first root-cause error in incident.log", preset="repo-doctor",
+                                fold_max_bytes=8192, fold_max_lines=120, context_token_budget=8192, repeat_call_threshold=2)
 for art in turn["folded_artifacts"]:
     page = client.read_artifact(turn["session_id"], art["artifact_id"], offset=0, limit=100)
     print(f"--- {art['artifact_id']} ({page['total_lines']} lines) ---\n{page['content']}")
@@ -179,7 +175,8 @@ import { OpenHarnessClient } from "./sdk/ts/openharness";
 
 const client = new OpenHarnessClient("http://127.0.0.1:8787");
 const turn = await client.runWithApproval("Pinpoint the first root-cause error in incident.log", {
-  preset: "log-triage",
+  preset: "repo-doctor", fold_max_bytes: 8192, fold_max_lines: 120,
+  context_token_budget: 8192, repeat_call_threshold: 2,
 });
 for (const art of turn.folded_artifacts) {
   const page = await client.readArtifact(turn.session_id, art.artifact_id, 0, 100);
@@ -189,37 +186,11 @@ for (const art of turn.folded_artifacts) {
 
 ---
 
-## Cluster diagnostics
+## Existing command policies
 
-### Kubernetes workload triage
+The former cluster and offline scenario presets are archived under `v0.3-presets-archive`. See the [migration guide](../CHANGELOG.md). The following examples assume a host with an explicit matching command policy.
 
-Start in a fresh workspace. This creates a local policy template and deployment examples without applying anything to a cluster.
-
-```bash
-openharness init --preset k8s-triage --namespace prod-app
-openharness doctor --format json
-openharness serve --host 127.0.0.1 --port 8787
-```
-
-Review `.openharness.toml` and `deploy/k8s/openharness-k8s-triage-{rbac,pod}.yaml`. The RBAC file creates a ServiceAccount, Role and RoleBinding. It excludes `secrets` and `pods/exec`. Remove the workload `patch` rule for read-only deployments. The Pod runs as a non-root user with `readOnlyRootFilesystem: true`. Supply a trusted image with the allowed tools, the `openharness-config` ConfigMap and the `openharness-gateway` Secret. The sample session volume uses `emptyDir`. Use persistent storage if receipts must survive Pod replacement.
-
-`--namespace` sets the namespace in the deployment examples. To bind the host to that namespace, set `allowed_namespace_regex = "^prod-app$"` in the generated `[command_policy]` table and check the individual rule patterns. The built-in read rules accept `default` and names matching the `prod-` or `staging-` patterns. Rollout recovery requires a matching production or staging namespace.
-
-In Studio, check the policy badge and ask for events and logs for a specific workload in `prod-app`. The model uses structured `cluster_exec` arguments such as `{"program":"kubectl","args":["get","pods","-n","prod-app"]}`. Read operations fetch current state. A rollout restart or undo pauses for approval. Inspect the rule, argument preview and risk summary before deciding. The policy counter tracks blocked commands even with `full` permissions.
-
-Approved remediation uses a receipt keyed by session, turn and normalized command hash. A committed result is reused within the same turn. If a crash leaves only a claim, `AmbiguousInFlight` requires checking the cluster before deciding whether to issue a new command. A new turn has a new receipt scope.
-
-### GPU diagnostics
-
-Use `openharness init --preset gpu-doctor --namespace prod-app` in a separate workspace. Ask for GPU inventory, topology, kernel messages and disk pressure. The GPU profile permits selected `nvidia-smi`, `dmesg` and `df` queries. The deployment adds cluster-wide node reads. Node patch permission for `cordon` is commented out. Approval cannot grant missing Kubernetes privileges.
-
-### Offline diagnostics
-
-Use `openharness init --preset airgap-diag` for a workspace with local incident logs. Ask for a trace ID or severity window with `log_window` and check disk capacity using `df`. The preset generates no Kubernetes resources. Configure a local model endpoint and restrict network access in the deployment for an isolated environment.
-
-### Policy-aware SDK calls
-
-Python and TypeScript both accept underscore aliases for the three new preset names. The host, session and turn restrictions are cumulative. See the [Sidecar policy contract](sidecar-api.md#get-v1policy) for the HTTP 403 response.
+The host, session and turn restrictions are cumulative. See the [Sidecar policy contract](sidecar-api.md#get-v1policy) for the HTTP 403 response.
 
 ```python
 from openharness import OpenHarnessClient
@@ -261,7 +232,7 @@ Loading rejects path escapes, executable content or permissions, mismatched size
 
 ## 4. Experience Recall Ablation & Langfuse Trace Provenance (`[experience]`)
 
-When `.openharness/experiences.jsonl` is populated, OpenHarness can recall matching troubleshooting strategies (`0.65 * BM25_norm + 0.35 * FingerprintMatch`) without relaxing `PermissionManager` rulesets or invalidating static system-prompt KV caches (`placement: "user_tail_guarded"`). Both embed SDKs and **OpenHarness Studio** expose experience provenance and ablation controls out of the box.
+When a verified snapshot includes `experiences.jsonl` and sets `[experience]` with `enabled = true` in `policy.toml`, OpenHarness can recall matching troubleshooting strategies (`0.65 * BM25_norm + 0.35 * FingerprintMatch`) without relaxing `PermissionManager` rulesets or invalidating static system-prompt KV caches (`placement: "user_tail_guarded"`). Both embed SDKs and **OpenHarness Studio** expose experience provenance and ablation controls out of the box.
 
 ### Web Studio (`Experience & Trace` Drawer Card)
 
@@ -272,6 +243,8 @@ When `.openharness/experiences.jsonl` is populated, OpenHarness can recall match
    - Degrades cleanly when no experience bank is enabled or when a turn has zero hits.
 
 ### Python / TypeScript SDK Ablation Example
+
+These requests can tune or disable recall only after the snapshot has enabled it.
 
 **Python**:
 

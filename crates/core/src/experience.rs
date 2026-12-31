@@ -42,7 +42,7 @@ impl Default for ExperienceConfig {
     fn default() -> Self {
         Self {
             active_domain_scope: None,
-            enabled: true,
+            enabled: false,
             min_similarity_threshold: 0.60,
             top_k: 1,
             max_chars_per_item: 200,
@@ -419,15 +419,11 @@ pub(crate) struct TurnRecall<'a> {
 impl<'a> TurnRecall<'a> {
     pub(crate) fn new(turn: &'a crate::TurnConfig) -> Self {
         let config = &turn.experience;
-        let bank = (config.enabled && config.top_k > 0)
-            .then(|| {
-                turn.experience_bank.clone().unwrap_or_else(|| {
-                    Arc::new(ExperienceBank::load(
-                        &turn.workspace,
-                        &turn.experience_store,
-                    ))
-                })
-            })
+        // Only the explicitly selected snapshot supplies recall data.
+        let bank = turn
+            .experience_bank
+            .clone()
+            .filter(|_| turn.bundle_manifest_sha256.is_some() && config.enabled && config.top_k > 0)
             .filter(|b| !b.docs.is_empty());
         Self {
             config,

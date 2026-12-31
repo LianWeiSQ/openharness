@@ -11,6 +11,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod support;
+
 use openharness_cli::run_cli;
 use serde_json::{Value, json};
 
@@ -44,21 +46,22 @@ fn doctor_json_reports_version_tools_mcp_and_guard_defaults_without_secrets() {
     let payload: Value = serde_json::from_str(&out.stdout).expect("valid json");
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["binary"], "openharness");
-    assert_eq!(payload["preset"], "open-evolve");
-    assert_eq!(payload["tool_surface"], "slim");
+    assert_eq!(payload["preset"], "guarded-fix");
+    assert_eq!(payload["strict"], true);
+    assert_eq!(payload["tool_surface"], "full");
     assert_eq!(payload["default_bash_timeout_ms"], 30000);
     assert!(payload["turn_timeout_ms"].is_null());
-    assert_eq!(payload["guard_defaults"]["max_steps"], 48);
-    assert_eq!(payload["permission_ruleset"], "full");
+    assert_eq!(payload["guard_defaults"]["max_steps"], 24);
+    assert_eq!(payload["permission_ruleset"], "plan_only");
     assert_eq!(
         payload["context_pack_defaults"]["context_token_budget"],
-        128_000
+        32_000
     );
     assert_eq!(
         payload["context_pack_defaults"]["compaction_low_watermark_tokens"],
-        80_000
+        Value::Null
     );
-    assert_eq!(payload["max_output_tokens"], 16_384);
+    assert!(payload["max_output_tokens"].is_null());
     assert!(payload["tools"]["builtin_count"].as_u64().unwrap_or(0) >= 10);
     assert_eq!(payload["guard_defaults"]["step_budgets"]["engineering"], 24);
     assert_eq!(payload["context_pack_defaults"]["fold_max_bytes"], 16384);
@@ -158,9 +161,9 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
     assert_eq!(result["status"], "completed");
     assert_eq!(result["answer"], "Headless run completed cleanly.");
 
-    assert_eq!(result["preset"], "open-evolve");
-    assert_eq!(result["guard_metrics"]["max_steps"], 48);
-    assert_eq!(result["context_token_budget"], 128000);
+    assert_eq!(result["preset"], "guarded-fix");
+    assert_eq!(result["guard_metrics"]["max_steps"], 24);
+    assert_eq!(result["context_token_budget"], 32000);
     let trajectory =
         fs::read_to_string(sessions.join("sess_cli_test/trajectory.jsonl")).expect("trajectory");
     let row: Value = serde_json::from_str(&trajectory).expect("row");
@@ -196,10 +199,80 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
 }
 
 #[test]
+fn sandbox_shortcut_and_deprecated_names_preserve_json_and_permissions() {
+    let root = temp_dir("sandbox");
+    for args in [
+        vec!["--sandbox"],
+        vec!["--preset", "sandbox"],
+        vec!["--preset", "open-evolve"],
+        vec!["--preset", "coding-sandbox"],
+        vec!["--preset", "swe-bench"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+            .current_dir(&root)
+            .args(["doctor", "--format", "json"])
+            .args(&args)
+            .output()
+            .expect("doctor");
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("clean JSON");
+        assert_eq!(report["preset"], "sandbox");
+        assert_eq!(report["strict"], false);
+        assert_eq!(report["permission_ruleset"], "full");
+        assert_eq!(report["tool_surface"], "slim");
+        assert_eq!(report["guard_defaults"]["max_steps"], 48);
+        assert_eq!(
+            report["context_pack_defaults"]["context_token_budget"],
+            128_000
+        );
+        assert_eq!(
+            report["context_pack_defaults"]["compaction_low_watermark_tokens"],
+            80_000
+        );
+        assert_eq!(report["max_output_tokens"], 16_384);
+        let warning = String::from_utf8(out.stderr).expect("stderr");
+        if let ["--preset", old] = args.as_slice()
+            && *old != "sandbox"
+        {
+            assert!(
+                warning.contains("deprecated")
+                    && warning.contains(old)
+                    && warning.contains("sandbox")
+            );
+        } else {
+            assert!(warning.is_empty(), "{warning}");
+        }
+    }
+    for flags in [
+        vec!["--strict", "--sandbox"],
+        vec!["--sandbox", "--preset", "guarded-fix"],
+    ] {
+        for cmd in ["init", "doctor", "serve", "run"] {
+            let mut args = strings(&[cmd, "--workspace", root.to_str().expect("path")]);
+            args.extend(strings(&flags));
+            if cmd == "run" {
+                args.push("check".into());
+            }
+            assert_eq!(run_cli(&args).exit_code, 2);
+        }
+    }
+    let init = run_cli(&strings(&[
+        "init",
+        "--workspace",
+        root.to_str().expect("dir"),
+        "--sandbox",
+    ]));
+    assert_eq!(init.exit_code, 0);
+    let config = fs::read_to_string(root.join(".openharness.toml")).expect("sandbox template");
+    assert!(config.contains("preset = \"sandbox\"") && config.contains("strict = false"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn init_strict_and_reject_conflicting_presets() {
     let root = temp_dir("strict");
     let dir = root.to_str().expect("workspace");
-    let init = run_cli(&strings(&["init", "--workspace", dir, "--strict"]));
+    let init = run_cli(&strings(&["init", "--workspace", dir]));
     assert_eq!(init.exit_code, 0);
     let config = fs::read_to_string(root.join(".openharness.toml")).expect("strict template");
     assert!(config.contains("preset = \"guarded-fix\"") && config.contains("strict = true"));
@@ -214,6 +287,20 @@ fn init_strict_and_reject_conflicting_presets() {
     assert_eq!(payload["preset"], "guarded-fix");
     assert_eq!(payload["permission_ruleset"], "plan_only");
     assert_eq!(payload["strict"], true);
+    let explicit = run_cli(&strings(&[
+        "init",
+        "--workspace",
+        dir,
+        "--force",
+        "--strict",
+        "--preset",
+        "default",
+    ]));
+    assert_eq!(explicit.exit_code, 0);
+    assert_eq!(
+        config,
+        fs::read_to_string(root.join(".openharness.toml")).expect("explicit strict")
+    );
     let conflict = run_cli(&strings(&[
         "run",
         "--workspace",
@@ -224,7 +311,7 @@ fn init_strict_and_reject_conflicting_presets() {
     ]));
     assert_eq!(conflict.exit_code, 2);
     assert!(conflict.stderr.contains("strict mode conflicts"));
-    for name in ["open-evolve", "coding-sandbox", "swe_bench", "default"] {
+    for name in ["open-evolve", "coding-sandbox", "swe_bench", "sandbox"] {
         for cmd in ["init", "run", "serve", "doctor"] {
             let mut args = strings(&[cmd, "--workspace", dir, "--strict", "--preset", name]);
             if cmd == "run" {
@@ -361,7 +448,7 @@ fn init_does_not_overwrite_and_run_loads_defaults_and_respects_overrides() {
     assert!(
         fs::read_to_string(&config)
             .expect("config")
-            .contains("preset = \"open-evolve\"")
+            .contains("preset = \"guarded-fix\"")
     );
     let _ = fs::remove_dir_all(root);
 }
@@ -420,7 +507,7 @@ fn serve_reads_workspace_model_fallback_budget_preset_and_studio_override() {
     fs::write(
         root.join(".openharness.toml"),
         r#"
-preset = "log-triage"
+preset = "repo-doctor"
 model = "primary"
 fallback_models = [
   "backup", # retry when the primary is down
@@ -492,7 +579,7 @@ context_budget = 6789
     let _ = child.wait();
     assert_eq!(studio, "<html>Custom studio</html>");
     let result: Value = serde_json::from_str(&response).expect("snapshot");
-    assert_eq!(result["preset"], "log-triage", "{result}");
+    assert_eq!(result["preset"], "repo-doctor", "{result}");
     assert_eq!(result["context_token_budget"], 6789);
     assert_eq!(result["kernel_protection"]["failover_used"], true);
     for wire in server.join().expect("provider") {
@@ -607,7 +694,7 @@ fn invalid_flags_and_missing_credentials_do_not_create_a_ledger() {
 }
 
 #[test]
-fn experience_toml_and_cli_overrides_are_applied_to_live_runs() {
+fn only_verified_snapshot_policy_can_enable_recall_and_cli_can_narrow_it() {
     let root = temp_dir("experience");
     let dir = root.to_str().expect("utf8");
     fs::write(
@@ -647,13 +734,45 @@ enabled=false
         assert_eq!(out.exit_code, 2, "{flag}");
         assert!(!root.join(".openharness").exists());
     }
-    let (url, server) = model_server(vec![(200, "configured"); 3]);
+    let bundles = root.join("snapshots");
+    for (name, file, enabled) in [
+        ("missing", "first", ""),
+        ("off", "first", "enabled=false"),
+        ("first", "first", "enabled=true"),
+        ("second", "second", "enabled=true"),
+    ] {
+        support::experience_snapshot(
+            &bundles.join(name),
+            &format!(
+                "[experience]\n{enabled}\ntop_k=3\nplacement='system_head'\nmax_chars_per_item=5"
+            ),
+            &fs::read_to_string(root.join(format!("{file}.jsonl"))).expect("records"),
+        );
+    }
+    let first = bundles.join("first");
+    let first = first.to_str().expect("path");
+    let (url, server) = model_server(vec![(200, "configured"); 7]);
     for (args, expected) in [
-        (vec![], vec!["first-0", "first-1", "first-2"]),
+        (vec![], vec![]),
+        (vec!["--experience-store", "second.jsonl"], vec![]),
+        (
+            vec!["--bundle", bundles.join("missing").to_str().expect("path")],
+            vec![],
+        ),
+        (
+            vec!["--bundle", bundles.join("off").to_str().expect("path")],
+            vec![],
+        ),
+        (
+            vec!["--bundle", first],
+            vec!["first-0", "first-1", "first-2"],
+        ),
         (
             vec![
+                "--bundle",
+                bundles.join("second").to_str().expect("path"),
                 "--experience-store",
-                "second.jsonl",
+                "first.jsonl",
                 "--exp-threshold",
                 "0.9",
                 "--exp-placement",
@@ -666,7 +785,7 @@ enabled=false
             ],
             vec!["second-0"],
         ),
-        (vec!["--no-experience"], vec![]),
+        (vec!["--bundle", first, "--no-experience"], vec![]),
     ] {
         let mut cmd = strings(&[
             "run",
@@ -701,22 +820,44 @@ enabled=false
 }
 
 #[test]
-fn cluster_init_generates_namespaced_minimal_rbac_and_hardened_pods() {
+fn archived_presets_are_rejected_without_creating_config_or_deployments() {
+    for name in ["log-triage", "gpu-doctor", "k8s-triage", "airgap-diag"] {
+        let root = temp_dir(name);
+        let out = run_cli(&strings(&[
+            "init",
+            "--workspace",
+            root.to_str().expect("workspace"),
+            "--preset",
+            name,
+        ]));
+        assert_eq!(out.exit_code, 2);
+        assert!(out.stderr.contains("unknown preset"));
+        assert!(!root.join(".openharness.toml").exists());
+        assert!(!root.join("deploy").exists());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[path = "../src/rbac.rs"]
+mod rbac;
+
+#[test]
+fn explicit_command_profiles_keep_namespaced_minimal_rbac_and_hardened_pods() {
     for name in ["gpu-doctor", "k8s-triage", "airgap-diag"] {
         let root = temp_dir(name);
         let workspace = root.to_str().expect("workspace");
-        let args = strings(&[
-            "init",
-            "--workspace",
-            workspace,
-            "--preset",
-            name,
-            "--namespace",
-            "prod-app",
-        ]);
-        let out = run_cli(&args);
-        assert_eq!(out.exit_code, 0, "{}", out.stderr);
-        let template = fs::read_to_string(root.join(".openharness.toml")).expect("template");
+        let mut template = toml::Table::new();
+        let profile = openharness_tools::CommandPolicy::for_profile(name).expect("profile");
+        template.insert(
+            "command_policy".into(),
+            toml::Value::try_from(profile).expect("TOML"),
+        );
+        let template = toml::to_string(&template).expect("serialize");
+        fs::write(root.join(".openharness.toml"), &template).expect("config");
+        for (path, contents) in rbac::manifests(&root, name, "prod-app").expect("manifests") {
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("write");
+        }
         let policy =
             openharness_tools::CommandPolicy::from_toml_str(&template).expect("valid policy");
         assert_eq!(
@@ -769,13 +910,17 @@ fn cluster_init_generates_namespaced_minimal_rbac_and_hardened_pods() {
                 assert!(pod.contains(term));
             }
         }
-        assert_ne!(run_cli(&args).exit_code, 0);
+        assert_ne!(
+            run_cli(&strings(&["init", "--workspace", workspace])).exit_code,
+            0
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 }
 #[test]
 fn init_rejects_yaml_namespace_injection() {
     let root = temp_dir("namespace");
+    assert!(rbac::manifests(&root, "k8s-triage", "prod-app\nkind: Other").is_err());
     let out = run_cli(&strings(&[
         "init",
         "--workspace",
@@ -794,8 +939,9 @@ fn doctor_verifies_bundle_from_flag_or_workspace_and_rejects_tamper() {
     let root = temp_dir("bundle");
     let dir = root.join("assets");
     fs::create_dir_all(&dir).expect("assets");
-    let policy = "preset='k8s-triage'";
-    let files = json!([{"path":"policy.toml","role":"policy","bytes":policy.len(),"sha256":"4f0e0c60eda358710bc66a3180962d8e596758b82980baabe21b56cc0bd79eea"}]);
+    use sha2::{Digest, Sha256};
+    let policy = "[command_policy]\nprofile='k8s-triage'\nstrict_disable_shell=true";
+    let files = json!([{"path":"policy.toml","role":"policy","bytes":policy.len(),"sha256":format!("{:x}",Sha256::digest(policy))}]);
     let manifest = json!({"schema_version":"openharness.bundle.v1","files":files,"bundle_id":"demo","version":"1","created_at_ms":1,"issuer":"password=IssuerTest123","domain":"cluster_ops","bundle_sha256":openharness_protocol::canonical_json_fingerprint(&files)});
     fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
     fs::write(dir.join("policy.toml"), policy).expect("policy");
@@ -835,7 +981,7 @@ fn doctor_accepts_legacy_aliases_and_toml_policy_but_no_shell_override() {
         "json",
     ]);
     let config = root.join(".openharness.toml");
-    let text = "preset='gpu-doctor'\nfallback_model='model1'\ncontext_token_budget=12_345\ntelemetry_enabled=false\nstore_path='demo'\n[command_policy]\nstrict_disable_shell=true\n[[command_policy.rules]]\nid='inspect'\ntier='allow_read'\nprogram='df'\nmax_args=2\npositional_regex=['^\\.$']\nmax_positional=1";
+    let text = "preset='default'\nfallback_model='model1'\ncontext_token_budget=12_345\ntelemetry_enabled=false\nstore_path='demo'\n[command_policy]\nprofile='gpu-doctor'\nstrict_disable_shell=true\n[[command_policy.rules]]\nid='inspect'\ntier='allow_read'\nprogram='df'\nmax_args=2\npositional_regex=['^\\.$']\nmax_positional=1";
     fs::write(&config, text).expect("config");
     let out = run_cli(&args);
     assert_eq!(out.exit_code, 0, "{}", out.stderr);
@@ -860,7 +1006,7 @@ max_output_tokens = 4096
 "#,
     )
     .expect("config");
-    let (url, server) = model_server(vec![(200, "offline"); 3]);
+    let (url, server) = model_server(vec![(200, "offline"); 4]);
     for flags in [
         vec![],
         vec![
@@ -881,6 +1027,7 @@ max_output_tokens = 4096
             "--preset",
             "swe-bench",
         ],
+        vec!["--sandbox"],
     ] {
         let mut args = strings(&[
             "run",
@@ -898,7 +1045,7 @@ max_output_tokens = 4096
         let result = run_cli(&args);
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
         let outcome: Value = serde_json::from_str(&result.stdout).expect("outcome");
-        assert_eq!(outcome["preset"], "coding-sandbox");
+        assert_eq!(outcome["preset"], "sandbox");
         assert_eq!(outcome["context_token_budget"], 128000);
         assert_eq!(outcome["guard_metrics"]["max_steps"], 48);
     }
@@ -1145,7 +1292,7 @@ fn bundle_verify_and_rollback_restore_verified_parent_and_clear_poison() {
         settings["experience"]["active_domain_scope"].as_str(),
         Some("alpha")
     );
-    let empty = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bundles/open-evolve");
+    let empty = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bundles/sandbox");
     let empty = empty.to_str().expect("path");
     let info = cli(
         &["bundle", "verify", "--bundle", empty, "--format", "json"],
@@ -1252,6 +1399,7 @@ fn bundle_library_cli_resolves_routes_and_runs_with_a_locked_workspace_pin() {
     }
     let doctor = cli(&[
         "doctor",
+        "--sandbox",
         "--workspace",
         ws,
         "--bundle-library",
@@ -1294,7 +1442,7 @@ fn bundle_library_cli_resolves_routes_and_runs_with_a_locked_workspace_pin() {
         assert_eq!(resolved["inheritance_chain_ids"], json!(["base", "child"]));
         assert_eq!(resolved["effective_sha256"], route["effective_sha256"]);
         assert_eq!(resolved["effective_tool_names"], json!(["helper"]));
-        assert_eq!(resolved["effective_preset"], "open-evolve");
+        assert_eq!(resolved["effective_preset"], "sandbox");
     }
     let blocked = cli(&[
         "bundle",
@@ -1338,6 +1486,7 @@ fn bundle_library_cli_resolves_routes_and_runs_with_a_locked_workspace_pin() {
     let result = cli(&[
         "run",
         "task",
+        "--sandbox",
         "--workspace",
         ws,
         "--domain-scope-hint",

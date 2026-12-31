@@ -9,9 +9,10 @@ Mock LLM TCP server (`create_session` -> write tool approval pause -> SDK
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -243,22 +244,20 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
         self.assertEqual(guarded["id"], "guarded-fix")
         self.assertEqual(guarded["permission_ruleset"], "plan_only")
 
-        triage = resolve_preset("incident_log_triage")
-        assert triage is not None
-        self.assertEqual(triage["id"], "log-triage")
-        self.assertEqual(triage["fold_max_bytes"], 8192)
+        self.assertEqual(resolve_preset("default"), guarded)
+        with self.assertRaises(ValueError):
+            resolve_preset("incident_log_triage")
 
         self.assertIsNone(resolve_preset(None))
         with self.assertRaises(ValueError):
             resolve_preset("nonexistent-preset")
 
-    def test_cluster_profiles_and_policy_fallback(self) -> None:
-        self.assertEqual(len(BUILTIN_PRESETS), 8)
-        for name in ("k8s-triage", "gpu-doctor", "airgap-diag"):
-            preset = resolve_preset(name.replace("-", "_"))
-            self.assertEqual(preset, resolve_preset(name))
-            self.assertEqual(preset["command_policy_profile"], name)
-            self.assertTrue(preset["strict_disable_shell"])
+    def test_archived_presets_and_policy_fallback(self) -> None:
+        self.assertEqual(set(BUILTIN_PRESETS), {"guarded-fix", "repo-doctor", "sandbox"})
+        for name in ("log-triage", "k8s-triage", "gpu-doctor", "airgap-diag"):
+            for spelling in (name, name.replace("-", "_")):
+                with self.assertRaises(ValueError):
+                    resolve_preset(spelling)
         client = OpenHarnessClient("http://127.0.0.1")
         with patch.object(client, "_request_json") as request:
             request.side_effect = OpenHarnessError("old server", status_code=404)
@@ -272,7 +271,8 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
         client = OpenHarnessClient("http://127.0.0.1")
         for locked, options, expected in (
             (True, {}, None),
-            (False, {}, "open-evolve"),
+            (False, {}, "guarded-fix"),
+            (False, {"preset": "sandbox"}, "sandbox"),
             (False, {"preset": "guarded-fix"}, "guarded-fix"),
             (False, {"preset": None}, None),
         ):
@@ -281,6 +281,10 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
             ), patch.object(client, "_request_json") as request, patch.object(
                 client, "stream_events", return_value=iter(())
             ):
+                request.return_value = {"session_id": "s"}
+                client.create_session(**options)
+                self.assertEqual(request.call_args.kwargs["payload"].get("preset"), expected)
+                request.reset_mock()
                 request.side_effect = [{"session_id": "s"}, {"turn_id": "t"}, {"status": "completed"}]
                 client.run_with_approval("diagnose", **options)
                 for call in request.call_args_list[:2]:
@@ -309,8 +313,12 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
 
     def test_coding_generation_options_reach_session_and_turn(self) -> None:
         client = OpenHarnessClient("http://127.0.0.1")
-        for name in ("coding_sandbox", "swe-bench", "swe_bench"):
-            self.assertEqual(resolve_preset(name), BUILTIN_PRESETS["coding-sandbox"])
+        for name in ("open-evolve", "open_evolve", "coding-sandbox", "coding_sandbox", "swe-bench", "swe_bench"):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(resolve_preset(name), BUILTIN_PRESETS["sandbox"])
+            self.assertIn(name, err.getvalue())
+            self.assertIn("deprecated", err.getvalue())
+            self.assertIn("sandbox", err.getvalue())
         with patch.object(client, "_request_json") as request, patch.object(
             client, "stream_events", return_value=iter(())
         ):
@@ -319,7 +327,7 @@ class OpenHarnessSdkUnitTests(unittest.TestCase):
                                      reasoning_effort="high", temperature=0, max_tokens=4096)
             for call in request.call_args_list[:2]:
                 body = call.kwargs["payload"]
-                self.assertEqual(body["preset"], "coding-sandbox")
+                self.assertEqual(body["preset"], "sandbox")
                 self.assertIs(body["thinking"], False)
                 self.assertEqual(body["reasoning_effort"], "high")
                 self.assertEqual(body["temperature"], 0)
@@ -536,8 +544,6 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
                 str(cls.sidecar_port),
                 "--workspace",
                 cls.tmpdir,
-                "--permission",
-                "plan_only",
                 "--auth-token",
                 cls.auth_token,
             ],
@@ -613,16 +619,23 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         proc.kill()
 
-    def test_strict_serve_pauses_writes_while_default_serve_runs_them(self) -> None:
-        for strict in (False, True):
-            flags = ["--strict"] if strict else []
-            with tempfile.TemporaryDirectory() as workspace, self._cluster_client(
+    def test_default_serve_pauses_writes_and_only_explicit_sandbox_skips_approval(self) -> None:
+        for flags, options, expected in (
+            ([], {}, "guarded-fix"),
+            (["--strict"], {}, "guarded-fix"),
+            (["--sandbox"], {}, "guarded-fix"),
+            (["--sandbox"], {"preset": "sandbox"}, "sandbox"),
+            (["--preset", "sandbox"], {"preset": "sandbox"}, "sandbox"),
+        ):
+            with self.subTest(flags=flags, options=options), tempfile.TemporaryDirectory() as workspace, self._cluster_client(
                 Path(workspace), *flags
             ) as client:
+                strict = not flags or flags == ["--strict"]
                 self.assertEqual(client.get_policy()["host_locked"], strict)
+                self.assertEqual(client.get_policy()["strict"], strict)
                 if strict:
                     with self.assertRaises(OpenHarnessError) as err:
-                        client.create_session(preset="open-evolve")
+                        client.create_session(preset="sandbox")
                     self.assertEqual(err.exception.status_code, 403)
                     self.assertIn("session_id", client.create_session(preset="guarded-fix"))
                     with self.assertRaises(OpenHarnessError) as err:
@@ -635,50 +648,55 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
                     return True
                 Path(workspace, "incident.log").write_text("ok")
                 turn = client.run_with_approval(
-                    f"Review PATCHED.txt with strict={strict}",
+                    f"Review PATCHED.txt with {flags} and {expected}", **options,
                     on_approval=approve, provider="openai", model="mock-e2e-model",
                     base_url=f"http://127.0.0.1:{self.mock_port}",
                     wire_api="chat_completions", max_steps=6,
                 )
-                self.assertEqual(approvals, ["write"] if strict else [])
-                self.assertEqual(turn["preset"], "guarded-fix" if strict else "open-evolve")
+                self.assertEqual(approvals, ["write"] if expected == "guarded-fix" else [])
+                self.assertEqual(turn["preset"], expected)
                 self.assertTrue(Path(workspace, "PATCHED.txt").exists())
 
     def test_cluster_policy_enforced_through_live_sdk_and_sse(self) -> None:
         client = OpenHarnessClient(self.base_url, auth_token=self.auth_token)
         self.assertFalse(client.get_policy()["enabled"])
-        with tempfile.TemporaryDirectory() as workspace, self._cluster_client(
-            Path(workspace), "--preset", "k8s-triage"
-        ) as client:
-            policy = client.get_policy()
-            self.assertTrue(policy["host_locked"])
-            self.assertTrue(policy["strict_disable_shell"])
-            self.assertEqual(policy["profile"], "k8s-triage")
-            self.assertIn("k8s_rollout_restart", policy["ask_remediate_rules"])
-            self.assertNotIn(self.auth_token, json.dumps(policy))
-            with self.assertRaises(OpenHarnessError) as err:
-                client.create_session(preset="guarded-fix")
-            self.assertEqual(err.exception.status_code, 403)
-            self.assertEqual(err.exception.code, "policy_override_forbidden")
-            session = client.create_session(preset="k8s_triage", allowed_namespaces=["prod-app"])
-            with self.assertRaises(OpenHarnessError) as err:
-                client.start_turn(session["session_id"], "inspect", allowed_namespaces=["prod-next"])
-            self.assertEqual(err.exception.status_code, 403)
-            self.assertEqual(err.exception.code, "policy_override_forbidden")
-            events: list[dict[str, Any]] = []
-            turn = client.run_with_approval(
-                "POLICY_FLOW diagnose", session_id=session["session_id"],
-                command_policy_profile="k8s-triage", allowed_namespaces=["prod-app"],
-                permission_ruleset="full", on_event=events.append, provider="openai",
-                model="mock-e2e-model", base_url=f"http://127.0.0.1:{self.mock_port}",
-                wire_api="chat_completions",
+        with tempfile.TemporaryDirectory() as workspace, self.subTest(profile="k8s-triage"):
+            Path(workspace, ".openharness.toml").write_text(
+                "[command_policy]\nprofile='k8s-triage'\nstrict_disable_shell=true\n"
+                "[[command_policy.rules]]\nid='k8s_rollout_restart'\ntier='ask_remediate'\n"
+                "program='kubectl'\nsubcommand_prefix=['rollout','restart']\nmax_args=2\n",
+                encoding="utf-8",
             )
-            self.assertEqual(turn["status"], "completed")
-            self.assertEqual(turn["kernel_protection"]["policy_blocked_commands"], 1)
-            blocks = [e["params"] for e in events if e["method"] == "policy/command_blocked"]
-            self.assertEqual(len(blocks), 1)
-            self.assertEqual(blocks[0]["kernel_protection"]["policy_blocked_commands"], 1)
-            self.assertFalse((Path(workspace) / "shell-ran").exists())
+            with self._cluster_client(Path(workspace), "--sandbox") as client:
+                policy = client.get_policy()
+                self.assertTrue(policy["host_locked"])
+                self.assertTrue(policy["strict_disable_shell"])
+                self.assertEqual(policy["profile"], "k8s-triage")
+                self.assertIn("k8s_rollout_restart", policy["ask_remediate_rules"])
+                self.assertNotIn(self.auth_token, json.dumps(policy))
+                with self.assertRaises(OpenHarnessError) as err:
+                    client.create_session(preset="guarded-fix")
+                self.assertEqual(err.exception.status_code, 403)
+                self.assertEqual(err.exception.code, "policy_override_forbidden")
+                session = client.create_session(command_policy_profile="k8s-triage", allowed_namespaces=["prod-app"])
+                with self.assertRaises(OpenHarnessError) as err:
+                    client.start_turn(session["session_id"], "inspect", allowed_namespaces=["prod-next"])
+                self.assertEqual(err.exception.status_code, 403)
+                self.assertEqual(err.exception.code, "policy_override_forbidden")
+                events: list[dict[str, Any]] = []
+                turn = client.run_with_approval(
+                    "POLICY_FLOW diagnose", session_id=session["session_id"],
+                    command_policy_profile="k8s-triage", allowed_namespaces=["prod-app"],
+                    permission_ruleset="full", on_event=events.append, provider="openai",
+                    model="mock-e2e-model", base_url=f"http://127.0.0.1:{self.mock_port}",
+                    wire_api="chat_completions",
+                )
+                self.assertEqual(turn["status"], "completed")
+                self.assertEqual(turn["kernel_protection"]["policy_blocked_commands"], 1)
+                blocks = [e["params"] for e in events if e["method"] == "policy/command_blocked"]
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(blocks[0]["kernel_protection"]["policy_blocked_commands"], 1)
+                self.assertFalse((Path(workspace) / "shell-ran").exists())
 
     def test_v2_snapshot_produces_scoped_trajectory(self) -> None:
         with tempfile.TemporaryDirectory() as workspace:
@@ -693,7 +711,7 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
             ]
             files = []
             for name, role, data in (
-                ("policy.toml", "policy", 'preset = "open-evolve"\n'),
+                ("policy.toml", "policy", 'preset = "sandbox"\n[experience]\nenabled = true\n'),
                 ("experiences.jsonl", "experiences", "".join(json.dumps(r) + "\n" for r in records)),
             ):
                 raw = data.encode()
@@ -704,7 +722,7 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
             manifest = {
                 "schema_version": "openharness.bundle.v2", "bundle_id": "trial",
                 "version": "1", "domain": "coding", "domain_scope": "coding/python",
-                "parent_sha256": "a" * 64, "preset": "open-evolve", "issuer": "agent-eval",
+                "parent_sha256": "a" * 64, "preset": "sandbox", "issuer": "agent-eval",
                 "created_at_ms": 1, "gate_summary": {"passed": True}, "files": files,
                 "bundle_sha256": hashlib.sha256(canonical).hexdigest(),
             }
@@ -712,7 +730,7 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
             with self._cluster_client(root, "--bundle", str(bundle)) as client:
                 self.assertEqual([r["exp_id"] for r in client.list_experiences()], ["coding"])
                 turn = client.run_with_approval(
-                    "Inspect snapshot", provider="openai", model="mock-e2e-model",
+                    "Inspect snapshot", preset="sandbox", provider="openai", model="mock-e2e-model",
                     base_url=f"http://127.0.0.1:{self.mock_port}", wire_api="chat_completions",
                 )
                 path = root / ".openharness" / "sessions" / turn["session_id"] / "trajectory.jsonl"
@@ -742,7 +760,7 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
             (root / ".openharness.toml").write_text(
-                'preset="gpu-doctor"\n[command_policy]\nallowed_namespace_regex="^prod-app$"\n',
+                '[command_policy]\nprofile="gpu-doctor"\nallowed_namespace_regex="^prod-app$"\n',
                 encoding="utf-8",
             )
             with self._cluster_client(root) as client:
@@ -753,7 +771,7 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
 
             bundle = root / ".openharness" / "assets"
             bundle.mkdir(parents=True)
-            policy = b'preset="airgap-diag"'
+            policy = b'[command_policy]\nprofile="airgap-diag"\nstrict_disable_shell=true'
             (bundle / "policy.toml").write_bytes(policy)
             files = [{"path": "policy.toml", "role": "policy", "bytes": len(policy),
                       "sha256": hashlib.sha256(policy).hexdigest()}]
@@ -794,7 +812,7 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
         client = OpenHarnessClient(self.base_url, auth_token=self.auth_token)
 
         presets = client.list_presets()
-        self.assertGreaterEqual(len(presets), len(BUILTIN_PRESETS))
+        self.assertEqual({p["name"] for p in presets}, set(BUILTIN_PRESETS))
 
         seen_approvals: list[dict[str, Any]] = []
         seen_methods: list[str] = []

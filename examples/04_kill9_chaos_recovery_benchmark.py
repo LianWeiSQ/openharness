@@ -256,8 +256,7 @@ def _spawn_sidecar(
             str(workspace),
             "--session-root",
             str(session_root),
-            "--permission",
-            "full",
+            "--sandbox",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -404,7 +403,7 @@ def run_benchmark(rounds: int = 20, seed: int = 20261224) -> dict[str, Any]:
                 client_a.create_session(
                     session_id=session_id,
                     title=f"G3 Chaos Session {session_id}",
-                    permission_ruleset="full",
+                    preset="sandbox",
                 )
                 created_sessions.add(session_id)
 

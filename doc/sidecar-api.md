@@ -72,92 +72,19 @@ Session and turn requests can set `trace_id` (or `metadata.trace_id`), `recalled
 
 ### `GET /v1/presets`
 
-Returns eight presets in the order listed in the [README](../README.md). The example below shows selected entries. Each entry includes the guard, folding and context defaults. Cluster presets set `command_policy_profile` to the preset name and `strict_disable_shell` to `true`. The other presets return `null` and `false` respectively. Older servers may omit both fields.
+Returns the three built-in presets. The response also includes folding, guard and prompt defaults. Selected fields are shown below.
 
 ```json
 {
   "presets": [
-    {
-      "name": "repo-doctor",
-      "description": "Inspect repository structure and risks with read-only tools.",
-      "permission_ruleset": "readonly",
-      "complexity": "inspection",
-      "max_steps": 12,
-      "context_token_budget": 16384,
-      "fold_max_bytes": 16384,
-      "fold_max_lines": 200,
-      "repeat_call_threshold": 3,
-      "command_policy_profile": null,
-      "strict_disable_shell": false
-    },
-    {
-      "name": "guarded-fix",
-      "description": "Ask before edits or commands and check required deliverables.",
-      "permission_ruleset": "plan_only",
-      "complexity": "engineering",
-      "max_steps": 24,
-      "context_token_budget": 32000,
-      "fold_max_bytes": 16384,
-      "fold_max_lines": 200,
-      "repeat_call_threshold": 3,
-      "command_policy_profile": null,
-      "strict_disable_shell": false
-    },
-    {
-      "name": "log-triage",
-      "description": "Investigate large logs with early folding and a short context window.",
-      "permission_ruleset": "readonly",
-      "complexity": "inspection",
-      "max_steps": 12,
-      "context_token_budget": 8192,
-      "fold_max_bytes": 8192,
-      "fold_max_lines": 120,
-      "repeat_call_threshold": 2,
-      "command_policy_profile": null,
-      "strict_disable_shell": false
-    },
-    {
-      "name": "k8s-triage",
-      "description": "Investigate Kubernetes workloads and request approval for targeted repairs.",
-      "permission_ruleset": "plan_only",
-      "complexity": "engineering",
-      "max_steps": 16,
-      "context_token_budget": 16384,
-      "fold_max_bytes": 8192,
-      "fold_max_lines": 120,
-      "repeat_call_threshold": 2,
-      "command_policy_profile": "k8s-triage",
-      "strict_disable_shell": true
-    },
-    {
-      "name": "gpu-doctor",
-      "description": "Diagnose GPU and node faults and request approval for isolation.",
-      "permission_ruleset": "plan_only",
-      "complexity": "engineering",
-      "max_steps": 16,
-      "context_token_budget": 16384,
-      "fold_max_bytes": 8192,
-      "fold_max_lines": 120,
-      "repeat_call_threshold": 2,
-      "command_policy_profile": "gpu-doctor",
-      "strict_disable_shell": true
-    },
-    {
-      "name": "airgap-diag",
-      "description": "Inspect local logs and disk capacity offline.",
-      "permission_ruleset": "readonly",
-      "complexity": "inspection",
-      "max_steps": 14,
-      "context_token_budget": 12000,
-      "fold_max_bytes": 8192,
-      "fold_max_lines": 120,
-      "repeat_call_threshold": 2,
-      "command_policy_profile": "airgap-diag",
-      "strict_disable_shell": true
-    }
+    {"name":"guarded-fix","permission_ruleset":"plan_only","max_steps":24,"context_token_budget":32000},
+    {"name":"repo-doctor","permission_ruleset":"readonly","max_steps":12,"context_token_budget":16384},
+    {"name":"sandbox","permission_ruleset":"full","max_steps":48,"context_token_budget":128000}
   ]
 }
 ```
+
+A default sidecar uses `guarded-fix` and requires approval for edits and shell commands. Start with `--sandbox` or `--preset sandbox` in an externally isolated workspace for full access. See the [migration guide](../CHANGELOG.md) for deprecated names.
 
 ---
 
@@ -167,7 +94,7 @@ This read-only route uses the same authentication as other `/v1/*` routes and de
 
 | Field | Meaning |
 | --- | --- |
-| `enabled`, `host_locked` | A strict host reports `host_locked: true` even without a cluster policy. Both are true when the host has an active command policy from `.openharness.toml`, `--bundle` or a cluster `--preset`. |
+| `enabled`, `host_locked` | A strict host reports `host_locked: true` even without a cluster policy. Both are true when the host has an active command policy from `.openharness.toml` or `--bundle`. |
 | `profile`, `strict_disable_shell`, `disabled_tools` | Profile name, shell restriction and disabled tools. The profile is null when disabled. |
 | `default_action`, `denied_resources` | Active policies default to `deny`. The resource list includes mandatory denials. |
 | `allow_read_rules`, `ask_remediate_rules` | Arrays of rule IDs, such as `k8s_read_get` and `k8s_rollout_restart`. |
@@ -175,15 +102,14 @@ This read-only route uses the same authentication as other `/v1/*` routes and de
 
 Python `get_policy()` and TypeScript `getPolicy()` (alias `get_policy()`) return `{"enabled": false}` for a 404 from an older server. Authentication and other errors propagate. Check for a locked profile before relying on host-level enforcement.
 
-With no explicit preset or policy options, `run_with_approval` and `runWithApproval` use `open-evolve` for a new unrestricted session. They inherit a locked host or resumed session's defaults. Python callers can explicitly pass `preset=None` to inherit the server defaults.
+With no explicit preset or policy options, `run_with_approval` and `runWithApproval` use `guarded-fix` for a new unlocked session. They inherit a locked host or resumed session's defaults. Python callers can explicitly pass `preset=None` to inherit the server defaults.
 
 #### Session and turn policy fields
 
-Both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns` accept these fields. For example, create a session with the following defaults.
+Both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns` accept these fields. On a host already configured with the matching command profile, a session can narrow the allowed namespaces.
 
 ```json
 {
-  "preset": "k8s-triage",
   "command_policy_profile": "k8s-triage",
   "allowed_namespaces": ["prod-app", "staging-app"]
 }
@@ -191,13 +117,13 @@ Both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns` accept these
 
 A turn can then send `{"prompt":"Inspect pod status","allowed_namespaces":["prod-app"]}`. Omit the namespace list to inherit the current scope. Supply a nonempty list of literal names to narrow it. Each name must pass the host and session restrictions. Individual command rules can impose additional restrictions.
 
-Either selector can activate a cluster profile. If supplied together they must agree. A locked host or session rejects changes to the active profile, direct policy overrides, shell re-enablement, and widening or clearing the namespace list. Such requests return HTTP 403 with `{"code":"policy_override_forbidden","error":"The request conflicts with the host or session command policy."}`. A namespace list without any policy returns HTTP 400. The ordinary `permission_ruleset` can be `full`, but disabled tools stay blocked and remediation still requires a separate approval.
+Use `command_policy_profile` without a scenario preset to select an existing command policy. A locked host or session rejects changes to the active profile, direct policy overrides, shell re-enablement, and widening or clearing the namespace list. Such requests return HTTP 403 with `{"code":"policy_override_forbidden","error":"The request conflicts with the host or session command policy."}`. A namespace list without any policy returns HTTP 400. The ordinary `permission_ruleset` can be `full`, but disabled tools stay blocked and remediation still requires a separate approval.
 
 ---
 
 ### `GET /v1/experiences`
 
-Lists experience records currently loaded from the workspace experience bank (default `.openharness/experiences.jsonl`) when `[experience]` is configured:
+Lists records from the active snapshot when its `policy.toml` explicitly sets `enabled = true` under `[experience]`. The default list is empty. An example response follows.
 
 ```json
 {
@@ -243,8 +169,6 @@ Request body (all fields optional):
   "required_commands": ["cargo test"],
   "trace_id": "tr_eval_case_01",
   "experience": {
-    "enabled": true,
-    "store_path": ".openharness/experiences.jsonl",
     "min_similarity_threshold": 0.60,
     "top_k": 1,
     "max_chars_per_item": 200,
@@ -390,9 +314,8 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 - `fold_max_bytes`, `fold_max_lines` (`ContextPack` single-output folding thresholds)
 - `remaining_step_warn_threshold`, `repeat_call_threshold`, `inspection_loop_threshold`
 - `trace_id` (optional trace correlation ID forwarded to Langfuse telemetry; also accepted at `metadata.trace_id`)
-- `experience` (optional per-turn `[experience]` recall / ablation configuration overriding session or `.openharness.toml` settings):
-  - `enabled` (bool)
-  - `store_path` (workspace-relative path to `experiences.jsonl`)
+- `experience` (optional turn settings for snapshot recall)
+  - `enabled` (a client can opt out, but cannot enable recall without an explicit snapshot policy)
   - `min_similarity_threshold` (float in `0.0..=1.0`, default `0.60`)
   - `active_domain_scope` (a scoped host rejects conflicting overrides with 403)
   - `top_k` (positive integer, default `1`)

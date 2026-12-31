@@ -313,7 +313,7 @@ fn symlinks_and_disabled_context_are_rejected_before_writes() {
 fn bundle_checks_inner_digest_policy_and_secrets_even_with_valid_outer_digest() {
     let ws = Workspace::new();
     let good = record("cat");
-    let b = ws.bundle(&good, "open-evolve").expect("verified");
+    let b = ws.bundle(&good, "sandbox").expect("verified");
     assert!(b.check_tools_policy(true).is_err());
     assert!(ws.bundle(&good, "k8s-triage").is_err());
     for (field, value) in [
@@ -325,10 +325,10 @@ fn bundle_checks_inner_digest_policy_and_secrets_even_with_valid_outer_digest() 
     ] {
         let mut bad = good.clone();
         bad["tools"][0][field] = value;
-        assert!(ws.bundle(&bad, "open-evolve").is_err(), "{field}");
+        assert!(ws.bundle(&bad, "sandbox").is_err(), "{field}");
     }
     let err = ws
-        .bundle(&record("password=NotForStorage123"), "open-evolve")
+        .bundle(&record("password=NotForStorage123"), "sandbox")
         .expect_err("secret");
     assert!(err.to_string().contains("secret detected"));
     let mut duplicate = good.clone();
@@ -336,13 +336,15 @@ fn bundle_checks_inner_digest_policy_and_secrets_even_with_valid_outer_digest() 
         .as_array_mut()
         .expect("tools")
         .push(good["tools"][0].clone());
-    assert!(ws.bundle(&duplicate, "open-evolve").is_err());
+    assert!(ws.bundle(&duplicate, "sandbox").is_err());
 }
 
 #[test]
 fn mount_keeps_hot_additions_and_replaces_poison_on_digest_change() {
     let ws = Workspace::new();
     let mut cfg = TurnConfig::new(&ws.0, "session", "poison", "probe");
+    cfg.apply_preset("sandbox").expect("sandbox");
+    cfg.tool_surface = Some(openharness_core::ToolSurface::Full);
     cfg.experience.active_domain_scope = Some("alpha".into());
     cfg.bundle_manifest_sha256 = Some("b".repeat(64));
     cfg.parent_sha256 = Some("a".repeat(64));
@@ -410,7 +412,7 @@ fn restricted_profiles_hide_and_reject_forged_calls() {
     for preset in ["guarded-fix", "k8s-triage", "airgap-diag", "gpu-doctor"] {
         let ws = Workspace::new();
         let mut cfg = TurnConfig::new(&ws.0, "sid", "turn", "request");
-        cfg.apply_preset(preset).expect("preset");
+        cfg.command_policy = openharness_tools::CommandPolicy::for_profile(preset);
         cfg.strict = preset == "guarded-fix";
         cfg.permission_ruleset = PermissionRuleset::Full;
         assert_eq!(
@@ -507,6 +509,8 @@ fn stale_session_lease_cannot_load_or_replace_watchdog_state() {
 fn runtime_detects_loop_and_missing_deliverables_but_not_a_repaired_invocation() {
     let ws = Workspace::new();
     let mut cfg = TurnConfig::new(&ws.0, "sid", "repair", "probe");
+    cfg.apply_preset("sandbox").expect("sandbox");
+    cfg.tool_surface = Some(openharness_core::ToolSurface::Full);
     cfg.parent_sha256 = Some("a".repeat(64));
     let mut transient = register();
     transient["source_code"] =

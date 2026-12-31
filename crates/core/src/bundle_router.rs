@@ -1106,7 +1106,7 @@ impl BundleLibrary {
                 .as_ref()
                 .is_some_and(|m| !m.tools.is_empty())
         });
-        // Intersect schemas across the tree. A mixed library (e.g. open-evolve
+        // Intersect schemas across the tree. A mixed library (e.g. sandbox
         // with a repo-doctor child) also needs a common default projection.
         let can_apply = |bundle: &EffectiveBundle, required: &PermissionRuleset| {
             rank(required) >= rank(&turn.permission_ruleset)
@@ -1168,9 +1168,7 @@ impl BundleLibrary {
         turn.bundled_tools.clone_from(&b.tools_manifest);
         turn.route_has_tool_tombstones = !b.disabled_tool_names.is_empty();
         turn.bundled_hooks.clone_from(&b.hooks_manifest);
-        let enabled = turn.experience.enabled;
         turn.experience.clone_from(&b.experience_config);
-        turn.experience.enabled &= enabled;
         turn.experience_bank = Some(std::sync::Arc::new(b.experience_bank.clone()));
         turn.bundle_routing = Some(route.trace);
         Ok(b.runtime_policy.clone())

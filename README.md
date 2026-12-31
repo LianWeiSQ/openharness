@@ -2,9 +2,9 @@
 
 OpenHarness runs a coding or diagnostics agent as a single Rust executable, `openharness`. Use it from a terminal, connect a host app over HTTP/SSE, or open OpenHarness Studio in a browser. The runtime keeps a durable record of each turn and can load verified experience from earlier work.
 
-**Version 0.3 changes the default permissions.** `open-evolve` lets an agent write files, run commands and clean up scratch files without asking. Use an isolated, disposable workspace for untrusted code. Use `--strict` to require approval for writes and shell commands.
+**Strict by default.** `guarded-fix` asks for approval before writes and shell commands. Use `--sandbox` only in an externally isolated workspace. Check older workspaces for explicit full-access settings before upgrading. See the [v0.4 migration guide](CHANGELOG.md).
 
-> 中文导览　`openharness` 默认使用开放进化模式，可在工作区编写、运行和验证工具。处理需要人工审批的任务时，请使用 `openharness serve --strict`。集群预设禁用自由 Shell。跨局经验由带作用域和校验指纹的 `.openharness` 快照传递。
+> 中文导览　默认使用 `guarded-fix`，写文件与执行 shell 需要审批。仅在外部隔离环境中显式选择 `--sandbox`。经验召回需要已验证快照的策略显式开启。
 
 ## Try it offline
 
@@ -13,7 +13,7 @@ Build from the repository root. The doctor and bundle verifier run locally. The 
 ```sh
 cargo build --release --bin openharness
 ./target/release/openharness doctor --format json
-./target/release/openharness doctor --bundle bundles/open-evolve --format json
+./target/release/openharness doctor --bundle bundles/guarded-fix --format json
 python3 examples/01_sidecar_approval_sse.py
 python3 examples/02_context_fold_and_guard.py
 ```
@@ -27,18 +27,13 @@ openharness init --workspace ./scratch
 openharness serve --workspace ./scratch
 ```
 
-Open [OpenHarness Studio](http://127.0.0.1:8787/). For an approval workflow, launch with `openharness serve --workspace ./scratch --strict` or initialize a new workspace with `openharness init --strict`. The latter writes `strict = true` and `preset = "guarded-fix"`. A strict host locks the preset and permissions. Strict mode rejects an explicit `open-evolve` or `coding-sandbox` preset and `--permission full` with exit code 2.
+Open [OpenHarness Studio](http://127.0.0.1:8787/). A plain `init` writes `strict = true` and `preset = "guarded-fix"`. A strict host locks its preset and permissions. Both `--strict` and a pinned `strict = true` conflict with `--sandbox`, `--preset sandbox` and `--permission full`.
 
 | Preset | Steps | How it runs |
 | --- | ---: | --- |
-| `open-evolve` | 48 | Full workspace tools, local script creation, testing and cleanup |
+| `guarded-fix` (default) | 24 | Reads allowed, edits and shell require approval |
 | `repo-doctor` | 12 | Read-only repository inspection |
-| `guarded-fix` | 24 | Reads allowed, edits and shell require approval |
-| `log-triage` | 12 | Read-only, early folding for long logs |
-| `k8s-triage` | 16 | Shell disabled, approved Kubernetes repairs |
-| `gpu-doctor` | 16 | Shell disabled, restricted GPU and node diagnostics |
-| `airgap-diag` | 14 | Local logs and disk queries only, supply a local model |
-| `coding-sandbox` | 48 | Full tools with a coding-specific prompt for external sandboxes |
+| `sandbox` | 48 | Full access in an externally isolated workspace. Select with `--sandbox` or `--preset sandbox` |
 
 ```sh
 openharness run --preset repo-doctor --format json "Review the workspace layout"
@@ -46,7 +41,7 @@ openharness run --strict --require-cmd "cargo test" "Fix the failing unit test"
 openharness session list --format json
 ```
 
-The headless CLI denies approval requests unless the operator passes `--yes`. For individual decisions use Studio or an SDK. For cluster profiles the host policy remains in force even when clients request broader permissions. A request to relax the command policy returns `403 policy_override_forbidden`.
+The headless CLI denies approval requests unless the operator passes `--yes`. For individual decisions use Studio or an SDK. For configured command profiles the host policy remains in force even when clients request broader permissions. A request to relax the command policy returns `403 policy_override_forbidden`.
 
 ## How experience carries across episodes
 
@@ -74,7 +69,7 @@ Four mechanisms support this loop.
 
 The two repositories exchange **only** the trajectory and snapshot contracts above. The runtime also supports optional redacted Langfuse observations. See [architecture and file formats](ARCHITECTURE.md) for the division of responsibilities.
 
-## Mount a snapshot or use a local bank
+## Mount a snapshot and opt in to recall
 
 ```sh
 openharness doctor --bundle ./candidate.openharness --format json
@@ -93,10 +88,12 @@ openharness bundle rollback --workspace . --to-bundle ./parent.openharness \
 
 Rollback replaces the workspace tool library and experience bank, including local additions. It preserves the session ledger. Restart the sidecar with `--bundle ./parent.openharness` to use the restored lineage.
 
-For local retrieval, put one experience per line in `.openharness/experiences.jsonl`. Each record needs an `exp_id` and a `strategy`. Add `domain_scope` and `trigger_keywords` for retrieval. Set a scope explicitly when sharing a bank across projects.
+Recall defaults to off. To opt in, include `experiences.jsonl` and `policy.toml` in a verified snapshot and declare both files in its manifest. A workspace store or HTTP request alone cannot enable recall. Each record needs an `exp_id` and a `strategy`. Add `domain_scope` and `trigger_keywords` for retrieval.
 
 ```toml
+# Inside the snapshot's policy.toml
 [experience]
+enabled = true
 active_domain_scope = "coding/python"
 top_k = 1
 min_similarity_threshold = 0.60
@@ -109,7 +106,7 @@ With this scope the runtime accepts `coding/python`, its parent `coding` and `gl
 
 ## Connect a host application
 
-- The [Python SDK](sdk/python/openharness.py) and [TypeScript SDK](sdk/ts/openharness.ts) export `OpenHarnessClient` and `OpenHarnessError`. Both choose `open-evolve` for new unlocked sessions. Pass `preset=None` in Python to inherit server defaults.
+- The [Python SDK](sdk/python/openharness.py) and [TypeScript SDK](sdk/ts/openharness.ts) export `OpenHarnessClient` and `OpenHarnessError`. Both choose `guarded-fix` for new unlocked sessions. Request `sandbox` explicitly on an isolated sandbox host. Pass `preset=None` in Python or `preset: null` in TypeScript to inherit server defaults.
 - Bind the sidecar to loopback and set `OPENHARNESS_SERVER_TOKEN`. Send `X-OpenHarness-Token` or `Authorization: Bearer <token>`.
 - `openharness init` writes `.openharness.toml`. Each workspace stores its ledger in `.openharness/sessions` and local procedures in `.openharness/experiences.jsonl`.
 - Use `OPENHARNESS_BIN` to point examples at a local build. `OPENHARNESS_URL` lets the SSE example connect to a running sidecar.
