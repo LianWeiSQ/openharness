@@ -1,11 +1,11 @@
 {
   "schema_version": "openharness.bundle.v2",
-  "bundle_id": "open-evolve",
-  "version": "0.3.0",
+  "bundle_id": "sandbox",
+  "version": "0.4.0",
   "domain": "global",
   "domain_scope": "global",
   "parent_sha256": null,
-  "preset": "open-evolve",
+  "preset": "sandbox",
   "issuer": "openharness",
   "created_at_ms": 1767019200000,
   "gate_summary": null,
@@ -13,15 +13,15 @@
     {
       "path": "preset.toml",
       "role": "preset",
-      "bytes": 421,
-      "sha256": "da1f6786e151d651b7b12442e22488833b4eac8e0aaf2336839d9a35b38d4869"
+      "bytes": 423,
+      "sha256": "f77346c829801eb3234548bb15940c437a7cd826ff77a1da9760f4f3f673ef4e"
     },
     {
       "path": "system_prompt.txt",
       "role": "system_prompt",
-      "bytes": 518,
-      "sha256": "6fd44ccabbb79c194e34468f59aeed2efd9c335c11d4c000328a811c695a0416"
+      "bytes": 1460,
+      "sha256": "c31a62ff5cb7aed06568741ca75e3b03f9805b63e57d13a6085453ecc1d65586"
     }
   ],
-  "bundle_sha256": "db64d0872e4295bb62f04c9d6f5a1d5e0b4b435b411871a973bc6e53e138e666"
+  "bundle_sha256": "f11dc56d435c5935161289a29280f6999d5d519e0a4d572462fe6c8a0e2dffd2"
 }

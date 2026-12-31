@@ -128,7 +128,6 @@ impl<'a> TurnTools<'a> {
         );
         let mut remote = BTreeMap::new();
         let offline = config.route_offline
-            || config.preset.as_deref() == Some("airgap-diag")
             || config
                 .command_policy
                 .as_ref()

@@ -43,6 +43,8 @@ impl Workspace {
 
     fn config(&self, turn: &str) -> TurnConfig {
         let mut cfg = TurnConfig::new(&self.0, "session", turn, "test");
+        cfg.apply_preset("sandbox").expect("sandbox");
+        cfg.tool_surface = Some(openharness_core::ToolSurface::Full);
         cfg.experience.active_domain_scope = Some("alpha".into());
         cfg.guard.explicit_max_steps = Some(16);
         cfg
@@ -500,7 +502,7 @@ fn wildcard_cannot_lock_out_list_or_removal_or_change_the_tool_fingerprint() {
 fn before_finish_vetoes_have_a_hard_cap_and_recommend_the_verified_parent() {
     for (limit, attempts) in [(0, 2), (2, 3), (100, 6)] {
         let ws = Workspace::new();
-        let verified = ws.bundle(manifest(BLOCK), "open-evolve").expect("bundle");
+        let verified = ws.bundle(manifest(BLOCK), "sandbox").expect("bundle");
         let mut cfg = ws.config("poison");
         cfg.bundled_hooks = verified.hooks_manifest;
         cfg.bundle_manifest_sha256 = Some(verified.manifest.bundle_sha256);
@@ -680,7 +682,7 @@ fn disabled_watchdog_does_not_read_or_replace_the_window() {
 fn hook_bundles_verify_digests_policy_and_manifest_invariants() {
     let ws = Workspace::new();
     let clean = manifest(ALLOW);
-    let verified = ws.bundle(clean.clone(), "open-evolve").expect("valid");
+    let verified = ws.bundle(clean.clone(), "sandbox").expect("valid");
     assert!(matches!(
         verified.check_tools_policy(true),
         Err(BundleError::InvalidPolicy(_))
@@ -699,8 +701,7 @@ fn hook_bundles_verify_digests_policy_and_manifest_invariants() {
     ));
     let secret = ["pass", "word", "=sample_value_123"].concat();
     assert_eq!(
-        ws.bundle(manifest(&secret), "open-evolve")
-            .expect_err("secret"),
+        ws.bundle(manifest(&secret), "sandbox").expect_err("secret"),
         BundleError::InvalidManifest("secret detected in hooks_manifest.json".into())
     );
     failure(
@@ -720,19 +721,19 @@ fn hook_bundles_verify_digests_policy_and_manifest_invariants() {
         let mut invalid = clean.clone();
         invalid["hooks"][0][field] = value;
         assert!(matches!(
-            ws.bundle(invalid, "open-evolve"),
+            ws.bundle(invalid, "sandbox"),
             Err(BundleError::InvalidManifest(_))
         ));
     }
     let mut duplicate = clean.clone();
     duplicate["hooks"] = json!([clean["hooks"][0], clean["hooks"][0]]);
-    assert!(ws.bundle(duplicate, "open-evolve").is_err());
+    assert!(ws.bundle(duplicate, "sandbox").is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).expect("mode");
         assert!(matches!(
-            ws.bundle(clean, "open-evolve"),
+            ws.bundle(clean, "sandbox"),
             Err(BundleError::ExecutableFileForbidden(_))
         ));
     }
@@ -807,7 +808,7 @@ fn strict_and_cluster_never_advertise_register_or_run_workspace_hooks() {
     ws.register(action.clone());
     for preset in ["guarded-fix", "k8s-triage", "gpu-doctor", "airgap-diag"] {
         let mut cfg = ws.config(preset);
-        cfg.apply_preset(preset).expect("preset");
+        cfg.command_policy = openharness_tools::CommandPolicy::for_profile(preset);
         cfg.strict = preset == "guarded-fix";
         cfg.permission_ruleset = PermissionRuleset::Full;
         assert_eq!(

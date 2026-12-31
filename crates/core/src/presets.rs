@@ -26,54 +26,26 @@ pub struct ScenarioPreset {
     pub check_git_hygiene: bool,
 }
 
-const OPEN_EVOLVE_SYSTEM_PROMPT: &str = "\
-Explore the workspace and verify assumptions with local evidence. Prefer focused changes and run relevant local checks. Keep credentials private and never push to a remote.
-
-For one-off calculations or probes, prefer inline stdin/heredocs (such as `python3 - <<'PY'`) instead of creating temporary files; if a scratch file or subdirectory is needed, keep it under a relative path inside the workspace (never `/tmp`) and remove it before finishing. Use `timeout_sec` when a bash command legitimately needs longer than the 30s default. When a local checker already validates concrete target values, persist the verified deliverable directly rather than searching for closed-form generalizations unless requested. Once local verification confirms the deliverable passes all required checks, stop immediately and report concisely—do not run extra follow-up analysis or redundant re-checks. Only run git status --short and git diff --stat when .git exists; otherwise stop as soon as the task verifier passes. Preserve the user's work, restore only changes you introduced, and report verification results concisely.";
-
-const CODING_SANDBOX_SYSTEM_PROMPT: &str = "\
-Work inside the isolated coding workspace. Gather context with parallel read-only calls where possible. Make small, focused incremental edits, one function or hunk at a time. Use `timeout_sec` for bash commands that legitimately need longer than the 30s default. Verify the fix with focused tests such as `pytest -k 'pattern'`.
-
-For reproduction or debug scripts, prefer `python3 -c` or a heredoc (`python3 - <<'PY'`) instead of writing to `/tmp`; if you create a scratch file inside a relative workspace subdirectory, remove it before finishing. Once local checks confirm a valid fix or deliverable, persist it immediately and conclude once focused verification passes without extra exploratory searches. Unless asked to add or change tests, restore your own temporary changes to test files. Preserve pre-existing user changes. Before answering, check `git status --short` and `git diff --stat` when `.git` exists; otherwise inspect the target deliverable files directly. Leave only the requested changes and report what you verified.";
+const DEFAULT_SYSTEM_PROMPT: &str = "Preserve the user's existing changes. Keep credentials private. Never push to a remote. Remove temporary files you created. Report verification results concisely.";
 
 pub static PRESETS: LazyLock<Vec<ScenarioPreset>> = LazyLock::new(|| {
-    fn parse(source: &str, prompt: Option<&str>) -> ScenarioPreset {
+    fn parse(source: &str, prompt: &str) -> ScenarioPreset {
         let mut p: ScenarioPreset = toml::from_str(source).expect("embedded preset");
-        p.default_system_prompt = prompt.map(str::to_owned);
+        p.default_system_prompt = Some(prompt.to_owned());
         p
     }
     vec![
         parse(
-            include_str!("../../../bundles/open-evolve/preset.toml"),
-            Some(OPEN_EVOLVE_SYSTEM_PROMPT),
+            include_str!("../../../bundles/guarded-fix/preset.toml"),
+            DEFAULT_SYSTEM_PROMPT,
         ),
         parse(
             include_str!("../../../bundles/repo-doctor/preset.toml"),
-            None,
+            DEFAULT_SYSTEM_PROMPT,
         ),
         parse(
-            include_str!("../../../bundles/guarded-fix/preset.toml"),
-            None,
-        ),
-        parse(
-            include_str!("../../../bundles/log-triage/preset.toml"),
-            None,
-        ),
-        parse(
-            include_str!("../../../bundles/k8s-triage/preset.toml"),
-            None,
-        ),
-        parse(
-            include_str!("../../../bundles/gpu-doctor/preset.toml"),
-            None,
-        ),
-        parse(
-            include_str!("../../../bundles/airgap-diag/preset.toml"),
-            None,
-        ),
-        parse(
-            include_str!("../../../bundles/coding-sandbox/preset.toml"),
-            Some(CODING_SANDBOX_SYSTEM_PROMPT),
+            include_str!("../../../bundles/sandbox/preset.toml"),
+            include_str!("../../../bundles/sandbox/system_prompt.txt"),
         ),
     ]
 });
@@ -84,8 +56,14 @@ pub fn builtin_presets() -> &'static [ScenarioPreset] {
 
 pub(crate) fn canonical_preset_name(name: &str) -> &str {
     match name {
-        "open_evolve" | "default" => "open-evolve",
-        "coding_sandbox" | "swe-bench" | "swe_bench" => "coding-sandbox",
+        "" | "default" => "guarded-fix",
+        "open-evolve" | "open_evolve" | "coding-sandbox" | "coding_sandbox" | "swe-bench"
+        | "swe_bench" => {
+            eprintln!(
+                "warning: preset `{name}` is deprecated and will be removed in the next release. Use `sandbox` in an isolated workspace."
+            );
+            "sandbox"
+        }
         _ => name,
     }
 }
@@ -115,7 +93,18 @@ impl TurnConfig {
             .command_policy_profile
             .as_deref()
             .and_then(openharness_tools::CommandPolicy::for_profile);
+        // Replace a previous preset's prompt but preserve explicit caller overrides.
+        let previous = self
+            .preset
+            .as_ref()
+            .and_then(|name| PRESETS.iter().find(|p| &p.name == name));
+        if self.system_prompt.is_none()
+            || previous.is_some_and(|p| self.system_prompt == p.default_system_prompt)
+        {
+            self.system_prompt.clone_from(&preset.default_system_prompt);
+        }
         self.preset = Some(preset.name.clone());
+        self.strict = preset.permission_ruleset != "full";
         self.permission_ruleset =
             parse_ruleset(&preset.permission_ruleset).expect("built-in ruleset");
         self.guard.complexity = preset.complexity;
@@ -130,9 +119,6 @@ impl TurnConfig {
             ContextBudgetConfig::from_input_limit(preset.context_token_budget)
                 .with_watermarks(preset.context_token_budget, low)
         });
-        if self.system_prompt.is_none() {
-            self.system_prompt = preset.default_system_prompt.clone();
-        }
         self.handover_hygiene.check_git_hygiene = preset.check_git_hygiene;
         Ok(())
     }
@@ -162,7 +148,7 @@ impl TurnConfig {
             }
         }
         if let Some(policy) = self.command_policy.as_ref().filter(|p| p.enabled) {
-            if self.preset.as_deref() == Some("airgap-diag")
+            if policy.profile.as_deref() == Some("airgap-diag")
                 && self.permission_ruleset == PermissionRuleset::Readonly
             {
                 manager.add_rule(permission_rule(
@@ -201,7 +187,7 @@ fn tool_surface_follows_worker_presets_unless_explicitly_overridden() {
     for name in [
         "open-evolve",
         "open_evolve",
-        "default",
+        "sandbox",
         "coding-sandbox",
         "coding_sandbox",
         "swe-bench",
@@ -219,17 +205,59 @@ fn tool_surface_follows_worker_presets_unless_explicitly_overridden() {
     turn.tool_surface = Some(Full);
     assert_eq!(turn.effective_tool_surface(), Full);
     turn.tool_surface = None;
-    for name in [
-        "repo-doctor",
-        "guarded-fix",
-        "log-triage",
-        "k8s-triage",
-        "gpu-doctor",
-        "airgap-diag",
-    ] {
+    for name in ["", "default", "guarded-fix", "repo-doctor"] {
         turn.apply_preset(name).expect("preset");
         assert_eq!(turn.effective_tool_surface(), Full);
+        assert!(turn.strict);
+        assert_eq!(turn.system_prompt.as_deref(), Some(DEFAULT_SYSTEM_PROMPT));
     }
+    for name in ["log-triage", "k8s-triage", "gpu-doctor", "airgap-diag"] {
+        assert!(scenario_preset(name).is_err());
+    }
+}
+
+#[test]
+fn default_requires_approval_and_only_sandbox_has_tuned_instructions() {
+    let mut turn = TurnConfig::new(".", "session", "turn", "work");
+    for name in [None, Some("default"), Some("")] {
+        if let Some(name) = name {
+            turn.apply_preset(name).expect("default");
+        }
+        assert_eq!(turn.preset.as_deref(), Some("guarded-fix"));
+        assert!(turn.strict);
+        assert_eq!(turn.permission_ruleset, PermissionRuleset::PlanOnly);
+        assert_eq!(turn.guard.explicit_max_steps, Some(24));
+        for tool in ["write", "edit", "bash"] {
+            assert_eq!(
+                turn.permissions().decide_call(tool, &serde_json::json!({})),
+                PermissionAction::Ask
+            );
+        }
+        assert_eq!(turn.system_prompt.as_deref(), Some(DEFAULT_SYSTEM_PROMPT));
+    }
+    turn.apply_preset("sandbox").expect("sandbox");
+    assert!(!turn.strict);
+    assert_eq!(turn.permission_ruleset, PermissionRuleset::Full);
+    assert_eq!(turn.guard.explicit_max_steps, Some(48));
+    for tool in ["write", "edit", "bash"] {
+        assert_eq!(
+            turn.permissions().decide_call(tool, &serde_json::json!({})),
+            PermissionAction::Allow
+        );
+    }
+    let prompt = turn.system_prompt.as_deref().expect("sandbox prompt");
+    assert!(prompt.contains("closed-form generalizations"));
+    assert!(prompt.contains("stop immediately"));
+    turn.apply_preset("repo-doctor").expect("readonly");
+    for tool in ["write", "edit", "bash"] {
+        assert_eq!(
+            turn.permissions().decide_call(tool, &serde_json::json!({})),
+            PermissionAction::Deny
+        );
+    }
+    turn.system_prompt = Some("custom".into());
+    turn.apply_preset("default").expect("default");
+    assert_eq!(turn.system_prompt.as_deref(), Some("custom"));
 }
 
 #[test]
@@ -238,7 +266,10 @@ fn builtin_manifests_verify_all_files() {
     use std::{fs, path::Path};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles");
     let presets = builtin_presets();
-    assert_eq!(presets.len(), 8);
+    assert_eq!(
+        presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["guarded-fix", "repo-doctor", "sandbox"]
+    );
     assert_eq!(
         fs::read_dir(&root)
             .expect("bundles")

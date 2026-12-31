@@ -23,7 +23,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -76,6 +76,8 @@ pub struct SidecarConfig {
     pub auth_token: Option<String>,
     pub provider: ProviderRequestConfig,
     pub telemetry: TelemetryConfig,
+    /// Host veto also applies after a bundle library selects a snapshot.
+    pub disable_experience: bool,
     pub experience: ExperienceConfig,
     pub experience_store: PathBuf,
     pub preset: Option<String>,
@@ -102,9 +104,10 @@ impl SidecarConfig {
             auth_token: None,
             provider: ProviderRequestConfig::from_env(),
             telemetry: TelemetryConfig::default(),
+            disable_experience: false,
             experience: ExperienceConfig::default(),
             experience_store: DEFAULT_EXPERIENCE_STORE.into(),
-            preset: Some("open-evolve".into()),
+            preset: Some("guarded-fix".into()),
             tool_surface: None,
             default_bash_timeout_ms: None,
             turn_timeout_ms: None,
@@ -113,7 +116,7 @@ impl SidecarConfig {
             bundle_library: None,
             domain_scope_hint: None,
             runtime_policy: None,
-            strict: false,
+            strict: true,
             parent_sha256: None,
             bundle_manifest_sha256: None,
             bundled_tools: None,
@@ -122,7 +125,7 @@ impl SidecarConfig {
             context_token_budget: None,
             fallback_models: Vec::new(),
             mcp: McpConfig::default(),
-            permission_ruleset: PermissionRuleset::Full,
+            permission_ruleset: PermissionRuleset::PlanOnly,
             permission_override: None,
         }
     }
@@ -188,7 +191,6 @@ struct TurnRuntimeEntry {
 }
 
 struct SharedState {
-    experiences: OnceLock<Arc<ExperienceBank>>,
     exporter: LangfuseExporter,
     config: SidecarConfig,
     store: FileSessionStore,
@@ -201,23 +203,23 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn experience_bank(&self) -> &Arc<ExperienceBank> {
-        if let Some(bank) = &self.config.experience_bank {
-            return bank;
-        }
-        self.experiences.get_or_init(|| {
-            Arc::new(ExperienceBank::load(
-                &self.config.workspace,
-                &self.config.experience_store,
-            ))
-        })
-    }
-
     fn new(mut config: SidecarConfig) -> Result<Arc<Self>, String> {
         openharness_tools::validate_timeouts(
             config.default_bash_timeout_ms,
             config.turn_timeout_ms,
         )?;
+        let preset =
+            openharness_core::scenario_preset(config.preset.as_deref().unwrap_or("default"))?;
+        if config.strict
+            && (preset.permission_ruleset == "full"
+                || config.permission_override == Some(PermissionRuleset::Full))
+        {
+            return Err("strict mode conflicts with full permissions".into());
+        }
+        config.preset = Some(preset.name.clone());
+        config.experience.enabled &= !config.disable_experience
+            && config.bundle_manifest_sha256.is_some()
+            && config.experience_bank.is_some();
         config.command_policy = CommandPolicy::for_configuration(
             config.preset.as_deref(),
             config.command_policy.take(),
@@ -305,7 +307,6 @@ impl SharedState {
         }
 
         Ok(Arc::new(Self {
-            experiences: OnceLock::new(),
             exporter: LangfuseExporter::new(&config.telemetry),
             config,
             store,
@@ -734,11 +735,11 @@ fn dispatch_json_route(state: &Arc<SharedState>, req: &HttpRequest) -> (u16, Val
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/experiences") => {
             let config = &state.config.experience;
-            let bank = if config.enabled {
-                Some(state.experience_bank())
-            } else {
-                state.experiences.get()
-            };
+            let bank = state
+                .config
+                .experience_bank
+                .as_ref()
+                .filter(|_| config.enabled);
             let summaries: Vec<_> = bank.into_iter().flat_map(|b| b.records())
                 .filter(|r| r.in_scope(config.active_domain_scope.as_deref()))
                 .map(|record| json!({
@@ -1110,19 +1111,13 @@ fn handle_submit_turn(
             json!({"error":"session not found","code":"session_not_found"}),
         );
     };
-    let (mut turn_cfg, permissions, driver) =
+    let (turn_cfg, permissions, driver) =
         match options::prepare_turn(&state.config, &session, &turn_id, body) {
             Ok(turn) => turn,
             Err(e) => return e.response(),
         };
 
     let now = now_ms();
-    if turn_cfg.experience_bank.is_none()
-        && turn_cfg.experience.enabled
-        && turn_cfg.experience.top_k > 0
-    {
-        turn_cfg.experience_bank = Some(Arc::clone(state.experience_bank()));
-    }
     // The queued snapshot and lifecycle record precede the worker. Scrub both
     // at admission, while core independently accounts for the prompt once.
     let safe_prompt = SecretRedactor::new().redact(&turn_cfg.prompt);

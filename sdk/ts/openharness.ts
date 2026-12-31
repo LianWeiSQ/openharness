@@ -19,7 +19,7 @@
  * ```
  */
 
-export type PresetId = "open-evolve" | "repo-doctor" | "guarded-fix" | "log-triage" | "k8s-triage" | "gpu-doctor" | "airgap-diag" | "coding-sandbox" | (string & {});
+export type PresetId = "guarded-fix" | "repo-doctor" | "sandbox" | (string & {});
 export type PermissionRuleset = "plan_only" | "readonly" | "full" | "none";
 export type TaskComplexity = "quick" | "inspection" | "engineering" | "multi_file" | "benchmark";
 export type ExperiencePlacement = "user_tail_guarded" | "system_head";
@@ -253,7 +253,7 @@ export interface CreateSessionOptions extends GenerationOptions {
   session_id?: string;
   title?: string;
   workspace?: string;
-  preset?: PresetId;
+  preset?: PresetId | null;
   permission_ruleset?: PermissionRuleset;
   complexity?: TaskComplexity;
   max_steps?: number;
@@ -266,7 +266,7 @@ export interface CreateSessionOptions extends GenerationOptions {
 export interface StartTurnOptions extends GenerationOptions {
   command_policy_profile?: string;
   allowed_namespaces?: string[];
-  preset?: PresetId;
+  preset?: PresetId | null;
   async?: boolean;
   provider?: string;
   model?: string;
@@ -335,22 +335,14 @@ export const TERMINAL_TURN_STATUSES = new Set<string>([
 ]);
 
 export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
-  "open-evolve": {
-    id: "open-evolve",
-    title: "Open Evolve",
-    description: "Build, test and reuse local tools with full workspace access.",
-    permission_ruleset: "full",
-    complexity: "multi_file",
-    max_steps: 48,
+  "guarded-fix": {
+    id: "guarded-fix",
+    title: "Guarded Bugfix",
+    description: "Auto-allows reads; pauses writes and shell commands for inline approval.",
+    permission_ruleset: "plan_only",
+    complexity: "engineering",
     fold_max_bytes: 16384,
     fold_max_lines: 200,
-    context_token_budget: 128000,
-    compaction_high_watermark_tokens: 128000,
-    compaction_low_watermark_tokens: 80000,
-    max_output_tokens: 16384,
-    inspection_loop_threshold: 8,
-    check_git_hygiene: true,
-    strict_disable_shell: false,
   },
   "repo-doctor": {
     id: "repo-doctor",
@@ -361,64 +353,9 @@ export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
     fold_max_bytes: 16384,
     fold_max_lines: 200,
   },
-  "guarded-fix": {
-    id: "guarded-fix",
-    title: "Guarded Bugfix",
-    description: "Auto-allows reads; pauses writes and shell commands for inline approval.",
-    permission_ruleset: "plan_only",
-    complexity: "engineering",
-    fold_max_bytes: 16384,
-    fold_max_lines: 200,
-  },
-  "log-triage": {
-    id: "log-triage",
-    title: "Incident Log Triage",
-    description: "Compact 8 KiB output folding and context token budget for large error logs.",
-    permission_ruleset: "readonly",
-    complexity: "inspection",
-    fold_max_bytes: 8192,
-    fold_max_lines: 120,
-    context_token_budget: 8192,
-  },
-  "k8s-triage": {
-    id: "k8s-triage",
-    title: "K8s Triage",
-    description: "Inspect workloads and events. Targeted repairs require approval.",
-    permission_ruleset: "plan_only",
-    complexity: "engineering",
-    fold_max_bytes: 8192,
-    fold_max_lines: 120,
-    context_token_budget: 16384,
-    command_policy_profile: "k8s-triage",
-    strict_disable_shell: true,
-  },
-  "gpu-doctor": {
-    id: "gpu-doctor",
-    title: "GPU Doctor",
-    description: "Diagnose GPU and node faults. Node isolation requires approval.",
-    permission_ruleset: "plan_only",
-    complexity: "engineering",
-    fold_max_bytes: 8192,
-    fold_max_lines: 120,
-    context_token_budget: 16384,
-    command_policy_profile: "gpu-doctor",
-    strict_disable_shell: true,
-  },
-  "airgap-diag": {
-    id: "airgap-diag",
-    title: "Airgap Diagnostics",
-    description: "Inspect local logs and disk capacity offline.",
-    permission_ruleset: "readonly",
-    complexity: "inspection",
-    fold_max_bytes: 8192,
-    fold_max_lines: 120,
-    context_token_budget: 12000,
-    command_policy_profile: "airgap-diag",
-    strict_disable_shell: true,
-  },
-  "coding-sandbox": {
-    id: "coding-sandbox",
-    title: "Coding Sandbox",
+  "sandbox": {
+    id: "sandbox",
+    title: "Sandbox",
     description: "Long-horizon coding in an externally isolated sandbox.",
     permission_ruleset: "full",
     complexity: "multi_file",
@@ -436,34 +373,23 @@ export const BUILTIN_PRESETS: Record<string, ScenarioPreset> = {
 };
 
 const PRESET_ALIASES: Record<string, string> = {
-  "default": "open-evolve",
-  "open_evolve": "open-evolve",
-  coding_sandbox: "coding-sandbox",
-  "swe-bench": "coding-sandbox",
-  swe_bench: "coding-sandbox",
+  "default": "guarded-fix",
+  "open-evolve": "sandbox",
+  "coding-sandbox": "sandbox",
+  "swe-bench": "sandbox",
   "repo-doctor": "repo-doctor",
-  repo_doctor: "repo-doctor",
   doctor: "repo-doctor",
   "guarded-fix": "guarded-fix",
-  guarded_fix: "guarded-fix",
   "guarded-bugfix": "guarded-fix",
-  guarded_bugfix: "guarded-fix",
-  "log-triage": "log-triage",
-  log_triage: "log-triage",
-  "incident-log-triage": "log-triage",
-  incident_log_triage: "log-triage",
-  "k8s-triage": "k8s-triage",
-  k8s_triage: "k8s-triage",
-  "gpu-doctor": "gpu-doctor",
-  gpu_doctor: "gpu-doctor",
-  "airgap-diag": "airgap-diag",
-  airgap_diag: "airgap-diag",
 };
 
 export function resolvePreset(name?: string | null): ScenarioPreset | null {
   if (!name) return null;
-  const normalized = name.trim().toLowerCase();
-  const canonical = PRESET_ALIASES[normalized] ?? normalized.replace(/_/g, "-");
+  const normalized = name.trim().toLowerCase().replace(/_/g, "-");
+  const canonical = PRESET_ALIASES[normalized] ?? normalized;
+  if (canonical === "sandbox" && normalized !== canonical) {
+    console.warn(`warning: preset "${name}" is deprecated and will be removed in the next release. Use "sandbox" in an isolated workspace.`);
+  }
   const preset = BUILTIN_PRESETS[canonical];
   if (!preset) {
     throw new Error(
@@ -631,9 +557,16 @@ export class OpenHarnessClient {
     }
   }
 
+  private async sessionPreset(options: CreateSessionOptions): Promise<ScenarioPreset | null> {
+    if (options.preset !== undefined) return resolvePreset(options.preset);
+    if (options.command_policy_profile !== undefined || options.allowed_namespaces !== undefined
+        || (await this.getPolicy()).host_locked) return null;
+    return resolvePreset("guarded-fix");
+  }
+
   async createSession(options: CreateSessionOptions = {}): Promise<Record<string, unknown>> {
     const { preset, experience, ...rest } = options;
-    const resolved = resolvePreset(preset);
+    const resolved = await this.sessionPreset({ preset, ...rest });
     const normExp = normalizeExperienceConfig(experience);
     const payload: Record<string, unknown> = {};
     if (resolved) {
@@ -873,11 +806,8 @@ export class OpenHarnessClient {
     } = options;
     const resolvedTraceId = turnOpts.trace_id ?? traceId;
 
-    let preset = requestedPreset;
-    if (preset === undefined && !sessionId && turnOpts.command_policy_profile === undefined
-        && turnOpts.allowed_namespaces === undefined && !(await this.getPolicy()).host_locked) {
-      preset = "open-evolve";
-    }
+    const preset = sessionId ? requestedPreset
+      : (await this.sessionPreset({ ...turnOpts, preset: requestedPreset }))?.id ?? null;
     let activeSessionId = sessionId;
     if (!activeSessionId) {
       const created = await this.createSession({

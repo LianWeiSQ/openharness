@@ -134,7 +134,7 @@ impl Options {
                 value.clone()
             };
         }
-        let options: Self = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+        let mut options: Self = serde_json::from_value(settings).map_err(|e| e.to_string())?;
         openharness_tools::validate_timeouts(
             options.default_bash_timeout_ms,
             options.turn_timeout_ms,
@@ -151,8 +151,8 @@ impl Options {
                 .map_err(|e| format!("invalid experience settings: {e}"))?
                 .validate()?;
         }
-        if let Some(preset) = &options.preset {
-            scenario_preset(preset)?;
+        if let Some(preset) = &mut options.preset {
+            *preset = scenario_preset(preset)?.name.clone();
         }
         if let Some(tier) = &options.complexity
             && TaskComplexity::parse(tier).is_none()
@@ -261,15 +261,7 @@ fn policy_layer(
     let preset = patch.get("preset");
     if let Some(policy) = &active {
         let current = policy.profile.as_deref().unwrap_or("custom");
-        if profile.is_some_and(|p| p.as_str() != Some(current))
-            || preset.is_some_and(|p| {
-                p.as_str() != Some(current)
-                    || scenario_preset(current)
-                        .ok()
-                        .and_then(|p| p.command_policy_profile.as_ref())
-                        .is_none()
-            })
-        {
+        if profile.is_some_and(|p| p.as_str() != Some(current)) || preset.is_some() {
             return Err(PolicyOverride);
         }
     } else if let Some(name) = profile {
@@ -277,17 +269,13 @@ fn policy_layer(
             .as_str()
             .and_then(CommandPolicy::for_profile)
             .ok_or_else(|| OptionsError::Invalid("unknown command_policy_profile".into()))?;
-        if preset.is_some_and(|p| p != name) {
+        if preset.is_some() {
             return Err(PolicyOverride);
         }
         active = Some(selected);
-    } else {
-        active = preset
-            .and_then(Value::as_str)
-            .and_then(CommandPolicy::for_profile);
     }
 
-    // Only the two selectors and literal namespace subsets are client-controlled.
+    // Only the profile and literal namespace subsets are client-controlled.
     if active.is_some()
         && [
             "command_policy",
@@ -394,10 +382,13 @@ fn check_host(
             .preset
             .as_ref()
             .is_some_and(|p| Some(p) != config.preset.as_ref())
-            || options
-                .command_policy_profile
-                .as_ref()
-                .is_some_and(|p| Some(p) != config.preset.as_ref())
+            || options.command_policy_profile.as_ref().is_some_and(|p| {
+                Some(p)
+                    != config
+                        .command_policy
+                        .as_ref()
+                        .and_then(|cp| cp.profile.as_ref())
+            })
             || options
                 .permission_ruleset
                 .as_deref()
@@ -466,17 +457,11 @@ pub(super) fn prepare_turn(
         .or(config.default_bash_timeout_ms);
     turn.turn_timeout_ms = options.turn_timeout_ms.or(config.turn_timeout_ms);
     turn.experience.clone_from(&config.experience);
+    turn.experience_bank.clone_from(&config.experience_bank);
     turn.trace_id = options.trace_id;
     turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();
     turn.permission_ruleset = config.permission_ruleset.clone();
-    let profile = options
-        .command_policy_profile
-        .as_ref()
-        .filter(|name| scenario_preset(name).is_ok_and(|p| p.command_policy_profile.is_some()));
-    if let Some(name) = profile
-        .or(options.preset.as_ref())
-        .or(config.preset.as_ref())
-    {
+    if let Some(name) = options.preset.as_ref().or(config.preset.as_ref()) {
         turn.apply_preset(name)?;
     }
     turn.strict = config.strict;
@@ -506,6 +491,8 @@ pub(super) fn prepare_turn(
     } else {
         config.runtime_policy.clone()
     };
+    // Neither session nor turn fields can turn on recall without a snapshot opt-in.
+    let recall_allowed = turn.experience.enabled && !config.disable_experience;
     if let Some(patch) = options.experience {
         let mut experience = json!(turn.experience);
         for (key, value) in patch {
@@ -513,6 +500,7 @@ pub(super) fn prepare_turn(
         }
         turn.experience = serde_json::from_value(experience).map_err(|e| e.to_string())?;
     }
+    turn.experience.enabled &= recall_allowed;
     let mut permissions = turn.permissions();
     for rule in options.permission_rules.unwrap_or_default() {
         permissions.add_rule(permission_rule(

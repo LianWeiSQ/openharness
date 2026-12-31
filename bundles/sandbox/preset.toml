@@ -1,5 +1,5 @@
-name = "coding-sandbox"
-description = "Long-horizon coding in an externally isolated sandbox with full workspace tools."
+name = "sandbox"
+description = "Full workspace access for coding in an externally isolated sandbox."
 permission_ruleset = "full"
 complexity = "multi_file"
 max_steps = 48

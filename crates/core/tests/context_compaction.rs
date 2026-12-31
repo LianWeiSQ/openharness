@@ -746,6 +746,8 @@ fn runtime_32_step_turn_triggers_compaction_keeps_store_lossless_and_preserves_a
         "turn_rt_32",
         "Inspect large_metrics.log and all modules, then write FINAL_REPORT.md.\nMUST keep all tests green.",
     );
+    cfg.apply_preset("sandbox").expect("sandbox");
+    cfg.tool_surface = Some(openharness_core::ToolSurface::Full);
     cfg.system_prompt = Some("You are an autonomous Rust kernel engineer.".to_string());
     cfg.guard.explicit_max_steps = Some(34);
     cfg.guard.inspection_loop_threshold = 40; // avoid inspection loop steering noise in this test
@@ -914,7 +916,7 @@ fn utf8_multilingual_compaction_and_context_pack_adapter_never_panic_on_char_bou
 #[test]
 fn coding_budget_overrides_rederive_dependent_watermarks() {
     let mut turn = TurnConfig::new(".", "session", "turn", "task");
-    turn.apply_preset("coding-sandbox").expect("preset");
+    turn.apply_preset("sandbox").expect("preset");
     turn.set_context_budget(None, None, None);
     let budget = turn.compaction.as_ref().expect("preset budget");
     assert_eq!(budget.high_watermark_tokens, Some(128_000));
@@ -931,7 +933,7 @@ fn coding_budget_overrides_rederive_dependent_watermarks() {
     assert_eq!(budget.effective_high_watermark(), 64_000);
     assert_eq!(budget.effective_low_watermark(), 35_000);
 
-    turn.apply_preset("coding-sandbox").expect("preset");
+    turn.apply_preset("sandbox").expect("preset");
     turn.set_context_budget(Some(32_000), None, None);
     let budget = turn.compaction.as_ref().expect("limit override");
     assert_eq!(budget.high_watermark_tokens, None);

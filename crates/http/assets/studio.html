@@ -236,30 +236,15 @@ viewSlice:["查看原始切片 →","Inspect Slice →"],foldedNotice:["超长�
 reconnecting:["断连续传中","Resuming SSE"]
 };
 const PRESETS = [
-{id:"open-evolve",title:["开放进化","Open Evolve"],tag:"full · 48",
-desc:["工作区内免审批，可编写和验证工具。请使用隔离环境。","Build and test local tools without approval. Use an isolated workspace."],
-permission_ruleset:"full",complexity:"multi_file",fold_max_bytes:16384,required_commands:[],
-prompt:["检查工作区，编写小工具验证结果。","Inspect the workspace and verify results with a local tool."]},
-{id:"repo-doctor",title:["代码仓安全体检","Repo Doctor"],tag:"readonly · inspection",
-desc:["只读扫描目录结构、潜在缺陷与配置隐患，防越界并脱敏密钥。","Read-only scan of layout, bug risks, and configs with boundary guard and redaction."],
-permission_ruleset:"readonly",complexity:"inspection",fold_max_bytes:16384,fold_max_lines:200,required_commands:[],
-prompt:["只读扫描当前代码仓结构与关键配置，排查潜在缺陷与配置隐患，输出体检清单。","Run a read-only scan of this repository's layout and configs, summarizing bug risks and hazards."]},
 {id:"guarded-fix",title:["受控补丁修复","Guarded Bugfix"],tag:"plan_only · approval",
 desc:["读文件自动放行；写文件与执行命令挂起待批，支持必过测试校验。","Auto-allows reads; pauses writes and commands for inline approval with test verification."],
 permission_ruleset:"plan_only",complexity:"engineering",fold_max_bytes:16384,fold_max_lines:200,required_commands:[],
 prompt:["定位当前工作区缺陷，提交最小化修复补丁（写文件与跑命令前等待审批），并运行测试验证。","Diagnose the bug, apply a minimal patch (pausing for approval on writes and commands), and run tests."]},
-{id:"log-triage",title:["大日志故障排障","Incident Log Triage"],tag:"readonly · 8 KiB fold",
-desc:["针对数万行日志开启 8 KiB 紧凑折叠与上下文预算，支持分页查阅原文。","8 KiB output folding and token budget for large error logs with paginated slice viewing."],
-permission_ruleset:"readonly",complexity:"inspection",fold_max_bytes:8192,fold_max_lines:120,context_token_budget:8192,required_commands:[],
-prompt:["排查工作区报错日志，定位首个根因异常栈与时间线，给出修复建议。","Triage error logs in this workspace, isolate the first root-cause stack trace, and suggest a fix."]},
-...[
-["k8s-triage",["K8s 排障","K8s Triage"],["检查工作负载与事件，恢复操作需审批。","Inspect workloads and events. Repairs need approval."]],
-["gpu-doctor",["GPU 诊断","GPU Doctor"],["检查 GPU 与节点，隔离节点需审批。","Check GPUs and nodes. Isolation needs approval."]],
-["airgap-diag",["离线诊断","Airgap Diagnostics"],["只读分析本地日志和磁盘空间。","Inspect local logs and disk usage offline."]]
-].map(([id,title,desc],i)=>({id,title,desc,prompt:desc,command_policy_profile:id,tag:i===2?["只读","readonly"]:["需审批","approval"],
-permission_ruleset:i===2?"readonly":"plan_only",complexity:i===2?"inspection":"engineering",
-fold_max_bytes:8192,fold_max_lines:120,context_token_budget:i===2?12000:16384})),
-{id:"coding-sandbox",title:["编码沙盒","Coding Sandbox"],tag:"full · 48",
+{id:"repo-doctor",title:["代码仓安全体检","Repo Doctor"],tag:"readonly · inspection",
+desc:["只读扫描目录结构、潜在缺陷与配置隐患，防越界并脱敏密钥。","Read-only scan of layout, bug risks, and configs with boundary guard and redaction."],
+permission_ruleset:"readonly",complexity:"inspection",fold_max_bytes:16384,fold_max_lines:200,required_commands:[],
+prompt:["只读扫描当前代码仓结构与关键配置，排查潜在缺陷与配置隐患，输出体检清单。","Run a read-only scan of this repository's layout and configs, summarizing bug risks and hazards."]},
+{id:"sandbox",title:["编码沙盒","Coding Sandbox"],tag:"full · 48",
 desc:["在外部沙盒内编程。","Code in an external sandbox."],permission_ruleset:"full",complexity:"multi_file",fold_max_bytes:16384,
 prompt:["检查代码并运行测试。","Inspect the code and run tests."]}
 ];
@@ -272,7 +257,7 @@ lang:ls("oh_lang")||(navigator.language.startsWith("zh")?"zh":"en"),theme:ls("oh
 apiUrl:(ls("oh_api_url")||defOrigin).replace(/\/+$/,""),token:ls("oh_token")||"",
 provider:ls("oh_provider")||"",model:ls("oh_model")||"",llmUrl:ls("oh_llm_base_url")||"",
 lfUrl:(ls("oh_langfuse_url")||"http://127.0.0.1:3000").replace(/\/+$/,""),
-presets:PRESETS.map(p=>({...p})),fromServer:false,presetId:"open-evolve",
+presets:PRESETS.map(p=>({...p})),fromServer:false,presetId:"guarded-fix",
 sessions:[],sid:null,tid:null,terminal:true,cursor:0,abort:null,turnSnap:null,
 artifacts:[],aid:null,offset:0,limit:100,hasMore:false,
 expBank:new Map(),expRecalled:[],expLatencyUs:null,lfExported:0,lfDropped:0,lfErrors:0,

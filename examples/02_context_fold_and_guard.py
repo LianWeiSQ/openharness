@@ -114,8 +114,6 @@ def main() -> None:
             str(port),
             "--workspace",
             tmpdir,
-            "--permission",
-            "full",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

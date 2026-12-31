@@ -20,6 +20,7 @@ library (`urllib`, `http`, `json`).
 from __future__ import annotations
 
 import json
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -48,22 +49,14 @@ TERMINAL_TURN_STATUSES = frozenset(
 )
 
 BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
-    "open-evolve": {
-        "id": "open-evolve",
-        "title": "Open Evolve",
-        "description": "Build, test and reuse local tools with full workspace access.",
-        "permission_ruleset": "full",
-        "complexity": "multi_file",
-        "max_steps": 48,
+    "guarded-fix": {
+        "id": "guarded-fix",
+        "title": "Guarded Bugfix",
+        "description": "Auto-allows reads; pauses writes and shell commands for approval with verification.",
+        "permission_ruleset": "plan_only",
+        "complexity": "engineering",
         "fold_max_bytes": 16384,
         "fold_max_lines": 200,
-        "context_token_budget": 128000,
-        "compaction_high_watermark_tokens": 128000,
-        "compaction_low_watermark_tokens": 80000,
-        "max_output_tokens": 16384,
-        "inspection_loop_threshold": 8,
-        "check_git_hygiene": True,
-        "strict_disable_shell": False,
     },
     "repo-doctor": {
         "id": "repo-doctor",
@@ -74,64 +67,9 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
         "fold_max_bytes": 16384,
         "fold_max_lines": 200,
     },
-    "guarded-fix": {
-        "id": "guarded-fix",
-        "title": "Guarded Bugfix",
-        "description": "Auto-allows reads; pauses writes and shell commands for approval with verification.",
-        "permission_ruleset": "plan_only",
-        "complexity": "engineering",
-        "fold_max_bytes": 16384,
-        "fold_max_lines": 200,
-    },
-    "log-triage": {
-        "id": "log-triage",
-        "title": "Incident Log Triage",
-        "description": "Compact 8 KiB output folding and context token budget for large error logs.",
-        "permission_ruleset": "readonly",
-        "complexity": "inspection",
-        "fold_max_bytes": 8192,
-        "fold_max_lines": 120,
-        "context_token_budget": 8192,
-    },
-    "k8s-triage": {
-        "id": "k8s-triage",
-        "title": "K8s Triage",
-        "description": "Inspect workloads and events. Targeted repairs require approval.",
-        "permission_ruleset": "plan_only",
-        "complexity": "engineering",
-        "fold_max_bytes": 8192,
-        "fold_max_lines": 120,
-        "context_token_budget": 16384,
-        "command_policy_profile": "k8s-triage",
-        "strict_disable_shell": True,
-    },
-    "gpu-doctor": {
-        "id": "gpu-doctor",
-        "title": "GPU Doctor",
-        "description": "Diagnose GPU and node faults. Node isolation requires approval.",
-        "permission_ruleset": "plan_only",
-        "complexity": "engineering",
-        "fold_max_bytes": 8192,
-        "fold_max_lines": 120,
-        "context_token_budget": 16384,
-        "command_policy_profile": "gpu-doctor",
-        "strict_disable_shell": True,
-    },
-    "airgap-diag": {
-        "id": "airgap-diag",
-        "title": "Airgap Diagnostics",
-        "description": "Inspect local logs and disk capacity offline.",
-        "permission_ruleset": "readonly",
-        "complexity": "inspection",
-        "fold_max_bytes": 8192,
-        "fold_max_lines": 120,
-        "context_token_budget": 12000,
-        "command_policy_profile": "airgap-diag",
-        "strict_disable_shell": True,
-    },
-    "coding-sandbox": {
-        "id": "coding-sandbox",
-        "title": "Coding Sandbox",
+    "sandbox": {
+        "id": "sandbox",
+        "title": "Sandbox",
         "description": "Long-horizon coding in an externally isolated sandbox.",
         "permission_ruleset": "full",
         "complexity": "multi_file",
@@ -149,28 +87,14 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _PRESET_ALIASES: dict[str, str] = {
-    "default": "open-evolve",
-    "open_evolve": "open-evolve",
-    "coding_sandbox": "coding-sandbox",
-    "swe-bench": "coding-sandbox",
-    "swe_bench": "coding-sandbox",
+    "default": "guarded-fix",
+    "open-evolve": "sandbox",
+    "coding-sandbox": "sandbox",
+    "swe-bench": "sandbox",
     "repo-doctor": "repo-doctor",
-    "repo_doctor": "repo-doctor",
     "doctor": "repo-doctor",
     "guarded-fix": "guarded-fix",
-    "guarded_fix": "guarded-fix",
     "guarded-bugfix": "guarded-fix",
-    "guarded_bugfix": "guarded-fix",
-    "log-triage": "log-triage",
-    "log_triage": "log-triage",
-    "incident-log-triage": "log-triage",
-    "incident_log_triage": "log-triage",
-    "k8s-triage": "k8s-triage",
-    "k8s_triage": "k8s-triage",
-    "gpu-doctor": "gpu-doctor",
-    "gpu_doctor": "gpu-doctor",
-    "airgap-diag": "airgap-diag",
-    "airgap_diag": "airgap-diag",
 }
 
 
@@ -194,8 +118,11 @@ def resolve_preset(name: str | None) -> dict[str, Any] | None:
     """Normalizes a preset identifier or alias into standard turn parameters."""
     if not name:
         return None
-    normalized = name.strip().lower()
-    canonical = _PRESET_ALIASES.get(normalized, normalized.replace("_", "-"))
+    normalized = name.strip().lower().replace("_", "-")
+    canonical = _PRESET_ALIASES.get(normalized, normalized)
+    if canonical == "sandbox" and normalized != canonical:
+        print(f"warning: preset {name!r} is deprecated and will be removed in the next release. "
+              "Use 'sandbox' in an isolated workspace.", file=sys.stderr)
     preset = BUILTIN_PRESETS.get(canonical)
     if preset is None:
         raise ValueError(
@@ -418,6 +345,16 @@ class OpenHarnessClient:
         alt = resp.get("items")
         return list(alt) if isinstance(alt, list) else []
 
+    def _session_preset(
+        self, preset: str | None, profile: str | None, namespaces: list[str] | None
+    ) -> dict[str, Any] | None:
+        # Explicit None inherits the host policy without a probe.
+        if preset == "":
+            if profile is not None or namespaces is not None or self.get_policy().get("host_locked"):
+                return None
+            preset = "guarded-fix"
+        return resolve_preset(preset)
+
     def create_session(
         self,
         *,
@@ -427,7 +364,7 @@ class OpenHarnessClient:
         complexity: str | None = None,
         max_steps: int | None = None,
         required_files: list[str] | None = None,
-        preset: str | None = None,
+        preset: str | None = "",
         command_policy_profile: str | None = None,
         allowed_namespaces: list[str] | None = None,
         session_id: str | None = None,
@@ -440,8 +377,8 @@ class OpenHarnessClient:
         max_tokens: int | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
-        """Creates a durable session (`POST /v1/sessions`)."""
-        resolved = resolve_preset(preset)
+        """Creates a guarded session by default. Pass preset=None to inherit the host."""
+        resolved = self._session_preset(preset, command_policy_profile, allowed_namespaces)
         norm_exp = normalize_experience_config(experience)
         body: dict[str, Any] = {}
         if resolved:
@@ -685,16 +622,9 @@ class OpenHarnessClient:
         - `{"approved": bool, "reason": optional_str}` dict
         When `on_approval` is omitted, any tool hitting `ask` is denied fail-closed.
         """
-        # An omitted preset selects open-evolve on a new unrestricted session.
-        # Explicit None keeps inheriting server defaults without a policy probe.
-        if (
-            preset == ""
-            and not session_id
-            and command_policy_profile is None
-            and allowed_namespaces is None
-            and not self.get_policy().get("host_locked")
-        ):
-            preset = "open-evolve"
+        if not session_id:
+            resolved = self._session_preset(preset, command_policy_profile, allowed_namespaces)
+            preset = resolved["id"] if resolved else None
         generation = _generation_options(thinking, reasoning_effort, temperature, max_output_tokens, max_tokens)
         active_session_id = session_id
         if not active_session_id:

@@ -450,14 +450,19 @@ impl VerifiedAssetBundle {
             }
         }
         if let Some(name) = preset.as_deref() {
-            crate::scenario_preset(name).map_err(BundleError::InvalidPolicy)?;
+            preset = Some(
+                crate::scenario_preset(name)
+                    .map_err(BundleError::InvalidPolicy)?
+                    .name
+                    .clone(),
+            );
         }
         let command_policy = CommandPolicy::for_configuration(preset.as_deref(), policy)
             .map_err(BundleError::InvalidPolicy)?;
         if has_policy
             && command_policy.is_none()
             && !(manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
-                && (preset.is_some() || runtime_policy.is_some()))
+                && (preset.is_some() || runtime_policy.is_some() || config.is_some()))
         {
             return Err(BundleError::InvalidPolicy("missing cluster policy".into()));
         }
