@@ -1463,6 +1463,8 @@ pub struct ToolContext {
     pub bundled_hooks: Option<HooksManifest>,
     pub active_domain_scope: Option<String>,
     pub bundled_tools: Option<ToolsManifest>,
+    /// Verified, immutable UTF-8 assets supplied by the embedding host.
+    pub bundled_skills: BTreeMap<String, String>,
     pub bare_timeout_policy: BareTimeoutPolicy,
     pub default_bash_timeout_ms: u64,
     pub turn_deadline: Option<Instant>,
@@ -1502,6 +1504,7 @@ impl ToolContext {
             bundled_hooks: None,
             active_domain_scope: None,
             bundled_tools: None,
+            bundled_skills: BTreeMap::new(),
             command_policy: None,
             bare_timeout_policy: BareTimeoutPolicy::LegacyMilliseconds,
             default_bash_timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
@@ -3796,6 +3799,13 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     let file_path = string_arg(&input, "file_path")?;
     let offset = usize_arg(&input, "offset", 0)?;
     let limit = usize_arg(&input, "limit", DEFAULT_READ_LIMIT)?;
+    if let Some(path) = file_path.strip_prefix("bundle://") {
+        // An exact lookup only. Never let a miss fall through to the filesystem.
+        let text = ctx.bundled_skills.get(path).ok_or_else(|| {
+            ToolExecError::with_kind("path_not_found", "Unknown bundled skill file".to_string())
+        })?;
+        return render_read(ctx, &input, file_path, text, None, offset, limit);
+    }
     let boundary = ctx.workspace_boundary();
     let root = boundary.canonical_root().to_path_buf();
     let target = boundary.resolve_file(&file_path)?;
@@ -3818,6 +3828,26 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
         (read_text_checked(&target)?, None)
     };
     ctx.remember_read(&target);
+    render_read(
+        ctx,
+        &input,
+        displayed_path,
+        &text,
+        total_bytes,
+        offset,
+        limit,
+    )
+}
+
+fn render_read(
+    ctx: &ToolContext,
+    input: &Value,
+    displayed_path: String,
+    text: &str,
+    total_bytes: Option<u64>,
+    offset: usize,
+    limit: usize,
+) -> ToolExecResult<ToolOutput> {
     let max_numbered_line = MAX_LINE_LENGTH - "00001| ".len();
     if ctx.defer_read_folding
         && (text.len() > MAX_READ_BYTES
@@ -3826,7 +3856,7 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
     {
         // Keep line offsets identical to the source, including the trailing
         // newline. A caller's explicit range still bounds the selected text.
-        let max_lines = usize_arg(&input, "limit", usize::MAX)?;
+        let max_lines = usize_arg(input, "limit", usize::MAX)?;
         let mut content: String = text
             .split_inclusive('\n')
             .skip(offset)
@@ -3860,7 +3890,7 @@ fn read_tool(input: Value, ctx: &mut ToolContext) -> ToolExecResult<ToolOutput> 
         );
         return Ok(output);
     }
-    let formatted = format_read_output_from_text(&text, offset, limit);
+    let formatted = format_read_output_from_text(text, offset, limit);
     // Preserve the semantic amount read separately from the rendered tool
     // output.  The Desktop can now present an accurate per-file and per-run
     // reading total without counting XML framing or truncation notices.

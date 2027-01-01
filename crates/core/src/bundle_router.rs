@@ -1,8 +1,7 @@
 //! Immutable verified bundle trees, bounded routing signals and session-local quarantine.
 use crate::{
-    BUNDLE_MANIFEST_SCHEMA_VERSION, BundleError, BundleRuntimePolicy, ExperienceBank,
-    ExperienceConfig, PermissionRuleset, ToolSurface, VerifiedAssetBundle, parse_ruleset,
-    scenario_preset,
+    BundleError, BundleRuntimePolicy, ExperienceBank, ExperienceConfig, PermissionRuleset,
+    SnapshotConfig, ToolSurface, VerifiedAssetBundle, default_bundle, parse_ruleset,
 };
 use openharness_protocol::{
     BundleRouteReason, BundleRouteTrace, canonical_json_fingerprint, domain_scope_allows,
@@ -101,6 +100,7 @@ pub struct EffectiveBundle {
     pub effective_sha256: String,
     pub domain_scope: String,
     pub preset: Option<String>,
+    pub snapshot: SnapshotConfig,
     pub command_policy: Option<CommandPolicy>,
     pub runtime_policy: Option<BundleRuntimePolicy>,
     pub experience_config: ExperienceConfig,
@@ -353,9 +353,11 @@ impl BundleLibrary {
                 ));
             }
             let m = &bundle.manifest;
-            if m.schema_version != BUNDLE_MANIFEST_SCHEMA_VERSION || bundle.root != entry.path() {
+            if bundle.root != entry.path()
+                || !m.domain_scope.as_deref().is_some_and(valid_domain_scope)
+            {
                 return Err(BundleError::InvalidLibrary(
-                    "expected a v2 bundle directory".into(),
+                    "expected a bundle directory with a valid scope".into(),
                 ));
             }
             if m.bundle_id.trim().is_empty()
@@ -476,6 +478,13 @@ impl BundleLibrary {
     }
 }
 
+pub fn permission_allows_override(
+    current: &PermissionRuleset,
+    requested: &PermissionRuleset,
+) -> bool {
+    rank(requested) >= rank(current)
+}
+
 fn rank(rules: &PermissionRuleset) -> u8 {
     match rules {
         PermissionRuleset::Full => 0,
@@ -491,7 +500,10 @@ fn escalation(setting: &str) -> BundleError {
 
 // Reconstruct a permitted narrowing and require exact equality. This also
 // rejects dropped deny rules and changes to program, prefix or flag matching.
-fn check_policy(parent: &CommandPolicy, child: &CommandPolicy) -> Result<(), BundleError> {
+pub fn check_command_policy_override(
+    parent: &CommandPolicy,
+    child: &CommandPolicy,
+) -> Result<(), BundleError> {
     if parent == child {
         return Ok(());
     }
@@ -611,13 +623,18 @@ impl EffectiveBundle {
         let leaf = *chain.last().expect("nonempty verified chain");
         let mut assets = InheritedAssets::default();
         let mut preset = None;
+        let mut snapshot = SnapshotConfig::default();
         let mut permission = PermissionRuleset::Full;
         let mut policy: Option<&CommandPolicy> = None;
         let mut runtime_policy = None;
         let mut experience = json!(ExperienceConfig::default());
         let mut scope = "global";
         for node in chain {
-            let child = node.manifest.domain_scope.as_deref().expect("v2 scope");
+            let child = node
+                .manifest
+                .domain_scope
+                .as_deref()
+                .expect("verified scope");
             if !is_scope_refinement(scope, child) {
                 return Err(BundleError::InvalidInheritanceScope {
                     parent_scope: scope.into(),
@@ -625,17 +642,37 @@ impl EffectiveBundle {
                 });
             }
             scope = child;
-            if let Some(name) = node.resolved_preset.as_deref() {
-                let scenario = scenario_preset(name).map_err(BundleError::InvalidPolicy)?;
-                let next = parse_ruleset(&scenario.permission_ruleset).expect("built-in ruleset");
-                if rank(&next) < rank(&permission) {
+            let reset = node
+                .routing_manifest
+                .as_ref()
+                .is_some_and(|r| !r.inherit_from_parent);
+            if reset {
+                snapshot = SnapshotConfig::default();
+            }
+            if let Some(name) = node.resolved_preset.as_ref().or(preset.as_ref()) {
+                if reset || preset.as_ref() != Some(name) {
+                    let base = default_bundle(name).map_err(BundleError::InvalidPolicy)?;
+                    let mut defaults = base.snapshot.clone();
+                    // A new scenario changes the preset and base prompt. Explicit
+                    // inherited prose and Skill files still win over its defaults.
+                    defaults.skills.extend(snapshot.skills);
+                    defaults
+                        .tool_descriptions
+                        .extend(snapshot.tool_descriptions);
+                    snapshot = defaults;
+                }
+                preset = Some(name.to_owned());
+            }
+            snapshot.overlay(&node.snapshot);
+            if let Some(scenario) = &snapshot.preset {
+                let next = parse_ruleset(&scenario.permission_ruleset).expect("validated ruleset");
+                if !permission_allows_override(&permission, &next) {
                     return Err(escalation("permission_ruleset"));
                 }
                 permission = next;
-                preset = Some(scenario.name.clone());
             }
             if let Some(parent) = policy.filter(|p| p.enabled || p.strict_disable_shell) {
-                check_policy(
+                check_command_policy_override(
                     parent,
                     node.command_policy
                         .as_ref()
@@ -659,6 +696,7 @@ impl EffectiveBundle {
             }
             assets.apply(node)?;
         }
+        snapshot.validate_skills()?;
         experience["active_domain_scope"] = json!(scope);
         let experience_config: ExperienceConfig = serde_json::from_value(experience)
             .map_err(|_| BundleError::InvalidPolicy("invalid experience".into()))?;
@@ -698,6 +736,7 @@ impl EffectiveBundle {
             inheritance_chain_ids: chain.iter().map(|b| b.manifest.bundle_id.clone()).collect(),
             domain_scope: scope.into(),
             preset,
+            snapshot,
             command_policy: policy.cloned(),
             runtime_policy,
             experience_config,
@@ -1108,24 +1147,20 @@ impl BundleLibrary {
         });
         // Intersect schemas across the tree. A mixed library (e.g. sandbox
         // with a repo-doctor child) also needs a common default projection.
-        let can_apply = |bundle: &EffectiveBundle, required: &PermissionRuleset| {
-            rank(required) >= rank(&turn.permission_ruleset)
-                && (host.is_none() || bundle.command_policy.is_some())
-        };
         for bundle in self.bundles.values() {
             let policy = bundle.command_policy.as_ref().or(host.as_ref());
             let disabled = &mut turn.route_disabled_schemas;
-            let required = bundle
-                .preset
-                .as_deref()
-                .and_then(|name| scenario_preset(name).ok())
-                .and_then(|p| parse_ruleset(&p.permission_ruleset));
-            let preset = if required.as_ref().is_some_and(|r| can_apply(bundle, r)) {
-                bundle.preset.as_deref()
+            let scenario = bundle.snapshot.preset.as_ref();
+            let required = scenario.and_then(|p| parse_ruleset(&p.permission_ruleset));
+            let surface = if scenario.is_some() {
+                scenario
+                    .and_then(|p| p.tool_surface)
+                    .unwrap_or_else(|| ToolSurface::for_preset(bundle.preset.as_deref()))
             } else {
-                turn.preset.as_deref()
+                turn.preset_tool_surface
+                    .unwrap_or_else(|| ToolSurface::for_preset(turn.preset.as_deref()))
             };
-            if ToolSurface::for_preset(preset) == ToolSurface::Slim {
+            if surface == ToolSurface::Slim {
                 turn.tool_surface.get_or_insert(ToolSurface::Slim);
             }
             let scoped = required.is_some_and(|r| r != PermissionRuleset::Full);
@@ -1148,19 +1183,17 @@ impl BundleLibrary {
         if let (Some(parent), Some(child)) =
             (host.as_ref().filter(|p| p.enabled), &b.command_policy)
         {
-            check_policy(parent, child).map_err(|e| e.to_string())?;
+            check_command_policy_override(parent, child).map_err(|e| e.to_string())?;
         }
-        if let Some(name) = &b.preset {
-            let required = parse_ruleset(&scenario_preset(name)?.permission_ruleset)
-                .expect("validated preset");
-            if can_apply(b, &required) && turn.preset.as_ref() != Some(name) {
-                turn.system_prompt = None;
-                turn.apply_preset(name)?;
-            }
-            if rank(&required) > rank(&turn.permission_ruleset) {
-                turn.permission_ruleset = required;
-            }
+        // A route can carry a new generation of the same named preset.
+        // Project its content even when host permissions must remain tighter.
+        let host_permission = turn.permission_ruleset.clone();
+        let host_strict = turn.strict;
+        turn.apply_snapshot(&b.snapshot)?;
+        if !permission_allows_override(&host_permission, &turn.permission_ruleset) {
+            turn.permission_ruleset = host_permission;
         }
+        turn.strict |= host_strict;
         turn.command_policy = b.command_policy.clone().or(host);
         turn.bundle_manifest_sha256 = Some(b.leaf.manifest.bundle_sha256.clone());
         turn.parent_sha256

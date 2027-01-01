@@ -7,12 +7,13 @@ use openharness_tools::{CommandPolicy, SecretRedactor, WorkspaceBoundary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
 };
 
-pub const BUNDLE_MANIFEST_SCHEMA_VERSION: &str = "openharness.bundle.v2";
+pub const BUNDLE_MANIFEST_SCHEMA_VERSION: &str = "openharness.bundle.v3";
+pub const BUNDLE_MANIFEST_SCHEMA_V2: &str = "openharness.bundle.v2";
 pub const LEGACY_BUNDLE_MANIFEST_SCHEMA_VERSION: &str = "openharness.bundle.v1";
 pub type BundleManifestV1 = BundleManifest;
 
@@ -24,6 +25,8 @@ pub enum BundleFileRole {
     Rbac,
     Preset,
     SystemPrompt,
+    Skills,
+    ToolDescriptions,
     ToolsManifest,
     HooksManifest,
     RoutingManifest,
@@ -58,11 +61,128 @@ pub struct BundleManifest {
     pub bundle_sha256: String,
 }
 
+/// Runtime text and defaults from the verified inventory. Paths are always
+/// bundle-relative. None of these assets are executable.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SnapshotConfig {
+    pub preset: Option<crate::ScenarioPreset>,
+    pub system_prompt: Option<String>,
+    pub tool_descriptions: BTreeMap<String, String>,
+    pub skills: BTreeMap<String, String>,
+    // Default configuration alone never replaces workspace registrations.
+    pub(crate) implicit_default_sha256: Option<String>,
+}
+
+impl SnapshotConfig {
+    pub fn overlay(&mut self, other: &Self) {
+        self.implicit_default_sha256 = None;
+        if let Some(preset) = &other.preset {
+            self.preset = Some(preset.clone());
+            if preset.default_system_prompt.is_some() {
+                self.system_prompt.clone_from(&preset.default_system_prompt);
+            }
+        }
+        if other.system_prompt.is_some() {
+            self.system_prompt.clone_from(&other.system_prompt);
+        }
+        self.tool_descriptions
+            .extend(other.tool_descriptions.clone());
+        self.skills.extend(other.skills.clone());
+    }
+
+    pub fn validate_skills(&self) -> Result<(), BundleError> {
+        if !self.skills.is_empty() {
+            let registry = crate::SkillRegistry::from_verified_files(self.skills.clone());
+            let report = registry.report(None, None);
+            if !report.issues.is_empty() || report.loaded_count == 0 {
+                return Err(BundleError::InvalidManifest(
+                    "invalid, missing or duplicate SKILL.md".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_descriptions(text: &str) -> Result<BTreeMap<String, String>, BundleError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Description {
+        Text(String),
+        Entry(BTreeMap<String, String>),
+    }
+    let entries: BTreeMap<String, Description> = serde_json::from_str(text).map_err(|_| {
+        BundleError::InvalidManifest("tool_descriptions.json only accepts description text".into())
+    })?;
+    let toolkit = openharness_tools::Toolkit::with_builtins();
+    entries
+        .into_iter()
+        .map(|(name, entry)| {
+            let description = match entry {
+                Description::Text(text) => text,
+                Description::Entry(mut fields) => {
+                    if fields.len() != 1 || !fields.contains_key("description") {
+                        return Err(BundleError::InvalidManifest(
+                            "only description is overridable".into(),
+                        ));
+                    }
+                    fields.remove("description").expect("checked description")
+                }
+            };
+            if toolkit.registry.get(&name).is_none() {
+                return Err(BundleError::InvalidManifest(format!(
+                    "unknown built-in tool: {name}"
+                )));
+            }
+            if description.trim().is_empty()
+                || description.contains('\0')
+                || SecretRedactor.redact(&description).count != 0
+            {
+                return Err(BundleError::InvalidManifest(
+                    "invalid tool description".into(),
+                ));
+            }
+            Ok((name, description))
+        })
+        .collect()
+}
+
+// An undeclared sibling must never become visible through skill discovery.
+fn verify_skill_inventory(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<(), BundleError> {
+    let dir = root.join("skills");
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && files.is_empty() => return Ok(()),
+        Ok(m) if m.is_dir() => {}
+        _ => return Err(BundleError::UnsafeFilePath("skills".into())),
+    }
+    let mut pending = vec![dir];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let path = entry.path();
+            if ty.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = crate::path_to_string(path.strip_prefix(root).expect("child path"));
+                if !ty.is_file() || !files.contains_key(&relative) {
+                    return Err(BundleError::UnsafeFilePath(relative));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct VerifiedAssetBundle {
     pub root: PathBuf,
     pub manifest: BundleManifest,
     pub resolved_preset: Option<String>,
+    pub snapshot: SnapshotConfig,
     pub runtime_policy: Option<BundleRuntimePolicy>,
     pub routing_manifest: Option<crate::RoutingManifest>,
     pub(crate) routing_patterns: Vec<regex::Regex>,
@@ -149,6 +269,7 @@ fn text_file(boundary: &WorkspaceBoundary, name: &str) -> Result<Vec<u8>, Bundle
     let unsafe_path = || BundleError::UnsafeFilePath(name.into());
     let path = Path::new(name);
     if name.is_empty()
+        || name.split('/').any(|part| matches!(part, "" | "." | ".."))
         || name.contains('\\')
         || !path.components().all(|c| matches!(c, Component::Normal(_)))
     {
@@ -225,7 +346,20 @@ impl VerifiedAssetBundle {
 
     pub fn load_and_verify(bundle_dir: &Path) -> Result<Self, BundleError> {
         let boundary = WorkspaceBoundary::new(bundle_dir);
-        let bytes = text_file(&boundary, "manifest.json")?;
+        let bundle = Self::verify(boundary.canonical_root().to_owned(), |path| {
+            text_file(&boundary, path)
+        })?;
+        if bundle.manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION {
+            verify_skill_inventory(&bundle.root, &bundle.snapshot.skills)?;
+        }
+        Ok(bundle)
+    }
+
+    pub(crate) fn verify(
+        root: PathBuf,
+        read: impl Fn(&str) -> Result<Vec<u8>, BundleError>,
+    ) -> Result<Self, BundleError> {
+        let bytes = read("manifest.json")?;
         let mut manifest: BundleManifest = serde_json::from_slice(&bytes)
             .map_err(|_| BundleError::InvalidManifest("invalid manifest.json".into()))?;
         match manifest.schema_version.as_str() {
@@ -234,7 +368,7 @@ impl VerifiedAssetBundle {
                     .domain_scope
                     .get_or_insert_with(|| manifest.domain.clone());
             }
-            BUNDLE_MANIFEST_SCHEMA_VERSION => {
+            BUNDLE_MANIFEST_SCHEMA_V2 | BUNDLE_MANIFEST_SCHEMA_VERSION => {
                 let fields: serde_json::Map<String, serde_json::Value> =
                     serde_json::from_slice(&bytes).map_err(|_| {
                         BundleError::InvalidManifest("invalid manifest.json".into())
@@ -279,6 +413,9 @@ impl VerifiedAssetBundle {
                 actual,
             });
         }
+        let modern = manifest.schema_version != LEGACY_BUNDLE_MANIFEST_SCHEMA_VERSION;
+        let v3 = manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION;
+        let mut snapshot = SnapshotConfig::default();
         let mut preset = manifest.preset.clone();
         let mut policy = None;
         let mut config = None;
@@ -295,7 +432,7 @@ impl VerifiedAssetBundle {
         let redactor = SecretRedactor::new();
         let mut contains_secrets = redactor.redact_value(&serde_json::json!(manifest)).1 > 0;
         for entry in &manifest.files {
-            let data = text_file(&boundary, &entry.path)?;
+            let data = read(&entry.path)?;
             let actual = format!("{:x}", Sha256::digest(&data));
             if entry.bytes != data.len() as u64 || entry.sha256 != actual {
                 return Err(BundleError::ChecksumMismatch {
@@ -360,7 +497,7 @@ impl VerifiedAssetBundle {
                 }
                 BundleFileRole::ToolsManifest
                     if tools_manifest.is_none()
-                        && manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                        && modern
                         && entry.path == "tools_manifest.json" =>
                 {
                     let secret = || {
@@ -386,7 +523,7 @@ impl VerifiedAssetBundle {
                 }
                 BundleFileRole::HooksManifest
                     if hooks_manifest.is_none()
-                        && manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                        && modern
                         && entry.path == "hooks_manifest.json" =>
                 {
                     let secret = || {
@@ -412,7 +549,7 @@ impl VerifiedAssetBundle {
                 }
                 BundleFileRole::RoutingManifest
                     if routing_manifest.is_none()
-                        && manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
+                        && modern
                         && entry.path == "routing_manifest.json" =>
                 {
                     if secret_in_file {
@@ -435,11 +572,26 @@ impl VerifiedAssetBundle {
                 BundleFileRole::Preset if entry.path == "preset.toml" => {
                     let scenario: crate::ScenarioPreset = toml::from_str(text)
                         .map_err(|_| BundleError::InvalidManifest("invalid preset.toml".into()))?;
-                    if Some(&scenario.name) != preset.as_ref() {
+                    if v3 {
+                        scenario.validate()?;
+                        snapshot.preset = Some(scenario);
+                    } else if Some(&scenario.name) != preset.as_ref() {
                         return Err(BundleError::InvalidManifest("preset mismatch".into()));
                     }
                 }
-                BundleFileRole::SystemPrompt if entry.path == "system_prompt.txt" => {}
+                BundleFileRole::SystemPrompt if entry.path == "system_prompt.txt" => {
+                    if v3 {
+                        snapshot.system_prompt = Some(text.to_owned());
+                    }
+                }
+                BundleFileRole::Skills if v3 && entry.path.starts_with("skills/") => {
+                    snapshot.skills.insert(entry.path.clone(), text.to_owned());
+                }
+                BundleFileRole::ToolDescriptions
+                    if v3 && entry.path == "tool_descriptions.json" =>
+                {
+                    snapshot.tool_descriptions = parse_descriptions(text)?;
+                }
                 BundleFileRole::Rbac
                     if entry.path.ends_with(".yaml") || entry.path.ends_with(".yml") => {}
                 _ => {
@@ -449,20 +601,31 @@ impl VerifiedAssetBundle {
                 }
             }
         }
+        if let Some(scenario) = &snapshot.preset {
+            if preset.as_ref().is_some_and(|name| *name != scenario.name) {
+                return Err(BundleError::InvalidManifest("preset mismatch".into()));
+            }
+            preset = Some(scenario.name.clone());
+        }
         if let Some(name) = preset.as_deref() {
             preset = Some(
-                crate::scenario_preset(name)
+                crate::presets::known_preset_name(name)
                     .map_err(BundleError::InvalidPolicy)?
-                    .name
-                    .clone(),
+                    .to_owned(),
             );
         }
-        let command_policy = CommandPolicy::for_configuration(preset.as_deref(), policy)
-            .map_err(BundleError::InvalidPolicy)?;
+        if let (Some(scenario), Some(prompt)) = (&mut snapshot.preset, &snapshot.system_prompt) {
+            scenario.default_system_prompt = Some(prompt.clone());
+        }
+        snapshot.validate_skills()?;
+        let command_policy = match &snapshot.preset {
+            Some(preset) => preset.command_policy(policy)?,
+            None => CommandPolicy::for_configuration(None, policy)
+                .map_err(BundleError::InvalidPolicy)?,
+        };
         if has_policy
             && command_policy.is_none()
-            && !(manifest.schema_version == BUNDLE_MANIFEST_SCHEMA_VERSION
-                && (preset.is_some() || runtime_policy.is_some() || config.is_some()))
+            && !(modern && (preset.is_some() || runtime_policy.is_some() || config.is_some()))
         {
             return Err(BundleError::InvalidPolicy("missing cluster policy".into()));
         }
@@ -481,6 +644,7 @@ impl VerifiedAssetBundle {
         }
         let verified = Self {
             resolved_preset: preset,
+            snapshot,
             routing_manifest,
             routing_patterns,
             contains_secrets,
@@ -490,7 +654,7 @@ impl VerifiedAssetBundle {
             manifest_bytes: bytes,
             experiences_bytes,
             policy_toml,
-            root: boundary.canonical_root().to_owned(),
+            root,
             manifest,
             command_policy,
             experience_bank: bank,
@@ -513,7 +677,7 @@ fn verifies_scope_and_parent_without_breaking_legacy_snapshots() {
     fs::write(root.join("experiences.jsonl"), data).expect("record");
     let files = serde_json::json!([{"role":"experiences","path":"experiences.jsonl","bytes":data.len(),"sha256":format!("{:x}",Sha256::digest(data))}]);
     let mut manifest = serde_json::json!({
-        "schema_version":BUNDLE_MANIFEST_SCHEMA_VERSION,"bundle_id":"test","version":"1","domain":"coding",
+        "schema_version":BUNDLE_MANIFEST_SCHEMA_V2,"bundle_id":"test","version":"1","domain":"coding",
         "issuer":"fixture","created_at_ms":1,"domain_scope":"coding/python","parent_sha256":"a".repeat(64),
         "preset":"open-evolve", "gate_summary": null,
         "files":files,"bundle_sha256":canonical_json_fingerprint(&files),

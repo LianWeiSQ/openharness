@@ -1,0 +1,4 @@
+preset = "repo-doctor"
+
+[experience]
+enabled = false

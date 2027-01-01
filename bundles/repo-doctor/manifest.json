@@ -1,7 +1,7 @@
 {
-  "schema_version": "openharness.bundle.v2",
+  "schema_version": "openharness.bundle.v3",
   "bundle_id": "repo-doctor",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "domain": "coding",
   "domain_scope": "coding/audit",
   "parent_sha256": null,
@@ -13,9 +13,21 @@
     {
       "path": "preset.toml",
       "role": "preset",
-      "bytes": 356,
-      "sha256": "3fa16384322fa8476f35803fd7c255fbabbb630f122a87e642a7ae7765e1f529"
+      "bytes": 412,
+      "sha256": "a4c4735a8648b6182acb78d5784a69a333f2ad7bd78346c188ec21fd8ed9672b"
+    },
+    {
+      "path": "system_prompt.txt",
+      "role": "system_prompt",
+      "bytes": 162,
+      "sha256": "77f07620049731a84f0c3d7baea6470f1ccc2773a11a94137cecb4fcc4be37f3"
+    },
+    {
+      "path": "policy.toml",
+      "role": "policy",
+      "bytes": 53,
+      "sha256": "8e0e5dfbecb5c69a952f3a159ce5e3071313b86bda83e0a945354348de8588a9"
     }
   ],
-  "bundle_sha256": "e1802f4b1bc52904bc6a87eef11df852fa75b286a1102a96bc4e1a851503f9c6"
+  "bundle_sha256": "84ed1fb346c94d748485e62ef0b04b0c66d52fc1ddd92aaa7b7f79ddb081c9ff"
 }

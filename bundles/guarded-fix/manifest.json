@@ -1,7 +1,7 @@
 {
-  "schema_version": "openharness.bundle.v2",
+  "schema_version": "openharness.bundle.v3",
   "bundle_id": "guarded-fix",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "domain": "coding",
   "domain_scope": "coding/strict",
   "parent_sha256": null,
@@ -13,9 +13,21 @@
     {
       "path": "preset.toml",
       "role": "preset",
-      "bytes": 358,
-      "sha256": "baa33fa2e1eb9c66df8bfa0a6d69576319980929336339f0a8006369aaceb8de"
+      "bytes": 414,
+      "sha256": "7f12743a76ef96f75de9265f71c527ae632e65a83d295f765beb04ede34989e0"
+    },
+    {
+      "path": "system_prompt.txt",
+      "role": "system_prompt",
+      "bytes": 162,
+      "sha256": "77f07620049731a84f0c3d7baea6470f1ccc2773a11a94137cecb4fcc4be37f3"
+    },
+    {
+      "path": "policy.toml",
+      "role": "policy",
+      "bytes": 53,
+      "sha256": "d45f7b23b9992ee952378565637584a0933bf45fd3fec61a2b655c151fd6e4c4"
     }
   ],
-  "bundle_sha256": "b12abe457b9abdc7188565a2f3eb9d4c6ba1368dc970475021d2c60506968ed2"
+  "bundle_sha256": "61edbbe198a2101c061f4c673fc025ad9fb147a1f3143684f9ffa1379245aad0"
 }

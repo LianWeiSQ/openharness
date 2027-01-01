@@ -11,6 +11,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "support/bundle_v3.rs"]
+mod bundle_v3;
 mod support;
 
 use openharness_cli::run_cli;
