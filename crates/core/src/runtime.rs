@@ -240,6 +240,8 @@ pub struct TurnConfig {
     pub bundle_manifest_sha256: Option<String>,
     #[serde(default, rename = "routing", skip_serializing_if = "Option::is_none")]
     pub bundle_routing: Option<openharness_protocol::BundleRouteTrace>,
+    #[serde(skip)]
+    pub(crate) snapshot_sha256: Option<String>,
     /// The common tool surface of all host-approved routes.
     #[serde(skip)]
     pub(crate) route_disabled_schemas: BTreeSet<String>,
@@ -327,7 +329,70 @@ fn default_permission_ruleset() -> PermissionRuleset {
     PermissionRuleset::PlanOnly
 }
 
+/// Redacted inputs shared by HTTP admission and the runtime, before dynamic recall.
+pub struct PreparedTurnInputs {
+    pub prompt: String,
+    pub protection: KernelProtection,
+    system: Option<String>,
+}
+
 impl TurnConfig {
+    /// Call after applying host, snapshot, session and turn settings, including
+    /// any rules appended to the permission manager by the embedding host.
+    #[must_use]
+    pub fn prepare_inputs(
+        &self,
+        permissions: &PermissionManager,
+        lease_fencing_token: u64,
+    ) -> PreparedTurnInputs {
+        let prompt = SecretRedactor.redact(&self.prompt);
+        let mut system = self.system_prompt.clone();
+        if let Some(catalog) = &self.skill_catalog {
+            let text = system.get_or_insert_with(String::new);
+            text.push_str("\n\n");
+            text.push_str(catalog);
+        }
+        let system = system.as_deref().map(|s| SecretRedactor.redact(s));
+        let redacted_secrets_count = (prompt.count + system.as_ref().map_or(0, |s| s.count)) as u64;
+        let system = system.map(|s| s.redacted);
+        let summary = self.harness_config_summary(permissions, system.as_deref());
+        let protection = KernelProtection {
+            harness_config_sha256: openharness_protocol::canonical_json_fingerprint(&summary),
+            harness_config_summary: summary,
+            active_bundle_sha256: self.bundle_manifest_sha256.clone(),
+            parent_sha256: self.parent_sha256.clone(),
+            domain_scope: self.experience.active_domain_scope.clone(),
+            redacted_secrets_count,
+            lease_fencing_token,
+            ..Default::default()
+        }
+        .with_routing(self.bundle_routing.as_ref());
+        PreparedTurnInputs {
+            prompt: prompt.redacted,
+            system,
+            protection,
+        }
+    }
+
+    pub(crate) fn effective_compaction_budget(&self) -> ContextBudgetConfig {
+        self.compaction.clone().unwrap_or_else(|| {
+            ContextBudgetConfig::from_input_limit(
+                self.context_token_budget
+                    .unwrap_or(crate::DEFAULT_MAX_INPUT_TOKENS),
+            )
+        })
+    }
+
+    pub(crate) fn effective_max_vetoes(&self) -> u64 {
+        self.max_before_finish_vetoes_per_turn
+            .clamp(1, openharness_tools::MAX_BEFORE_FINISH_VETOES_CAP)
+    }
+
+    pub(crate) fn effective_bash_timeout_ms(&self) -> u64 {
+        self.default_bash_timeout_ms
+            .unwrap_or(openharness_tools::DEFAULT_BASH_TIMEOUT_MS)
+    }
+
     #[must_use]
     pub fn effective_tool_surface(&self) -> ToolSurface {
         self.tool_surface
@@ -404,6 +469,7 @@ impl TurnConfig {
             command_policy: None,
             bundle_manifest_sha256: None,
             bundle_routing: None,
+            snapshot_sha256: None,
             route_disabled_schemas: BTreeSet::new(),
             route_has_custom_tools: false,
             route_has_tool_tombstones: false,
@@ -571,23 +637,11 @@ pub fn run_leased_turn_with_exporter(
                 .ok_or("turn_timeout_ms exceeds clock range")
         })
         .transpose()?;
-    let prompt = redactor.redact(&config.prompt);
-    let mut system = config.system_prompt.clone();
-    if let Some(catalog) = &config.skill_catalog {
-        let text = system.get_or_insert_with(String::new);
-        text.push_str("\n\n");
-        text.push_str(catalog);
-    }
-    let system = system.as_deref().map(|s| redactor.redact(s));
-    let mut protection = KernelProtection {
-        active_bundle_sha256: config.bundle_manifest_sha256.clone(),
-        parent_sha256: config.parent_sha256.clone(),
-        domain_scope: config.experience.active_domain_scope.clone(),
-        redacted_secrets_count: (prompt.count + system.as_ref().map_or(0, |s| s.count)) as u64,
-        lease_fencing_token: lease.fencing_token_value(),
-        ..Default::default()
-    }
-    .with_routing(config.bundle_routing.as_ref());
+    let PreparedTurnInputs {
+        prompt,
+        system,
+        mut protection,
+    } = config.prepare_inputs(&permissions, lease.fencing_token_value());
     let mut trace = exporter.start(config, protection.clone());
     let mut seq = 0_u64;
     let mut emit = |method: &str, params: Value| {
@@ -632,7 +686,7 @@ pub fn run_leased_turn_with_exporter(
         .map_err(|err| format!("failed to start durable run: {err}"))?;
 
     // Append user prompt to durable session ledger.
-    let user_msg = ChatMessage::new(Role::User, prompt.redacted);
+    let user_msg = ChatMessage::new(Role::User, prompt);
     let user_index = session.messages.len() as u64;
     session.add(user_msg.clone());
     store
@@ -675,9 +729,7 @@ pub fn run_leased_turn_with_exporter(
     };
     let mut consecutive_failures = 0;
     let mut consecutive_pre_tool_hook_blocks = 0;
-    let max_vetoes = config
-        .max_before_finish_vetoes_per_turn
-        .clamp(1, openharness_tools::MAX_BEFORE_FINISH_VETOES_CAP);
+    let max_vetoes = config.effective_max_vetoes();
     let mut total_usage = NormalizedUsage::default();
     let mut total_tool_calls = 0_u64;
     let mut tool_results = Vec::new();
@@ -699,14 +751,7 @@ pub fn run_leased_turn_with_exporter(
     let mut final_answer = String::new();
     let mut steps_completed = 0_u64;
 
-    let active_compaction_budget = config.compaction.clone().unwrap_or_else(|| {
-        ContextBudgetConfig::from_input_limit(
-            config
-                .context_token_budget
-                .unwrap_or(crate::DEFAULT_MAX_INPUT_TOKENS),
-        )
-    });
-    let compactor = MicroCompactor::new(active_compaction_budget);
+    let compactor = MicroCompactor::new(config.effective_compaction_budget());
     let mut recall = crate::experience::TurnRecall::new(config);
     let status = 'turn: loop {
         if steps_completed >= max_steps {
@@ -725,7 +770,7 @@ pub fn run_leased_turn_with_exporter(
 
         // Build deterministic ContextPack projection decoupled from durable session ledger.
         let mut build_messages = session.messages.clone();
-        let mut system_prompt = system.as_ref().map(|s| s.redacted.clone());
+        let mut system_prompt = system.clone();
         if recall.project(
             step,
             &mut build_messages[user_index as usize].content,
@@ -1448,7 +1493,7 @@ pub fn run_leased_turn_with_exporter(
     let lineage = protection.lineage();
     let mut trajectory = json!({
         "lineage":lineage, "watchdog":watchdog,
-        "schema_version": "2.0", "engine_type": "openharness",
+        "schema_version": "2.1", "engine_type": "openharness",
         "session_id": config.session_id, "turn_id": config.turn_id,
         "tool_results": tool_results,
         "usage": usage, "stop_reason": stop_reason, "kernel_protection": protection,

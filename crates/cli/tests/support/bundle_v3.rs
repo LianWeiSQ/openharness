@@ -382,7 +382,7 @@ fn host_cli_session_and_turn_precedence_preserve_strict_locks() {
     let dir = root.join("snapshot");
     copy_bundle(&dir);
     customize(&dir);
-    let (url, mock) = model_server(vec![(200, "offline"); 4]);
+    let (url, mock) = model_server(vec![(200, "offline"); 5]);
     // No source tree or bundles in the working directory.
     let empty = root.join("empty");
     fs::create_dir_all(&empty).expect("cwd");
@@ -429,6 +429,7 @@ fn host_cli_session_and_turn_precedence_preserve_strict_locks() {
             );
         }
     }
+    let mut summaries = Vec::new();
     for (id, steps, budget) in [("cli", 15, 25000), ("http", 13, 23000), ("http", 11, 21000)] {
         let mut body = json!({"prompt":"verify","async":false});
         if steps == 11 {
@@ -437,11 +438,38 @@ fn host_cli_session_and_turn_precedence_preserve_strict_locks() {
         let result = sidecar.post(&format!("/v1/sessions/{id}/turns"), body, 200);
         assert_eq!(result["guard_metrics"]["max_steps"], steps, "{result}");
         assert_eq!(result["context_token_budget"], budget);
+        let summary = &result["kernel_protection"]["harness_config_summary"];
+        assert_eq!(summary["max_steps"], steps);
+        assert_eq!(summary["context_token_budget"], budget);
+        assert_eq!(summary["guard"]["repeat_call_threshold"], 6);
+        summaries.push(summary.clone());
     }
+    let guard = sidecar.post(
+        "/v1/sessions/http/turns",
+        json!({"prompt":"verify","async":false,"repeat_call_threshold":8}),
+        200,
+    );
+    let protection = &guard["kernel_protection"];
+    let mut expected = summaries[1].clone();
+    expected["guard"]["repeat_call_threshold"] = json!(8);
+    assert_eq!(protection["harness_config_summary"], expected);
+    assert_eq!(
+        protection["harness_config_sha256"],
+        canonical_json_fingerprint(&expected)
+    );
+    assert_ne!(
+        protection["harness_config_sha256"],
+        canonical_json_fingerprint(&summaries[1])
+    );
     drop(sidecar);
     let wire = mock.join().expect("wire");
     for (i, prompt, tokens) in [(1, "cli", 615), (2, "session", 513), (3, "turn", 411)] {
         assert_eq!(wire[i]["max_tokens"], tokens);
+        let system = wire[i]["messages"][0]["content"].as_str().expect("system");
+        assert_eq!(
+            summaries[i - 1]["system_prompt_sha256"],
+            format!("{:x}", Sha256::digest(system))
+        );
         assert!(
             wire[i]["messages"][0]["content"]
                 .as_str()
@@ -551,6 +579,11 @@ fn snapshot_permissions_surface_and_profile_are_validated_and_applied() {
     let snapshot = update(&data).expect("verified");
     let mut turn = TurnConfig::new(&dir, "s", "t", "inspect");
     turn.apply_snapshot(&snapshot.snapshot).expect("apply");
+    let initial = turn.prepare_inputs(&turn.permissions(), 1);
+    assert_eq!(
+        initial.protection.harness_config_summary["bundle_sha256"],
+        snapshot.manifest.bundle_sha256
+    );
     assert_eq!(turn.permission_ruleset, PermissionRuleset::Readonly);
     assert_eq!(turn.effective_tool_surface(), ToolSurface::Slim);
     assert_eq!(turn.command_policy, snapshot.command_policy);
@@ -617,5 +650,157 @@ fn legacy_offline_policy_cannot_drop_a_disabled_tool() {
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains("strict mode conflicts"));
     }
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn fingerprint_tracks_effective_cli_and_snapshot_changes_across_processes() {
+    let root = temp_dir("fingerprint");
+    let moved = root.join("relocated");
+    for workspace in [&root, &moved] {
+        let dir = workspace.join("snapshot");
+        copy_bundle(&dir);
+        customize(&dir);
+        fs::write(dir.join("policy.toml"), "[experience]\nenabled = true\n").expect("opt in");
+        let mut data = manifest(&dir);
+        if workspace == &moved {
+            data["created_at_ms"] = json!(1);
+        }
+        seal(&dir, data);
+    }
+
+    let run = |workspace: &Path, session: &str, url: &str, model: &str, extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_openharness"))
+            .current_dir(workspace)
+            .args([
+                "run",
+                "inspect",
+                "--format",
+                "json",
+                "--bundle",
+                "snapshot",
+                "--provider",
+                "openai",
+                "--wire-api",
+                "chat_completions",
+                "--model",
+                model,
+                "--session",
+                session,
+                "--base-url",
+                url,
+            ])
+            .args(extra)
+            .output()
+            .expect("run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let turn: Value = serde_json::from_slice(&out.stdout).expect("turn");
+        let rows = fs::read_to_string(
+            workspace
+                .join(".openharness/sessions")
+                .join(session)
+                .join("trajectory.jsonl"),
+        )
+        .expect("rows");
+        let row: Value = serde_json::from_str(rows.lines().last().expect("latest")).expect("row");
+        assert_eq!(row["schema_version"], "2.1");
+        let p = &row["kernel_protection"];
+        assert_eq!(p, &turn["kernel_protection"]);
+        assert_eq!(p["tool_error_classes"], json!({}));
+        let summary = &p["harness_config_summary"];
+        assert_eq!(
+            p["harness_config_sha256"],
+            canonical_json_fingerprint(summary)
+        );
+        for private in [
+            workspace.to_str().expect("path"),
+            url,
+            model,
+            "Snapshot prompt A",
+            "SKILL_BODY_731",
+            DESCRIPTION,
+        ] {
+            assert!(!summary.to_string().contains(private));
+        }
+        summary.clone()
+    };
+
+    let stable: &[&[&str]] = &[
+        &[],
+        &["--temperature", "0.75"],
+        &["--max-tokens", "213"],
+        &["--thinking", "enabled"],
+    ];
+    let mut requests = vec![(200, "offline"); 3 + stable.len()];
+    requests.push((200, "other-model"));
+    let (url, server) = model_server(requests);
+    let (endpoint, second_server) = model_server(vec![(200, "offline"); 6]);
+    let base = run(&root, "s", &url, "offline", &[]);
+    for args in stable {
+        assert_eq!(run(&root, "s", &url, "offline", args), base);
+    }
+    assert_eq!(run(&root, "another", &url, "offline", &[]), base);
+    assert_eq!(run(&moved, "s", &url, "offline", &[]), base);
+    assert_eq!(run(&root, "s", &url, "other-model", &[]), base);
+    let wire = server.join().expect("mock");
+    let system = wire[0]["messages"][0]["content"].as_str().expect("system");
+    assert_eq!(
+        base["system_prompt_sha256"],
+        format!("{:x}", Sha256::digest(system))
+    );
+    assert_eq!(
+        base["tool_descriptions_sha256"],
+        canonical_json_fingerprint(&json!({"read":DESCRIPTION}))
+    );
+    assert_eq!(
+        base["bundle_sha256"],
+        manifest(&root.join("snapshot"))["bundle_sha256"]
+    );
+    assert_eq!(base["max_steps"], 17);
+    assert_eq!(base["experience"]["enabled"], true);
+
+    assert_ne!(url, endpoint);
+    let launch = |extra: &[&str]| run(&root, "s", &endpoint, "offline", extra);
+    assert_eq!(launch(&[]), base);
+    let changed = |summary: &Value, key: &str| {
+        assert_ne!(summary.pointer(key), base.pointer(key), "{key}");
+        assert_ne!(
+            canonical_json_fingerprint(summary),
+            canonical_json_fingerprint(&base)
+        );
+    };
+    let steps = launch(&["--max-steps", "9"]);
+    changed(&steps, "/max_steps");
+    assert_eq!(steps["max_steps"], 9);
+    changed(
+        &launch(&["--system-prompt", "replacement"]),
+        "/system_prompt_sha256",
+    );
+    changed(&launch(&["--no-experience"]), "/experience/enabled");
+    let dir = root.join("snapshot");
+    for (file, text, key) in [
+        (
+            SKILL,
+            "---\nname: review\ndescription: Check the changes\n---\nUpdated body",
+            "/skills_sha256",
+        ),
+        (
+            "tool_descriptions.json",
+            r#"{"read":"Another reader"}"#,
+            "/tool_descriptions_sha256",
+        ),
+    ] {
+        let path = dir.join(file);
+        let original = fs::read(&path).expect("original");
+        fs::write(&path, text).expect("change");
+        seal(&dir, manifest(&dir));
+        changed(&launch(&[]), key);
+        fs::write(&path, original).expect("restore");
+    }
+    second_server.join().expect("mock");
     fs::remove_dir_all(root).expect("cleanup");
 }

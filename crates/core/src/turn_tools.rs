@@ -116,9 +116,7 @@ impl<'a> TurnTools<'a> {
                     || openharness_tools::workspace_has_custom_tools(&config.workspace)
             };
         ctx.bare_timeout_policy = BareTimeoutPolicy::AutoSecondsWhenSmall;
-        ctx.default_bash_timeout_ms = config
-            .default_bash_timeout_ms
-            .unwrap_or(openharness_tools::DEFAULT_BASH_TIMEOUT_MS);
+        ctx.default_bash_timeout_ms = config.effective_bash_timeout_ms();
         ctx.turn_deadline = turn_deadline;
         ctx.turn_timeout_ms = config.turn_timeout_ms;
         ctx.command_policy.clone_from(&config.command_policy);

@@ -5,6 +5,7 @@ pub use bundle::*;
 pub mod bundle_router;
 pub use bundle_router::*;
 pub mod compaction;
+mod config_fingerprint;
 pub mod experience;
 pub mod folding;
 pub mod guard;

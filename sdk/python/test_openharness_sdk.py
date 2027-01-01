@@ -696,6 +696,9 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
                 blocks = [e["params"] for e in events if e["method"] == "policy/command_blocked"]
                 self.assertEqual(len(blocks), 1)
                 self.assertEqual(blocks[0]["kernel_protection"]["policy_blocked_commands"], 1)
+                protection = turn["kernel_protection"]
+                self.assertEqual(protection["tool_error_classes"], {"guard.policy_block": 1})
+                self.assertEqual(events[-1]["params"]["kernel_protection"], protection)
                 self.assertFalse((Path(workspace) / "shell-ran").exists())
 
     def test_v2_snapshot_produces_scoped_trajectory(self) -> None:
@@ -729,13 +732,15 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
             (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
             with self._cluster_client(root, "--bundle", str(bundle)) as client:
                 self.assertEqual([r["exp_id"] for r in client.list_experiences()], ["coding"])
+                events: list[dict[str, Any]] = []
                 turn = client.run_with_approval(
                     "Inspect snapshot", preset="sandbox", provider="openai", model="mock-e2e-model",
                     base_url=f"http://127.0.0.1:{self.mock_port}", wire_api="chat_completions",
+                    on_event=events.append,
                 )
                 path = root / ".openharness" / "sessions" / turn["session_id"] / "trajectory.jsonl"
                 row = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(row["schema_version"], "2.0")
+                self.assertEqual(row["schema_version"], "2.1")
                 self.assertEqual(row["engine_type"], "openharness")
                 self.assertEqual(row["stop_reason"], "completed")
                 session = client.get_session(turn["session_id"])
@@ -745,6 +750,17 @@ class OpenHarnessSdkLiveSidecarE2ETests(unittest.TestCase):
                 self.assertEqual(session["lineage"], row["lineage"])
                 self.assertEqual(row["lineage"]["parent_sha256"], manifest["parent_sha256"])
                 lineage = row["kernel_protection"]
+                self.assertEqual(lineage, turn["kernel_protection"])
+                self.assertEqual(events[-1]["method"], "turn/completed")
+                self.assertEqual(lineage, events[-1]["params"]["kernel_protection"])
+                self.assertEqual(lineage["tool_error_classes"], {})
+                summary = lineage["harness_config_summary"]
+                self.assertEqual(summary["bundle_sha256"], manifest["bundle_sha256"])
+                self.assertTrue(summary["experience"]["enabled"])
+                canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode()
+                self.assertEqual(lineage["harness_config_sha256"], hashlib.sha256(canonical).hexdigest())
+                self.assertNotIn(workspace, canonical.decode())
+                self.assertNotIn(self.auth_token, canonical.decode())
                 self.assertRegex(lineage["tools_sha256"], r"^[a-f0-9]{64}$")
                 self.assertEqual(lineage["custom_tool_failures"], 0)
                 self.assertEqual(lineage["synthesized_tools_invoked"], [])

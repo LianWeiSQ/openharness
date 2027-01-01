@@ -1140,16 +1140,15 @@ fn handle_submit_turn(
         };
 
     let now = now_ms();
-    // The queued snapshot and lifecycle record precede the worker. Scrub both
-    // at admission, while core independently accounts for the prompt once.
-    let safe_prompt = SecretRedactor::new().redact(&turn_cfg.prompt);
+    // A failure before turn/started still publishes this snapshot in terminal SSE.
+    let inputs = turn_cfg.prepare_inputs(&permissions, lease.lease().fencing_token_value());
     let initial_snapshot = TurnStateSnapshot {
         routing: turn_cfg.bundle_routing.clone(),
         turn_id: turn_id.clone(),
         session_id: session_id.to_string(),
         status: "queued".to_string(),
         stop_reason: None,
-        prompt: safe_prompt.redacted,
+        prompt: inputs.prompt,
         telemetry: state.exporter.counters(),
         recalled_experiences: Vec::new(),
         experience_recall_latency_us: 0,
@@ -1158,15 +1157,7 @@ fn handle_submit_turn(
         tool_calls: 0,
         usage: NormalizedUsage::default(),
         watchdog: Default::default(),
-        kernel_protection: KernelProtection {
-            active_bundle_sha256: turn_cfg.bundle_manifest_sha256.clone(),
-            parent_sha256: turn_cfg.parent_sha256.clone(),
-            domain_scope: turn_cfg.experience.active_domain_scope.clone(),
-            lease_fencing_token: lease.lease().fencing_token_value(),
-            redacted_secrets_count: safe_prompt.count as u64,
-            ..Default::default()
-        }
-        .with_routing(turn_cfg.bundle_routing.as_ref()),
+        kernel_protection: inputs.protection,
         preset: turn_cfg.preset.clone(),
         context_token_budget: turn_cfg.context_token_budget,
         closeout_status: CloseoutStatus::NotRequired,

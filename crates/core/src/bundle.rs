@@ -69,6 +69,8 @@ pub struct SnapshotConfig {
     pub system_prompt: Option<String>,
     pub tool_descriptions: BTreeMap<String, String>,
     pub skills: BTreeMap<String, String>,
+    // Retain provenance for hosts that apply a verified snapshot directly.
+    pub(crate) source_sha256: Option<String>,
     // Default configuration alone never replaces workspace registrations.
     pub(crate) implicit_default_sha256: Option<String>,
 }
@@ -76,6 +78,9 @@ pub struct SnapshotConfig {
 impl SnapshotConfig {
     pub fn overlay(&mut self, other: &Self) {
         self.implicit_default_sha256 = None;
+        if other.source_sha256.is_some() {
+            self.source_sha256.clone_from(&other.source_sha256);
+        }
         if let Some(preset) = &other.preset {
             self.preset = Some(preset.clone());
             if preset.default_system_prompt.is_some() {
@@ -642,6 +647,7 @@ impl VerifiedAssetBundle {
             }
             experience.active_domain_scope = Some(scope.clone());
         }
+        snapshot.source_sha256 = Some(manifest.bundle_sha256.clone());
         let verified = Self {
             resolved_preset: preset,
             snapshot,

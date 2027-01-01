@@ -147,12 +147,15 @@ impl ContextBudgetConfig {
     #[must_use]
     pub fn compaction_trigger_tokens(&self) -> u64 {
         let effective = self.effective_input_budget();
-        let ratio = if self.compaction_trigger_ratio.is_finite() {
+        ((effective as f64) * self.effective_trigger_ratio()).floor() as u64
+    }
+
+    pub(crate) fn effective_trigger_ratio(&self) -> f64 {
+        if self.compaction_trigger_ratio.is_finite() {
             self.compaction_trigger_ratio.clamp(0.05, 1.0)
         } else {
             1.0
-        };
-        ((effective as f64) * ratio).floor() as u64
+        }
     }
 }
 
