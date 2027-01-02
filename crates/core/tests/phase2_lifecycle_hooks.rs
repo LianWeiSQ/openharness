@@ -561,7 +561,7 @@ fn before_finish_vetoes_have_a_hard_cap_and_recommend_the_verified_parent() {
         )
         .expect("row");
         assert_eq!(row["stop_reason"], "hook_veto_exhausted");
-        assert_eq!(row["schema_version"], "2.0");
+        assert_eq!(row["schema_version"], "2.1");
         assert_eq!(
             row["kernel_protection"]["tool_error_classes"],
             json!({"guard.hook_veto":attempts})

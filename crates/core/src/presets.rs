@@ -245,6 +245,7 @@ impl TurnConfig {
         }
         self.implicit_default_sha256
             .clone_from(&snapshot.implicit_default_sha256);
+        self.snapshot_sha256.clone_from(&snapshot.source_sha256);
         self.tool_descriptions
             .clone_from(&snapshot.tool_descriptions);
         self.skill_files.clone_from(&snapshot.skills);

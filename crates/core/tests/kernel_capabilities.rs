@@ -679,8 +679,21 @@ fn loopback_provider_persists_timeout_and_policy_block_in_one_turn() {
         fs::read_to_string(root.join("sessions/errors/trajectory.jsonl")).expect("trajectory");
     assert!(!raw.contains("do not persist") && !raw.contains("sleep 3"));
     let row: Value = serde_json::from_str(&raw).expect("one row");
-    assert_eq!(row["schema_version"], "2.0");
+    assert_eq!(row["schema_version"], "2.1");
     assert_eq!(row["kernel_protection"]["tool_error_classes"], expected);
+    let protection = &row["kernel_protection"];
+    assert_eq!(protection, &json!(outcome.kernel_protection));
+    assert_eq!(
+        protection,
+        &events.last().expect("terminal").params["kernel_protection"]
+    );
+    let summary = &protection["harness_config_summary"];
+    assert_eq!(summary["default_bash_timeout_ms"], 500);
+    assert_eq!(summary["command_policy"]["strict_disable_shell"], false);
+    assert_eq!(
+        protection["harness_config_sha256"],
+        openharness_protocol::canonical_json_fingerprint(summary)
+    );
     assert_eq!(
         row["tool_results"],
         json!([

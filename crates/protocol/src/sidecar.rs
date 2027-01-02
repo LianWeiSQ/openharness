@@ -83,6 +83,12 @@ pub struct RecalledExperience {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct KernelProtection {
+    /// Canonical JSON SHA-256 of the effective, publishable configuration below.
+    #[serde(default)]
+    pub harness_config_sha256: String,
+    /// Absent in StandardTrajectory 2.0. Never contains raw prompts or host settings.
+    #[serde(default)]
+    pub harness_config_summary: Value,
     pub active_bundle_sha256: Option<String>,
     pub parent_sha256: Option<String>,
     pub domain_scope: Option<String>,
@@ -508,3 +514,21 @@ impl fmt::Display for ContractError {
 }
 
 impl Error for ContractError {}
+
+#[test]
+fn trajectory_2_0_protection_preserves_existing_fields_without_a_fingerprint() {
+    let old = serde_json::json!({
+        "policy_blocked_commands": 3,
+        "compaction_runs": 2,
+        "tools_sha256": "a".repeat(64),
+        "tool_error_classes": {"env.timeout": 2},
+        "synthesized_tools_invoked": ["example"]
+    });
+    let protection: KernelProtection = serde_json::from_value(old.clone()).expect("2.0 protection");
+    assert!(protection.harness_config_sha256.is_empty());
+    assert!(protection.harness_config_summary.is_null());
+    let restored = serde_json::json!(protection);
+    for (key, value) in old.as_object().expect("fields") {
+        assert_eq!(&restored[key], value);
+    }
+}

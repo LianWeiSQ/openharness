@@ -728,6 +728,7 @@ impl EffectiveBundle {
             "command_policy":policy, "runtime_policy":runtime_policy, "experience_config":experience_config,
             "tools":tools.tools, "hooks":hooks.hooks, "experiences":records
         }));
+        snapshot.source_sha256 = Some(effective_sha256.clone());
         Ok(Self {
             leaf: leaf.clone(),
             depth: chain.len() - 1,

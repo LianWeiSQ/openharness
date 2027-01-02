@@ -169,7 +169,7 @@ fn run_and_session_inspect_execute_headless_turn_against_local_provider() {
     let trajectory =
         fs::read_to_string(sessions.join("sess_cli_test/trajectory.jsonl")).expect("trajectory");
     let row: Value = serde_json::from_str(&trajectory).expect("row");
-    assert_eq!(row["schema_version"], "2.0");
+    assert_eq!(row["schema_version"], "2.1");
     assert_eq!(row["engine_type"], "openharness");
     assert_eq!(row["stop_reason"], "completed");
     for key in [

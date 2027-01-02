@@ -344,6 +344,16 @@ fn sidecar_approval_sse_cursor_resume_and_idempotent_cancel() {
         .next_back()
         .expect("terminal");
     let event: Value = serde_json::from_str(terminal).expect("event");
+    for key in ["harness_config_sha256", "harness_config_summary"] {
+        assert_eq!(
+            turn_json["kernel_protection"][key],
+            event["params"]["kernel_protection"][key]
+        );
+    }
+    assert_eq!(
+        turn_json["kernel_protection"]["harness_config_summary"]["max_steps"],
+        4
+    );
     assert_eq!(
         event["params"]["kernel_protection"],
         snapshot["kernel_protection"]
@@ -898,6 +908,12 @@ fn assert_terminal_views(addr: &str, turn_id: &str, status: &str, reason: &str) 
         .expect("terminal");
     let event: Value = serde_json::from_str(data).expect("terminal event");
     let snapshot = get_json(addr, &format!("/v1/turns/{turn_id}"));
+    let protection = &event["params"]["kernel_protection"];
+    assert_eq!(protection, &snapshot["kernel_protection"]);
+    assert_eq!(
+        protection["harness_config_sha256"],
+        openharness_protocol::canonical_json_fingerprint(&protection["harness_config_summary"])
+    );
     let session = get_json(addr, "/v1/sessions/test");
     for view in [&snapshot, &session["executions"][turn_id], &event["params"]] {
         assert_eq!(view["status"], status, "{view}");

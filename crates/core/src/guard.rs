@@ -340,6 +340,16 @@ pub struct ExecutionGuardConfig {
     pub closeout: CloseoutSpec,
 }
 
+impl ExecutionGuardConfig {
+    pub(crate) fn effective_repeat_call_threshold(&self) -> usize {
+        self.repeat_call_threshold.max(2)
+    }
+
+    pub(crate) fn effective_inspection_loop_threshold(&self) -> usize {
+        self.inspection_loop_threshold.max(2)
+    }
+}
+
 impl Default for ExecutionGuardConfig {
     fn default() -> Self {
         Self {
@@ -563,7 +573,7 @@ impl ExecutionGuard {
             self.repeat_streak = 1;
         }
 
-        let threshold = self.config.repeat_call_threshold.max(2);
+        let threshold = self.config.effective_repeat_call_threshold();
         if self.repeat_streak >= threshold {
             self.repeat_blocks += 1;
             let message = format!(
@@ -664,7 +674,7 @@ impl ExecutionGuard {
         if all_inspection {
             self.inspection_streak += 1;
             self.max_inspection_streak = self.max_inspection_streak.max(self.inspection_streak);
-            let threshold = self.config.inspection_loop_threshold.max(2);
+            let threshold = self.config.effective_inspection_loop_threshold();
             if self.inspection_streak >= threshold {
                 let message = format!(
                     "Detected read-heavy inspection loop ({} consecutive read-only steps without edit or verification, threshold={threshold}).",

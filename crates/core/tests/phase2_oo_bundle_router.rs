@@ -839,6 +839,19 @@ fn routed_permission_and_budget_caps_survive_explicit_overrides() {
     assert_eq!(turn.max_before_finish_vetoes_per_turn, 1);
     let (root, _) = f.run(&library, "default", "other");
     let (child, _) = f.run(&library, "locked", "inspect");
+    let resolved = library.resolve("child").expect("child");
+    let summary = &child.kernel_protection.harness_config_summary;
+    assert_eq!(
+        summary["lineage_sha256s"],
+        json!(resolved.inheritance_chain_sha256s)
+    );
+    assert_eq!(summary["effective_sha256"], resolved.effective_sha256);
+    assert_eq!(summary["max_steps"], 7);
+    assert_eq!(summary["max_before_finish_vetoes_per_turn"], 1);
+    assert_ne!(
+        root.kernel_protection.harness_config_sha256,
+        child.kernel_protection.harness_config_sha256
+    );
     assert!(!f.0.join(".openharness").exists());
     assert_eq!(
         root.kernel_protection.tools_sha256,
