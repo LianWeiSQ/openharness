@@ -518,7 +518,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openharness-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "openharness-core",
  "openharness-http",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "openharness-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fs2",
  "openharness-protocol",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "openharness-http"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "openharness-core",
  "openharness-protocol",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "openharness-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "openharness-provider"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "openharness-protocol",
  "reqwest",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "openharness-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fs2",
  "openharness-protocol",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "openharness-tools"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fs2",
  "openharness-protocol",

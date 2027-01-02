@@ -1,6 +1,8 @@
 # Sidecar HTTP / SSE API Reference
 
-Default listen address: `http://127.0.0.1:8787` (`openharness serve --host 127.0.0.1 --port 8787`).
+Run `openharness serve` to listen on `http://127.0.0.1:8787`. In v0.4.0 a fresh host starts with `guarded-fix`, `strict = true` and recall off. An empty session request inherits the host. Reads are allowed and writes, edits and shell commands require approval.
+
+For a local walkthrough with a loopback model, see the [quickstart](../README.md#how-to-run-strict-by-default). For the fields shared by turn responses, SSE and the on-disk trajectory, see [StandardTrajectory 2.1](#standardtrajectory-21).
 
 ## Authentication
 
@@ -38,7 +40,7 @@ Returns service liveness metadata and startup crash-recovery count:
   "ok": true,
   "service": "openharness",
   "binary": "openharness",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "workspace": "/path/to/workspace",
   "auth_required": false,
   "recovered_turns": 0,
@@ -123,10 +125,11 @@ This read-only route uses the same authentication as other `/v1/*` routes and de
 
 | Field | Meaning |
 | --- | --- |
-| `enabled`, `host_locked` | A strict host reports `host_locked: true` even without a cluster policy. Both are true when the host has an active command policy from `.openharness.toml` or `--bundle`. |
+| `strict`, `preset` | The default values are `true` and `"guarded-fix"`. |
+| `enabled`, `host_locked` | `enabled` describes command policy only. `host_locked` is true for a strict host, an active command policy or a verified bundle library. A default host returns `enabled: false` and `host_locked: true`. |
 | `profile`, `strict_disable_shell`, `disabled_tools` | Profile name, shell restriction and disabled tools. The profile is null when disabled. |
 | `default_action`, `denied_resources` | Active policies default to `deny`. The resource list includes mandatory denials. |
-| `allow_read_rules`, `ask_remediate_rules` | Arrays of rule IDs, such as `k8s_read_get` and `k8s_rollout_restart`. |
+| `allow_read_rules`, `ask_remediate_rules` | IDs of rules that allow reads or request remediation approval. |
 | `bundle` | Null or a verified asset summary with `bundle_id`, `version` and `bundle_sha256`. |
 
 Python `get_policy()` and TypeScript `getPolicy()` (alias `get_policy()`) return `{"enabled": false}` for a 404 from an older server. Authentication and other errors propagate. Check for a locked profile before relying on host-level enforcement.
@@ -135,18 +138,16 @@ With no explicit preset or policy options, `run_with_approval` and `runWithAppro
 
 #### Session and turn policy fields
 
-Both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns` accept these fields. On a host already configured with the matching command profile, a session can narrow the allowed namespaces.
+The server checks both `POST /v1/sessions` and `POST /v1/sessions/{session_id}/turns` before applying overrides. On a strict host, omit policy fields to inherit the locked settings. A request for `{"permission_ruleset":"full"}`, a different preset, custom `permission_rules` or client-supplied snapshot files returns **403 policy_override_forbidden**.
 
 ```json
 {
-  "command_policy_profile": "k8s-triage",
-  "allowed_namespaces": ["prod-app", "staging-app"]
+  "code": "policy_override_forbidden",
+  "error": "The request conflicts with the host or session command policy."
 }
 ```
 
-A turn can then send `{"prompt":"Inspect pod status","allowed_namespaces":["prod-app"]}`. Omit the namespace list to inherit the current scope. Supply a nonempty list of literal names to narrow it. Each name must pass the host and session restrictions. Individual command rules can impose additional restrictions.
-
-Use `command_policy_profile` without a scenario preset to select an existing command policy. A locked host or session rejects changes to the active profile, direct policy overrides, shell re-enablement, and widening or clearing the namespace list. Such requests return HTTP 403 with `{"code":"policy_override_forbidden","error":"The request conflicts with the host or session command policy."}`. A namespace list without any policy returns HTTP 400. The ordinary `permission_ruleset` can be `full`, but disabled tools stay blocked and remediation still requires a separate approval.
+Only the host can select a bundle, skills or tool descriptions. A client cannot widen a locked slim tool list or extend explicit host or session timeouts. On hosts with a command policy, use `command_policy_profile` only for the matching profile and omit `preset`. A nonempty `allowed_namespaces` list can narrow existing permissions. Clearing or widening a restriction returns 403. A namespace list without a policy returns 400.
 
 ---
 
@@ -175,7 +176,7 @@ Lists records from the active snapshot when its `policy.toml` explicitly sets `e
 
 ### `POST /v1/sessions`
 
-Creates a durable session (`201 Created`) and persists optional session-level turn defaults.
+Creates a durable session (`201 Created`) and persists optional session-level turn defaults. Send `{}` for the host defaults. On a fresh host the effective ruleset is `plan_only`, with 24 steps and a 32,000-token input budget. A request cannot enable experience recall without an opted-in, verified snapshot.
 
 - If `workspace` is supplied, it is validated against the server's `WorkspaceBoundary` (paths escaping the root return `400 invalid_request`).
 - Re-creating an existing `session_id` returns `409 Conflict` (`{"code":"session_exists","error":"session already exists"}`).
@@ -193,7 +194,7 @@ Request body (all fields optional):
   "context_token_budget": 24000,
   "fold_max_bytes": 16384,
   "fold_max_lines": 200,
-  "fallback_models": ["gpt-4.1-mini"],
+  "fallback_models": ["backup-model"],
   "required_files": ["ANALYSIS_REPORT.md"],
   "required_commands": ["cargo test"],
   "trace_id": "tr_eval_case_01",
@@ -280,7 +281,7 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 
 #### Modes & Status Codes
 
-- **Asynchronous mode (`"async": true`, default)** — returns `202 Accepted` immediately with the initial `lease_fencing_token` and SSE stream path:
+- **Asynchronous mode (`"async": true`, default)** — returns `202 Accepted` with the initial `lease_fencing_token`, configuration fingerprint and SSE stream path. The following excerpt omits the configuration fields for brevity.
   ```json
   {
     "turn_id": "turn_1766563200000_1",
@@ -289,6 +290,7 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
     "preset": "guarded-fix",
     "kernel_protection": {
       "lease_fencing_token": 1,
+      "tool_error_classes": {},
       "effect_receipt_hits": 0,
       "policy_blocked_commands": 0,
       "redacted_secrets_count": 0,
@@ -324,21 +326,23 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 - `provider`, `model`, `base_url`, `api_key`, `wire_api` (`"chat_completions"` | `"responses"`). Custom per-request `base_url` overrides do not inherit ambient server API keys unless `api_key` is explicitly provided; per-request `api_key` values are never persisted to disk.
 - `fallback_models` (aliases `fallback_model`, `fallback_endpoints`): ordered failover chain accepting model name strings (inheriting the primary endpoint) or full endpoint objects:
   ```json
-  "fallback_models": [
-    "gpt-4.1-mini",
-    {
-      "model": "claude-sonnet-4-5",
-      "provider": "anthropic",
-      "base_url": "https://api.anthropic.com/v1"
-    }
-  ]
+  {
+    "fallback_models": [
+      "backup-model",
+      {
+        "model": "alternate-model",
+        "provider": "openai",
+        "base_url": "http://127.0.0.1:9000/v1"
+      }
+    ]
+  }
   ```
 - `system_prompt` (optional system instruction override)
 - `context_token_budget` (alias `context_budget`, positive integer input token budget for `MicroCompactor`)
 - `complexity` (`"quick"` | `"inspection"` | `"engineering"` | `"multi_file"` | `"benchmark"`)
 - `max_steps` (positive integer explicit step budget override)
 - `permission_ruleset` (alias `permission`: `"plan_only"` | `"readonly"` | `"full"` | `"none"`)
-- `permission_rules` (`[{"tool":"write","action":"ask","pattern":"*.rs"}]`)
+- `permission_rules` (`[{"tool":"write","action":"ask","pattern":"*.rs"}]`) on hosts that permit custom rules. Strict hosts reject this field.
 - `required_files`, `required_commands` (closeout deliverables verified by `ExecutionGuard`)
 - `fold_max_bytes`, `fold_max_lines` (`ContextPack` single-output folding thresholds)
 - `remaining_step_warn_threshold`, `repeat_call_threshold`, `inspection_loop_threshold`
@@ -356,82 +360,74 @@ Admits and executes a turn under an exclusive cross-process `SessionLease`.
 
 ### `GET /v1/turns/{turn_id}`
 
-Returns the current durable `TurnStateSnapshot` (`200 OK`), including machine-readable `stop_reason`, cross-vendor `NormalizedUsage`, and `KernelProtection` counters:
+Returns the durable `TurnStateSnapshot` (`200 OK`). It includes the prompt and answer, status, step and tool counts, `usage`, `kernel_protection`, `watchdog`, closeout information, warnings, folded artifacts and pending approvals. A synchronous submission also returns this shape. The following excerpt shows selected fields from the [approval demo](../examples/01_sidecar_approval_sse.py) with v0.4.0 defaults and a four-step turn limit.
 
 ```json
 {
-  "turn_id": "turn_1766563200000_1",
-  "session_id": "sess_1766563190000_1",
   "status": "completed",
   "stop_reason": "completed",
-  "prompt": "Fix the boundary bug in pricing.py and run unit tests.",
-  "answer": "Updated pricing.py to use >= 10_000 and verified unit tests pass.",
-  "steps": 4,
-  "tool_calls": 3,
-  "usage": {
-    "input_tokens": 1840,
-    "cached_input_tokens": 640,
-    "cache_creation_input_tokens": 0,
-    "uncached_input_tokens": 1200,
-    "output_tokens": 295,
-    "reasoning_tokens": 64,
-    "total_tokens": 2135,
-    "cost": 0.0,
-    "latency_ms": 1420
-  },
-  "kernel_protection": {
-    "lease_fencing_token": 1,
-    "effect_receipt_hits": 0,
-    "policy_blocked_commands": 0,
-    "redacted_secrets_count": 2,
-    "compaction_runs": 1,
-    "compacted_tokens_saved": 1120,
-    "failover_used": false,
-    "recalled_experiences": [
-      {
-        "exp_id": "exp_pricing_boundary_01",
-        "score": 0.84,
-        "source_trace_ids": ["tr_langfuse_91a4f"],
-        "strategy": "Check inclusive `>=` boundary conditions and verify exact threshold unit tests before closing out."
-      }
-    ],
-    "experience_recall_latency_us": 185
-  },
-  "telemetry_exported_events": 6,
-  "telemetry_dropped_events": 0,
-  "telemetry_export_errors": 0,
   "preset": "guarded-fix",
   "context_token_budget": 32000,
-  "closeout_status": "complete",
-  "missing_artifacts": [],
+  "steps": 2,
+  "tool_calls": 1,
   "pending_approvals": [],
-  "warnings": [],
-  "folded_artifacts": [],
-  "guard_metrics": {
-    "complexity": "engineering",
-    "max_steps": 24,
-    "explicit_max_steps": true,
-    "tool_call_count": 3,
-    "patch_seen": true,
-    "inspection_streak": 0,
-    "max_inspection_streak": 1,
-    "repeat_blocks": 0,
-    "warning_count": 0,
-    "closeout_status": "complete"
-  },
-  "created_at_ms": 1766563200000,
-  "updated_at_ms": 1766563202450
+  "kernel_protection": {
+    "harness_config_sha256": "fdb634ae04da7f622783fe6bcb1b85d6301b0e36a22e9fcf3f4e1f1c5c1f5ae4",
+    "harness_config_summary": {
+      "strict": true,
+      "permission_ruleset": "PLAN_ONLY",
+      "max_steps": 4,
+      "context_token_budget": 32000
+    },
+    "tool_error_classes": {},
+    "recalled_experiences": []
+  }
 }
 ```
 
-#### `stop_reason` Values (Synchronized Across Snapshot, Execution Map & SSE)
+The `usage` object in the turn and terminal event uses [NormalizedUsage](../crates/provider/src/resilience.rs). It reports `input_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `uncached_input_tokens`, `output_tokens`, `reasoning_tokens`, `total_tokens`, `cost` and optional `latency_ms`. The trajectory adds `duration_s`, `turns` (model steps) and `tool_calls`.
 
-`stop_reason` is omitted while a turn is actively `queued` or `running`, and populated consistently on `TurnStateSnapshot`, `executions[turn_id]`, and terminal SSE `params` whenever the turn pauses on synchronous approval or reaches a terminal state:
+#### StandardTrajectory 2.1
+
+The fingerprint above covers the **complete** summary returned by the server. The excerpt shows only four of its fields. The session request uses `plan_only` and the summary serializes the resolved enum as `PLAN_ONLY`.
+
+| Location | Field containing the protection record |
+| --- | --- |
+| Accepted turn (`202`) | `kernel_protection` with initial counters |
+| Synchronous turn response and `GET /v1/turns/{turn_id}` | `kernel_protection` with current counters |
+| Terminal SSE event | `params.kernel_protection` with final counters |
+| Finalized `trajectory.jsonl` row (`schema_version: "2.1"`) | `kernel_protection` with final counters |
+
+- `harness_config_summary` is an allowlist of effective settings, including permissions, limits, guard and compaction settings, tool surface, recall configuration and asset digests. Session IDs, workspace paths, credentials, model IDs and sampling options are excluded. Sensitive free text is represented by digests.
+- `harness_config_sha256` is the lowercase SHA-256 of the complete canonical summary after all permitted overrides. [Recompute it](../ARCHITECTURE.md#recomputing-the-effective-configuration-fingerprint) before comparing configurations. `active_bundle_sha256` and `parent_sha256` describe snapshot lineage independently of CLI and HTTP overrides.
+- `tool_error_classes` is a sparse map of cumulative counts for this turn, such as `{"guard.policy_block":1,"usage.path_not_found":2}`. An empty map means no classified failures. Read the last value once per turn to avoid double counting on SSE resume.
+
+A failed `ToolResult` carries `error_class`. A successful result omits it. The trajectory records the class on `tool_results[]` alongside `step`, `call_id` and `name`. Failed tool events can carry `params.error_class`. Errors such as malformed calls and hook vetoes may count even without a regular result. The deterministic [classifier](../crates/tools/src/error_class.rs) uses exactly nine values.
+
+| Value | Meaning |
+| --- | --- |
+| `env.timeout` | Execution deadline reached |
+| `env.network` | Network connection or name resolution failure |
+| `env.missing_dependency` | Required executable or package unavailable |
+| `env.sandbox_denied` | OS sandbox denied the operation |
+| `usage.invalid_args` | Malformed input or bad parameters |
+| `usage.path_not_found` | Requested path or artifact missing |
+| `guard.policy_block` | Approval denied, policy enforced or workspace boundary crossed |
+| `guard.hook_veto` | Lifecycle hook vetoed an action |
+| `unknown` | Failure matched no rule |
+
+The SSE envelope still uses `schema_version: "openharness.sidecar_event.v1"` and `protocol_version: 2`. Consumers reading older records should tolerate absent configuration fields and counts.
+
+#### Stop reasons
+
+`stop_reason` is absent while queued or running. An approval pause records `awaiting_approval` on the snapshot and execution record. Resolve the request to continue the same turn. For finalized turns, check both `status` and `stop_reason` in the snapshot and terminal event. An incomplete turn also uses the `turn/completed` event.
 
 | `stop_reason` | Corresponding `status` | Meaning |
 | --- | --- | --- |
 | `"completed"` | `"completed"` | Model finished cleanly and all required closeout deliverables passed |
-| `"awaiting_approval"` | `"awaiting_approval"` | Synchronous (`"async": false`) turn paused at an `ask` approval gate (`pending_approvals` populated) |
+| `"awaiting_approval"` | `"waiting_approval"` (async) or `"awaiting_approval"` (sync) | Pending approval. Read `pending_approvals` and submit a decision. |
+| `"output_truncated"` | `"incomplete"` | A truncated model response could no longer be retried |
+| `"hook_veto_exhausted"` | `"incomplete"` | A finish veto exhausted retries or remaining steps |
 | `"step_budget_exhausted"` | `"incomplete"` | Turn exhausted `max_steps` before producing a complete final answer |
 | `"closeout_artifacts_missing"` | `"incomplete"` | Turn ended with missing or failing `required_files` / `required_commands` |
 | `"cancelled"` | `"cancelled"` | Turn was cancelled via `POST /v1/turns/{turn_id}/cancel` or shutdown |
@@ -458,7 +454,7 @@ Resume & control options:
 
 Event `method` catalog:
 
-- Turn lifecycle: `turn/started`, `turn/completed`, `turn/failed`, `turn/cancelled`, `turn/interrupted` (terminal events include `stop_reason` along with cumulative `usage` and `kernel_protection` in `params`)
+- The lifecycle starts with `turn/started`. The runtime emits `turn/completed`, `turn/failed` or `turn/cancelled` on finalization. Read `params.stop_reason`, `params.usage` and [`params.kernel_protection`](#standardtrajectory-21). After a crash, check the recovered snapshot for `interrupted` even if the event log ends early.
 - Agent output: `item/agentMessage/delta`
 - Tool execution: `item/toolCall/started`, `item/toolCall/completed`, `item/toolCall/failed`
 - Context folding, compaction & experience recall: `tool/output_folded`, `context/compacted`, `experience/recalled`

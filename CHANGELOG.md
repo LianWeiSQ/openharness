@@ -1,22 +1,27 @@
 # Changelog
 
-## Unreleased / v0.4.0
+## [0.4.0] - 2027-01-02
 
 ### Breaking Changes
 
-- **Strict by default.** `init`, `serve`, `run` and new SDK sessions now use `guarded-fix` (24 steps, 32,000 input tokens). Reads are allowed. Edits and shell commands require approval. The headless CLI denies these requests unless you pass `--yes`. Use the sidecar for individual decisions. A strict host rejects attempts to change its preset or grant full permissions.
-- **Three built-in presets remain.** Eight presets became three. Four scenarios were archived (`log-triage`, `k8s-triage`, `gpu-doctor`, `airgap-diag`) and merging two full-access presets removed the fifth entry. Use `repo-doctor` for read-only work. For the former log settings, set `context_token_budget=8192`, `fold_max_bytes=8192`, `fold_max_lines=120` and `repeat_call_threshold=2` on a read-only session. The archive tag `v0.3-presets-archive` preserves the old files. Review any command policies separately before migrating.
-- **Explicit sandbox access.** `open-evolve`, `coding-sandbox` and `swe-bench` select `sandbox` with a deprecation warning on stderr for one release. Replace these names in workspace settings, snapshots and clients. In particular, older generated workspaces may still name a full-access preset. To adopt the new default, set `preset = "guarded-fix"` and `strict = true` in `.openharness.toml`.
-- **Recall is off by default.** A workspace JSONL file, `--experience-store`, workspace settings and HTTP overrides cannot enable recall. Include `experiences.jsonl` and the policy below in a trusted snapshot, update its file hashes, sizes and bundle digest, and load it with `--bundle <dir>` or a verified bundle library. Use `--no-experience` to suppress even explicitly enabled recall.
+**OH-1 · Strict by default.** New workspaces, CLI runs and sidecars default to `guarded-fix` with `strict` enabled, 24 steps and a 32,000-token input budget. Reads are allowed. File writes, edits and shell commands require approval. Headless `run` denies requests unless invoked with `--yes`. Use the sidecar or an SDK for individual decisions. The neutral default prompt covers preserving user changes, protecting credentials, avoiding remote pushes, cleaning up temporary files and reporting verification.
 
-```toml
-# policy.toml
-[experience]
-enabled = true
-```
+- **Existing workspaces.** Check explicit settings before upgrading. Set `preset = "guarded-fix"` and `strict = true` in `.openharness.toml` to adopt the new default. Start with `openharness serve --strict`. A strict host rejects full access and conflicting HTTP overrides return `403 policy_override_forbidden`.
+- **Three presets remain.** Choose `guarded-fix` for approved changes, `repo-doctor` for read-only diagnostics or `sandbox` for externally isolated jobs. The former `log-triage`, `k8s-triage`, `gpu-doctor` and `airgap-diag` presets are archived under `v0.3-presets-archive`. Review command policies separately. For the former log limits, launch `openharness serve --preset repo-doctor` and set `context_token_budget=8192`, `fold_max_bytes=8192`, `fold_max_lines=120` and `repeat_call_threshold=2` in the session.
+- **Full-access migration.** The deprecated aliases `open-evolve`, `coding-sandbox` and `swe-bench` resolve to `sandbox` with a warning for one release. Replace them in workspace settings, snapshots and clients. Use `openharness init --sandbox` in a fresh, externally isolated workspace or `openharness serve --preset sandbox` in an isolated workspace without a strict pin. This preset retains the slim tool list, 48 steps and 128,000/80,000 token watermarks. It provides no OS isolation.
+- **SDK migration.** With no explicit policy, new SDK sessions inherit a locked host or request `guarded-fix` on an unlocked host. For a full-access job on a sandbox host pass `preset="sandbox"` in Python or `{ preset: "sandbox" }` in TypeScript. A client cannot unlock a strict host.
+- **Experience recall is off.** A workspace file, `--experience-store` or an HTTP request alone cannot enable recall. Include `experiences.jsonl` in a verified snapshot, set `enabled = true` under `[experience]` in `policy.toml` and regenerate the file entries and bundle digest. Load with `--bundle` or a verified library. `--no-experience` disables recall even when the snapshot opts in.
 
-### Migrating full-access jobs
+### Runtime snapshots (OH-2)
 
-Use an externally isolated workspace. The preset itself provides no OS isolation. Start a fresh workspace with `openharness init --sandbox`, or use `openharness serve --sandbox` or `openharness run --preset sandbox "your task"` in an unpinned workspace. Remove any conflicting `strict = true` setting only in that isolated workspace. For SDK calls against a sandbox host, pass `preset="sandbox"` in Python or `{ preset: "sandbox" }` in TypeScript. New unlocked sessions otherwise request `guarded-fix`.
+- `openharness.bundle.v3` loads `preset.toml`, `system_prompt.txt`, `policy.toml`, individually listed `skills/` files and `tool_descriptions.json` from verified bytes. Start a new process to load a new revision without rebuilding. The three defaults use the same verifier with an embedded fallback for a missing default directory.
+- For overridable settings, precedence is built-in defaults < verified snapshot < CLI flags < HTTP session options. A turn may override session defaults within policy limits. `openharness doctor --bundle` reports the verified inventory. Use the approved `parent_sha256` and `bundle rollback --expected-sha256` to restore a prior revision.
 
-The sandbox keeps full permissions, the slim tool list, the 48-step budget and 128,000/80,000 token watermarks. Its task-specific instructions live in `bundles/sandbox/system_prompt.txt`. The default prompt covers preserving user changes, protecting credentials, avoiding remote pushes, cleaning up temporary files and reporting verification.
+### StandardTrajectory 2.1 (OH-3)
+
+- Each finalized turn records the redacted `kernel_protection.harness_config_summary` and its canonical JSON digest `kernel_protection.harness_config_sha256`. The turn response and terminal SSE event expose the same fields. Compare effective configuration across runs and track the model, sampling and task environment separately.
+- Consumers of earlier trajectories should handle missing fingerprints. The sidecar event envelope remains `openharness.sidecar_event.v1` with protocol version 2.
+
+### Tool failure attribution (OH-4)
+
+- Deterministic rules attach `ToolResult.error_class` to failures and aggregate counts in `kernel_protection.tool_error_classes`. Successful calls omit the field. The [nine classes](ARCHITECTURE.md#classifying-failures) are `env.timeout`, `env.network`, `env.missing_dependency`, `env.sandbox_denied`, `usage.invalid_args`, `usage.path_not_found`, `guard.policy_block`, `guard.hook_veto` and `unknown`.
