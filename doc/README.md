@@ -1,19 +1,15 @@
-# OpenHarness Documentation
+# OpenHarness documentation
 
-## Core Guides & References
+## Running and embedding
 
-- [README](../README.md) — Project overview, local setup, SDKs and CLI, and defense-in-depth capabilities
-- [MODULES](../MODULES.md) — 7-crate dependency DAG, Studio asset, SDKs, and embedding boundaries
-- [Scenario Playbooks](scenarios.md) — End-to-end CLI, Web Studio, and 5-line Python/TypeScript guides for `repo-doctor`, `guarded-fix`, and `log-triage`
-- [Sidecar HTTP/SSE API](sidecar-api.md) — Complete HTTP/SSE endpoints (`GET /`, `/v1/presets`, sessions, turns, approvals, artifact slices), `409 lease_conflict`, `NormalizedUsage`, and `KernelProtection` schemas
-- [Runtime and evaluation](../ARCHITECTURE.md) — Snapshot lineage and the two file contracts
-- [Kernel architecture](architecture.md) — Kernel internals (`ContextPack`, `ExecutionGuard`, durable ledger, and Sidecar runtime)
+- [Quickstart](../README.md) — Build the CLI, start a strict sidecar and run a loopback approval demo.
+- [Scenario guides](scenarios.md) — Select a preset, inspect a repository, approve a fix or page through folded output.
+- [HTTP/SSE reference](sidecar-api.md) — Create sessions, resolve approvals, resume events and inspect turn records.
+- [Module map](../MODULES.md) — Find the Rust crates, [Python client](../sdk/python/openharness.py) and [TypeScript client](../sdk/ts/openharness.ts).
+- [Migration notes](../CHANGELOG.md) — Review v0.4.0 defaults and update existing hosts and clients.
 
-## Interactive Console, Embed SDKs & Runnable Examples
+## Configuration and diagnostics
 
-- [OpenHarness Studio (`studio.html`)](../crates/http/assets/studio.html) — Single-file (<55 KB, zero-dependency) interactive Web Console served at `GET /` and `GET /studio`
-- [Python Embed SDK (`openharness.py`)](../sdk/python/openharness.py) & [E2E Test Suite](../sdk/python/test_openharness_sdk.py) — Zero-dependency stdlib Python Sidecar client
-- [TypeScript Embed SDK (`openharness.ts`)](../sdk/ts/openharness.ts) — Zero-dependency Web `fetch` TypeScript Sidecar client
-- [Example 01: Sidecar Approval + SSE Resume](../examples/01_sidecar_approval_sse.py)
-- [Example 02: ContextPack Folding + Loop Guard](../examples/02_context_fold_and_guard.py)
-- [Example 03: Guarded Repo Bugfix (Flagship Offline Demo)](../examples/03_guarded_repo_bugfix.py)
+- [Architecture](../ARCHITECTURE.md) — Verify v3 snapshots, restore an approved parent and compare StandardTrajectory 2.1 fingerprints.
+- [Kernel internals](architecture.md) — Follow a turn from admission through context projection, approval, finalization and recovery.
+- [Approval and SSE resume](../examples/01_sidecar_approval_sse.py), [context folding and loop detection](../examples/02_context_fold_and_guard.py) and [guarded repository fix](../examples/03_guarded_repo_bugfix.py) use loopback models.

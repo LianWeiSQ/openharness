@@ -1,40 +1,27 @@
 # OpenHarness kernel internals
 
-See the [top-level architecture](../ARCHITECTURE.md) for the three memory tiers, snapshot lineage, rollback and trajectory formats.
+The CLI and sidecar use the same Rust turn loop. For the policy model, snapshot lineage and trajectory contract, see [Architecture](../ARCHITECTURE.md). For source files and entry points, see [Modules](../MODULES.md).
 
-OpenHarness is a self-contained Rust agent runtime designed to run either embedded as a Rust library (`openharness-core` / `openharness-http`) or out-of-process as a single-binary HTTP/SSE sidecar (`openharness serve`).
+## From admission to the first model request
 
-## 1. Durable Session Ledger vs. Model Context Projection (`ContextPack`)
+1. The host selects a verified snapshot. The default `guarded-fix` preset enables `strict` and uses `plan_only`. HTTP session and turn requests are checked against host restrictions.
+2. `TurnLease` acquires exclusive ownership before the runtime loads the transcript. A heartbeat keeps the lease alive while a model or approver is responding. Each write checks a fencing token.
+3. `TurnConfig::prepare_inputs` redacts the user prompt and the system prompt with its skill catalog. It prepares the effective settings summary and its fingerprint before dynamic recall. Recall is off unless a verified snapshot opts in.
 
-The runtime separates what is persisted on disk from what is sent to a model provider:
+## Ledger and model context
 
-- **Durable Ledger (`openharness-session`)**: stores append-only messages, events, parts, durable execution lifecycle records (`lifecycle.jsonl`), and raw tool output artifacts (`artifacts/<artifact_id>.txt`).
-- **Context Projection (`openharness-core::ContextPackBuilder`)**: builds a deterministic, budget-checked message projection (`pack_hash`, `provider_input_hash`, `receipt`) for each model step.
-- **Oversized Tool-Output Folding (`openharness-core::folding`)**: when a tool or MCP call exceeds `max_bytes` (default `16 KiB`) or `max_lines` (default `200`), raw output is written to the session artifact store and replaced in the model projection by a head/tail summary with total byte/line counts and `read_artifact` pagination instructions.
-- **Pair Integrity (`enforce_tool_pair_integrity`)**: guarantees the projected history never contains orphaned `Role::Tool` results or dangling assistant `tool_calls`.
+The session store keeps messages, events, execution state and tool artifacts. `ContextPack` projects a bounded history for the model. It preserves tool call and result pairs, and records the projection hashes and receipt. The three shipped presets fold tool output above 16 KiB or 200 lines. A short head and tail replace the oversized output in context. The model can page through the stored artifact with `read_artifact`.
 
-## 2. `ExecutionGuard` Runtime Controls
+Compaction and folding have separate limits. Compaction reduces accumulated history when the token budget is reached. Folding limits a single result. The `sandbox` preset uses 128,000 and 80,000 tokens as high and low watermarks.
 
-`openharness-core::guard::ExecutionGuard` enforces runtime safety and convergence on every step:
+## Execution and approval
 
-1. **Adaptive Step Budgets (`TaskComplexity`)**:
-   - `quick`: 4 steps
-   - `inspection`: 8 steps
-   - `engineering` (base tier): 24 steps
-   - `multi_file`: 36 steps before preset overrides. The default `open-evolve` preset sets 48
-   - `benchmark`: 80 steps
-   - Explicit `max_steps` overrides always take precedence.
-2. **Remaining-Step Warnings & Final Text-Only Step**:
-   - When `max_steps > 1`, the final request keeps the full tools schema and `tool_choice=auto`. The runtime discards calls and emits `ignored_tool_calls`.
-   - When `remaining_tool_steps <= remaining_step_warn_threshold` (default `2`), `ExecutionGuard` emits a `remaining_tool_steps_low` warning and injects a convergence steering prompt.
-3. **Loop Guards**:
-   - **Repeated identical tool calls**: canonicalizes `(tool_name, sha256(canonical_json(input)))` and blocks execution once consecutive identical calls hit `repeat_call_threshold` (default `3`), emitting `repeat_tool_call_blocked`.
-   - **Read-heavy inspection streaks**: classifies `read`, `read_artifact`, `grep`, `glob`, `ls`, `code_search`, and read-only `bash` commands (`git status`, `git diff`, `cat`, etc.) as inspection; warns (`inspection_loop_detected`) at `inspection_loop_threshold` (5 in the base guard, 8 in open-evolve) and resets on edits, writes, or verification after a patch.
-4. **Permissions, Approval Gate & Closeout Checks**:
-   - Tool calls are evaluated against `PermissionManager` (`allow`, `ask`, `deny`).
-   - Calls matching `ask` suspend the turn via `ApprovalGate` and emit `turn/approval_requested`.
-   - Before accepting a final answer, `CloseoutSpec` checks `required_files` (present and non-empty) and `required_commands` (previously succeeded). If missing and tool steps remain, a follow-up prompt is injected; if no tool steps remain, the turn completes with status `incomplete` and emits `closeout_artifacts_missing`.
+`ExecutionGuard` applies the step budget and detects repeated calls and long inspection sequences. The default budgets are 24 steps for `guarded-fix`, 12 for `repo-doctor` and 48 for `sandbox`. Explicit limits remain subject to snapshot caps. The final text-only step keeps tool schemas available for prefix stability and discards any calls returned for that step.
 
-## 3. Sidecar HTTP/SSE Layer
+The permission manager evaluates `allow`, `ask` and `deny`. In a default sidecar, edits, writes and shell commands suspend execution at `ApprovalGate`. The client receives `turn/approval_requested` and submits a decision. The CLI denies these requests unless launched with `--yes`. Workspace boundaries and command policies still apply after approval.
 
-`openharness-http` runs on `std::net::TcpListener` with per-connection threads, a condition-variable event bus, and disk-backed turn snapshots (`turns/<turn_id>.snapshot.json`) plus event logs (`turns/<turn_id>.events.jsonl`). On startup, interrupted turns from prior crashes are reconciled cleanly via `DurableExecutionStore::recover_session`.
+The runtime records failures with the [shared nine-class vocabulary](../ARCHITECTURE.md#classifying-failures). Before completion it checks that required files exist and are nonempty, and that required commands succeeded. Missing deliverables can trigger a follow-up while steps remain. An unresolved closeout ends with `incomplete`.
+
+## Finalization and recovery
+
+The runtime appends a redacted StandardTrajectory 2.1 row to `trajectory.jsonl` under the session lease. Terminal SSE events include the same configuration fingerprint and per-turn error counts. The sidecar persists snapshots and resumable event logs under `turns/<turn_id>.snapshot.json` and `turns/<turn_id>.events.jsonl`. After an unclean shutdown, WAL recovery handles torn tails and the sidecar marks unfinished work as interrupted. Effect receipts let the runtime recognize previously recorded effects during retries.

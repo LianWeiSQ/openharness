@@ -27,6 +27,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Iterable, Iterator
 
+__version__ = "0.4.0"
+
 __all__ = [
     "BUILTIN_PRESETS",
     "EXPERIENCE_PLACEMENTS",

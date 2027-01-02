@@ -138,13 +138,13 @@ Start the sidecar with `--preset repo-doctor`. The SDK examples below set the fo
 ### CLI
 
 ```bash
-openharness run "Isolate the first root-cause stack trace in incident.log" \
+openharness run --session incident-review "Isolate the first root-cause stack trace in incident.log" \
   --workspace /var/log/my-service \
   --preset repo-doctor --context-budget 8192
 
 # Inspect folded artifacts recorded for a session
 openharness session list --workspace /var/log/my-service
-openharness session artifacts <session_id> --workspace /var/log/my-service
+openharness session artifacts incident-review --workspace /var/log/my-service
 ```
 
 ### Web Studio
@@ -186,49 +186,11 @@ for (const art of turn.folded_artifacts) {
 
 ---
 
-## Existing command policies
+## Host policy and verified assets
 
-The former cluster and offline scenario presets are archived under `v0.3-presets-archive`. See the [migration guide](../CHANGELOG.md). The following examples assume a host with an explicit matching command policy.
+Read `GET /v1/policy` before requesting a preset. A default host locks `guarded-fix` even when no separate command policy is enabled. Omit the preset to inherit a locked host. See the [policy contract](sidecar-api.md#get-v1policy) for the `403 policy_override_forbidden` response and the [migration guide](../CHANGELOG.md) for older workspaces.
 
-The host, session and turn restrictions are cumulative. See the [Sidecar policy contract](sidecar-api.md#get-v1policy) for the HTTP 403 response.
-
-```python
-from openharness import OpenHarnessClient
-
-client = OpenHarnessClient("http://127.0.0.1:8787")
-policy = client.get_policy()
-if not policy.get("host_locked") or policy.get("profile") != "k8s-triage":
-    raise RuntimeError("Expected a locked Kubernetes sidecar")
-turn = client.run_with_approval(
-    "Inspect events in prod-app and summarize the first failure.",
-    command_policy_profile="k8s-triage", allowed_namespaces=["prod-app"],
-)
-print(turn["kernel_protection"]["policy_blocked_commands"])
-```
-
-```ts
-import { OpenHarnessClient } from "./sdk/ts/openharness";
-
-const client = new OpenHarnessClient("http://127.0.0.1:8787");
-const policy = await client.getPolicy();
-if (!policy.host_locked || policy.profile !== "k8s-triage") {
-  throw new Error("Expected a locked Kubernetes sidecar");
-}
-const turn = await client.runWithApproval("Inspect events in prod-app.", {
-  command_policy_profile: "k8s-triage", allowed_namespaces: ["prod-app"],
-});
-console.log(turn.kernel_protection?.policy_blocked_commands);
-```
-
-These examples omit the approval callback, so a requested mutation is denied.
-
-### Verified assets in `.openharness`
-
-Pass `--bundle .openharness/assets` to `doctor`, `serve` or `run`, or set `dir = ".openharness/assets"` under `[bundle]` in the workspace TOML. The directory contains `manifest.json` and the listed data files. The supported roles are `policy` for `policy.toml`, `experiences` for `experiences.jsonl`, `rbac` for YAML files, `preset` for `preset.toml` and `system_prompt` for `system_prompt.txt`. RBAC files are verified only. No deployment is performed.
-
-The manifest uses `schema_version = "openharness.bundle.v2"`, `bundle_id`, `version`, `domain`, `issuer`, `created_at_ms`, `files` and `bundle_sha256`. Set `domain_scope` and `parent_sha256` (null for a root, otherwise the parent digest). The reader also accepts `openharness.bundle.v1`. Optional fields include `preset` and `gate_summary`. Each file entry records a relative `path`, `role`, byte count `bytes` and lowercase hex `sha256`. Compute `bundle_sha256` over the compact UTF-8 JSON encoding of the `files` array with sorted object keys and original array order.
-
-Loading rejects path escapes, executable content or permissions, mismatched sizes or hashes, and invalid policies. Experience records are redacted before use. The v2 digest checks the file inventory and contents. It does not authenticate the issuer or cover other manifest metadata. Distribute the complete bundle through a trusted channel and verify any publisher signature separately.
+For a pinned configuration, pass `--bundle` to `doctor`, `serve` or `run`, or set `dir` under `[bundle]` in the workspace TOML. A verified `openharness.bundle.v3` directory can supply a preset, prompt, policy, skills and tool descriptions. See the [file roles and integrity checks](../ARCHITECTURE.md#snapshot-loading-and-rollback) and [rollback drill](../README.md#asset-snapshots--rollback).
 
 ## 4. Experience Recall Ablation & Langfuse Trace Provenance (`[experience]`)
 
@@ -294,7 +256,7 @@ console.log(bank.length, turn.kernel_protection?.recalled_experiences ?? []);
 
 ---
 
-## 5. G3 `SIGKILL` (`kill -9`) Chaos Recovery Benchmark
+## 5. `SIGKILL` (`kill -9`) Chaos Recovery Benchmark
 
 `examples/04_kill9_chaos_recovery_benchmark.py` runs a zero-API-key, pure-stdlib fault-injection benchmark against `./target/release/openharness serve` in an isolated `/tmp` sandbox:
 

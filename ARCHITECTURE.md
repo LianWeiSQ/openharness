@@ -1,104 +1,101 @@
-# OpenHarness architecture
+# OpenHarness architecture · v0.4.0
 
-OpenHarness is the Rust runtime. The CLI `openharness`, the HTTP/SSE sidecar and Rust embedders call the same leased turn loop. `Agent-Eval` is a separate Python evaluator. Either repository can be built, tested and used without importing the other. The [kernel guide](doc/architecture.md) describes the turn loop and [MODULES.md](MODULES.md) maps its seven crates.
-
-## From one task to a sequence of tasks
-
-Recursive self-improvement (RSI) depends on how the system stores, tests and revises a learned procedure between tasks.
-
-| Generation | What survives the episode | Failure to watch for |
-| --- | --- | --- |
-| First generation · single-episode shell | An agent such as Pi, Claude Code, DSH or legacy OpenHarness can be run with no cross-episode experience. | The next run repeats the same discovery work. |
-| Second generation · single static correction | An evaluator mines a previous run and injects a prompt, plugin or experience once. | Selecting advice on the same small development set causes self-referential selection drift. Rules leak across domains and bad advice accumulates without a reliable way to undo it. |
-| Episodes 1 to N · controlled iteration | Across episodes 1 through N, candidates have a scope, a verifiable file inventory and a parent. The evaluator can compare siblings and restore a known good state. | Periodic checks must catch drift, negative transfer and poisoned advice before advancing a branch. |
+OpenHarness runs a coding agent inside a Rust application or behind a CLI or HTTP/SSE sidecar. The host controls access to the workspace. The runtime verifies assets, applies that policy to each turn and records the outcome. [Agent-Eval](https://github.com/LianWeiSQ/agent-eval) can use those records to evaluate a candidate and decide which snapshot to admit. Both repositories can run independently.
 
 ```mermaid
-flowchart TB
-  subgraph runtime["OpenHarness · Rust"]
-    V["VerifiedAssetBundle"] --> M["Scoped ExperienceBank"]
-    M --> R["AgentRuntime · open-evolve or strict"]
-    R --> G["ExecutionGuard and bounded tools"]
-    G --> R
-    R --> T["Fenced session ledger and redaction"]
-  end
-  subgraph eval["Agent-Eval · Python"]
-    A["Black-box adapters · openharness, pi, claude-code, dsh, codex"] --> S["StatefulEpisodeRunner · 1..N"]
-    S --> E["Learning, retention and rollback checks"]
-    E --> P["Select candidate or restore healthy parent"]
-  end
-  T -->|"StandardTrajectory 2.0 JSONL"| A
-  P -->|"openharness.bundle.v2 directory"| V
-  T -.->|"optional ingestion"| L["Langfuse"]
+flowchart LR
+    B["openharness.bundle.v3"] --> V["Verify and pin assets"]
+    V --> C["Resolve turn settings"]
+    H["Host policy and client options"] --> C
+    C --> R["Leased turn loop"]
+    R --> G["Permission and approval checks"]
+    G --> T["Workspace tools"]
+    T --> R
+    R --> L["Session ledger and SSE"]
+    R --> J["StandardTrajectory 2.1"]
+    J --> E["Agent-Eval change gate"]
+    E --> P["Operator selects candidate or approved parent"]
+    P --> B
 ```
 
-## Four mechanisms
+## Admission and execution
 
-### 1. Build and use tools during a task
+A fresh CLI workspace and a default sidecar start with `guarded-fix` and `strict`. Plain `init` writes that choice to `.openharness.toml`. Check existing workspaces for explicit settings when [upgrading](CHANGELOG.md).
 
-`open-evolve` lets an agent inspect a problem, write a small probe, run it and keep a useful script in the workspace. A single `custom_tool` schema multiplexes register, list, invoke and remove. A successful registration stages a script, runs a bounded self-test and publishes it with a SHA-256 digest. Each invocation checks the digest and passes the script path directly to `python3` or `sh`. Adding a script leaves the model's tool list and `kernel_protection.tools_sha256` unchanged.
+| Preset | Ruleset | Step limit | Input tokens | Behavior |
+| --- | --- | ---: | ---: | --- |
+| [guarded-fix](bundles/guarded-fix/preset.toml) | `plan_only` | 24 | 32,000 | Read and inspect. Request approval before edits, writes and shell commands. |
+| [repo-doctor](bundles/repo-doctor/preset.toml) | `readonly` | 12 | 16,384 | Inspect the repository with read-only tools. |
+| [sandbox](bundles/sandbox/preset.toml) | `full` | 48 | 128,000 | Use the slim tool list in an externally isolated environment. |
 
-The default uses `Full`, a 48-step `multi_file` budget, a 16,384-token output cap, an inspection threshold of 8 and a repeat threshold of 3. The handover check flags stray scratch files and unrelated test edits. The operator can start `--strict` to use `guarded-fix` and `PlanOnly`. Cluster profiles disable the shell and evaluate structured argument lists. An HTTP client can narrow a namespace restriction. It cannot weaken the host or session command policy.
+The operator can explicitly select `--sandbox` or `--preset sandbox`. A strict launch or a workspace pinned to `strict = true` rejects full access. The preset provides no OS isolation. Treat approved commands as code running with the host process's privileges.
 
-Workspace paths are resolved through symlinks. Credential files, Git configuration and hooks are protected. The shell preflight checks literal operands and redirections, blocks `git push` and checks deletion targets before spawning. It understands quotes and here-documents. Interpreters can compute paths and execute code at runtime, so **use an OS sandbox** for untrusted programs. The runtime strips sensitive subprocess variables and redacts secrets from model projections and exports.
+1. **Resolve settings.** For overridable fields the precedence is **built-in defaults < verified snapshot < CLI flags < HTTP session options**. The host also reads workspace defaults, such as a bundle pin. An HTTP turn may refine the session's values for that turn. For example, `max_steps` can move from 24 to 17 in a snapshot, 15 at launch and 13 in a session. A turn requesting 11 uses 11 and the next inherits 13.
+2. **Enforce host policy.** A conflicting CLI selection fails before launch. An HTTP attempt to change the strict host's preset or permissions, inject rules or replace the mounted assets returns `403 policy_override_forbidden`. A client cannot widen an active command policy or bypass snapshot `[runtime]` caps. Strict hosts disable custom tool and lifecycle hook registration and reject snapshots containing those executable assets.
+3. **Lease the session.** One turn owns the session lease from admission through finalization. A heartbeat renews it during approvals. A fencing token protects writes against stale owners. Concurrent HTTP admission returns `409 lease_conflict`.
+4. **Run the turn.** `ContextPack` projects the ledger into a bounded model input. Oversized outputs fold into paged artifacts. `ExecutionGuard` tracks remaining steps, repeated calls and closeout requirements. The permission manager returns `allow`, `ask` or `deny`. A sidecar pauses on `ask` until a decision arrives. Headless `run` denies by default and `--yes` approves requests subject to the other restrictions.
+5. **Persist the outcome.** Session messages, events, artifacts and effect receipts survive the turn. WAL recovery can repair torn JSONL tails, and the sidecar marks interrupted work on restart. See the [kernel guide](doc/architecture.md) for details.
 
-### 2. Keep three kinds of memory separate
+## Snapshot loading and rollback
 
-1. **Working context.** `ContextPack` projects the durable messages into the provider budget. Large results fold into paged artifacts. On crossing 128,000 tokens, compaction targets 80,000, reducing repeated compactions. The last step retains the tool schema and `tool_choice="auto"`. This preserves the prefix that providers can cache. The client discards final-step tool calls and emits `ignored_tool_calls`.
-2. **Scoped experience.** A local or verified JSONL bank holds strategies and evidence IDs. Both prompt and error retrieval filter before top-k selection, including embedding matches. A record's effective scope is its `domain_scope`, then legacy `domain`, then `global`. For `coding/python`, eligible records have the same scope, a whole-segment ancestor such as `coding`, or `global`. Siblings, descendants and partial names such as `cod` are excluded. An unset or `global` active scope permits all records. A scoped host rejects conflicting HTTP overrides. By default, advice is appended to the projected user message once per turn.
-3. **Procedural tools.** A verified `tools_manifest.json` stores source as JSON data under the `tools_manifest` role. Mounting a new digest replaces `.openharness/tools/` with non-executable scripts and a manifest. Tools inherit the same scope visibility as experience. A child scope cannot overwrite an ancestor's tool.
+### One loader for defaults and external assets
 
-An exclusive session lease and increasing fencing token protect writes. JSONL WAL recovery repairs a torn tail after a crash. Effect receipts protect retries. The ledger retains the messages used to build each projection. The snapshot file digest and parent describe the branch used by the turn.
+[The preset registry](crates/core/src/presets.rs) looks for `bundles/<name>/` relative to the **process working directory**. If a default directory is missing, the runtime verifies its embedded copy. A present but corrupt or incomplete directory fails verification. The process caches the verified defaults.
 
-### 3. Fork a candidate without changing its parent
+`--bundle` selects an external directory. [VerifiedAssetBundle](crates/core/src/bundle.rs) validates it through the same verifier and overlays its settings on the matching base. The host pins verified bytes for its lifetime. Publish a new directory and restart with it to change configuration without recompiling. Alternatively, `--bundle-library` resolves a verified parent chain for a routed turn. The two flags are mutually exclusive.
 
-Keep one directory per snapshot, for example `trial-a.openharness/` and `trial-b.openharness/`. Both can name the same healthy parent. Give each trial a separate workspace and session root. Keep the directory immutable after verification. Evaluate each branch against the same held-out checks and keep the candidate's digest alongside the result.
+| v3 path | Manifest role | What the turn uses |
+| --- | --- | --- |
+| `preset.toml` | `preset` | Named preset, permissions, tool surface, budgets, fold limits, guard thresholds and hygiene settings |
+| `system_prompt.txt` | `system_prompt` | Base instruction, taking precedence over an inline preset prompt |
+| `policy.toml` | `policy` | Preset pin, command restrictions, runtime caps and experience opt-in |
+| `skills/<name>/SKILL.md` and supporting files | `skills` | Verified catalog and text served by `read` at `bundle://skills/…`. List every file separately. |
+| `tool_descriptions.json` | `tool_descriptions` | Descriptions of existing built-ins only. Unknown names and schema changes fail validation. |
+| `experiences.jsonl` | `experiences` | Scoped strategy records. Recall requires `enabled = true` under `[experience]` in a verified policy. |
 
-### 4. Roll back when evidence arrives late
+The three shipped snapshots include the preset, prompt and policy. Recall defaults to off. Workspace stores and client options cannot turn it on by themselves. `--no-experience` suppresses recall even when a snapshot opts in.
 
-The evaluator owns the active branch and the last known healthy digest. At a sparse verification point it compares learning slope, retention across domains and recovery after a poisoned candidate. If the gate fails, the evaluator marks the candidate rejected or rolled back, restores the healthy parent and checks the next episode. The Rust runtime verifies the directory selected for each launch. A failed verification prevents startup. The Rust `RollbackWatchdog` scores guard and command failures at the end of each turn. It retains the last three summaries for the active digest in a fenced `watchdog_state.json`. Two consecutive failed custom invocations trigger a `watchdog/degradation_detected` event before the terminal event. The recommendation points to the active parent when one exists. The evaluator decides whether to run `openharness bundle rollback` and restart the host. HTTP clients cannot change the mounted bundle.
+### Integrity and lineage
 
-## Two file contracts
+The [reference manifest](bundles/guarded-fix/manifest.json) has twelve fields. `schema_version` is `openharness.bundle.v3`. `bundle_id`, `version`, `issuer`, `created_at_ms` and `gate_summary` describe the revision. `domain`, `domain_scope` and `preset` describe where to use it. `parent_sha256` identifies the parent or is null at the root.
 
-### Upward · StandardTrajectory 2.0
+Each entry in `files` has a relative `path`, a `role`, a byte count (`bytes`) and a lowercase SHA-256 of the raw file (`sha256`). `bundle_sha256` hashes the canonical JSON of the ordered `files` array. Verification rejects duplicate paths, traversal, executable files and mismatched sizes or hashes. The inventory digest leaves issuer, scope and parent metadata outside its coverage. Keep a trusted copy of the complete manifest and the gate decision.
 
-For each finished turn the runtime appends one redacted JSON object to `<session-root>/<session-id>/trajectory.jsonl` under the session lease. The default root is `.openharness/sessions`. The top-level `lineage` and `watchdog` fields carry the active branch and assessment. Session snapshots expose the same lineage and the latest assessment as `latest_watchdog`. The following example shows a subset of the fields.
+1. Publish a candidate separately from its parent. Verify it with `openharness doctor --bundle` and run each candidate in a separate workspace and session root.
+2. Compare the resulting trajectories. `RollbackWatchdog` records health and a parent recommendation when appropriate. For routed turns, degradation can also quarantine a bundle. The operator or gate owns the deployment decision.
+3. To restore a pinned snapshot, stop the host. Match the rejected child's `parent_sha256` against the recorded approved revision. Check the target with `bundle verify --strict` and back up local assets.
+4. Run `bundle rollback` with `--to-bundle` and the trusted `--expected-sha256`. The CLI checks the target digest and restores tools, hooks, experience data and applicable workspace settings. It preserves session history and does not revert source edits. Restart with the verified parent and check `GET /v1/policy`. See the [rollback drill](README.md#asset-snapshots--rollback).
 
-```json
-{
-  "schema_version": "2.0",
-  "engine_type": "openharness",
-  "session_id": "example",
-  "turn_id": "turn-1",
-  "usage": {
-    "input_tokens": 1540, "cached_input_tokens": 1200, "output_tokens": 90,
-    "reasoning_tokens": 20, "total_tokens": 1630, "duration_s": 1.4,
-    "turns": 2, "tool_calls": 1
-  },
-  "stop_reason": "completed",
-  "kernel_protection": {
-    "active_bundle_sha256": null, "parent_sha256": null, "domain_scope": "coding/python",
-    "recalled_experiences": [{"exp_id": "parse-1", "domain_scope": "coding"}]
-  }
-}
-```
+## StandardTrajectory 2.1
 
-`turns` counts model steps. Cached tokens are part of input and reasoning tokens are part of output. The stop reason is `completed`, `step_budget_exhausted`, `output_truncated`, `closeout_artifacts_missing`, `cancelled` or `failed`. The evaluator also recognizes `pi`, `claude-code`, `dsh` and `codex`. Optional Langfuse `POST /api/public/ingestion` observations use the same protection counters. `SecretRedactor` scrubs exports before they leave the runtime.
+On finalization, [the runtime](crates/core/src/runtime.rs) appends one redacted JSON object under the lease to `<session-root>/<session-id>/trajectory.jsonl`. The default root is `.openharness/sessions` inside the workspace. Each row identifies `schema_version` (`"2.1"`), `engine_type` (`"openharness"`), `session_id` and `turn_id`. It includes `usage`, `stop_reason`, `lineage`, `watchdog`, `tool_results` and `kernel_protection`, plus `routing` for a routed turn.
 
-### Downward · openharness.bundle.v2
+The turn response and terminal SSE `params` expose the same protection fields. The SSE envelope keeps `openharness.sidecar_event.v1` and protocol version 2. See the [HTTP/SSE contract](doc/sidecar-api.md) for the wire format.
 
-Pass an unpacked `*.openharness/` directory to `openharness doctor --bundle`, `openharness run --bundle` or `openharness serve --bundle`. [Open Evolve](bundles/open-evolve/manifest.json) and [Kubernetes triage](bundles/k8s-triage/manifest.json) contain working manifests.
+### Recomputing the effective configuration fingerprint
 
-| Manifest field | Interpretation |
+[config_fingerprint.rs](crates/core/src/config_fingerprint.rs) builds `kernel_protection.harness_config_summary` from an allowlist after merging settings and before dynamic recall. It includes effective permissions and strict mode, step and time limits, context and compaction budgets, folding, guard and hygiene settings, command policy limits, tool surface, recall settings and the selected bundle digest. Routed turns add the selected chain and effective digest.
+
+The summary uses digests for ordered permission rules, command policy contents, required files and commands, the redacted system prompt including its skill catalog, mounted skill contents, tool descriptions and active scope. Session and turn IDs, workspace paths, credentials, provider endpoints, model IDs, sampling settings and the user prompt are excluded.
+
+To verify `kernel_protection.harness_config_sha256`, serialize **only the complete summary** with [canonical_json_fingerprint](crates/protocol/src/sidecar.rs). It recursively sorts object keys, preserves array order, encodes compact UTF-8 JSON with `serde_json` and returns the lowercase SHA-256. Keep numeric values and types intact. The bundle digest identifies the file inventory. The configuration digest also reflects effective overrides.
+
+### Classifying failures
+
+[The classifier](crates/tools/src/error_class.rs) uses structured error kinds and flags first, then return codes and deterministic diagnostic rules. A successful `ToolResult` omits `error_class`. Failed results use the [shared vocabulary](crates/protocol/src/tool_error_class.rs).
+
+| Class | Example |
 | --- | --- |
-| `schema_version`, `bundle_id`, `version` | `openharness.bundle.v2` and the publisher's identity for this revision |
-| `issuer`, `created_at_ms`, `gate_summary` | Provenance, time and optional gate evidence |
-| `domain`, `domain_scope`, `preset` | Domain, required nonempty scope and optional built-in preset |
-| `parent_sha256` | Null for a root or 64 lowercase hexadecimal characters naming the parent |
-| `files` | Ordered entries with relative `path`, `role`, `bytes` and lowercase file `sha256` |
-| `bundle_sha256` | SHA-256 of the canonical JSON encoding of `files` |
+| `env.timeout` | Command deadline or exit 124 |
+| `env.network` | Connection or DNS failure |
+| `env.missing_dependency` | Missing executable, module or exit 127 |
+| `env.sandbox_denied` | Operating system sandbox denial |
+| `usage.invalid_args` | Malformed tool arguments |
+| `usage.path_not_found` | Missing input file or artifact |
+| `guard.policy_block` | Workspace boundary, approval or policy denial |
+| `guard.hook_veto` | Lifecycle hook veto |
+| `unknown` | No applicable rule |
 
-Canonical encoding uses compact UTF-8 JSON, sorted object keys, no extra whitespace and original array order. The digest covers the file inventory. It does not authenticate the issuer, parent or scope. Trust the distribution channel or pin the entire manifest separately. The evaluator must maintain the acyclic parent graph.
+`tool_results` keeps the step, call ID, tool name and optional class without argument or output text. `kernel_protection.tool_error_classes` is a sparse per-turn count map. It can also count malformed calls or hook failures outside a regular result. Use the final counts once per turn.
 
-An Agent-Eval snapshot lists `policy.toml` and `experiences.jsonl` in `files`. The eight reference bundles list their preset data and any prompt or cluster policy instead. Both use the same twelve manifest fields and checksum algorithm.
-
-The verifier rejects path escapes, duplicate paths, executable files and digest mismatches. It consumes the verified bytes for `policy.toml` and `experiences.jsonl`. Built-in `preset.toml` and `system_prompt.txt` files are embedded at build time. Runtime selection uses the registered preset name. RBAC YAML is checked as data only. Legacy `openharness.bundle.v1` remains readable with `domain` as the missing scope and no parent by default.
+For an A/B comparison, pin task inputs, model, sampling and environment separately. Verify both fingerprints and compare their summaries to isolate the intended change. Then compare outcomes, usage and error classes. For example, a rise in `env.missing_dependency` warrants checking the runner image before attributing a regression to a prompt.
