@@ -108,6 +108,8 @@ Options:\n  \
   --thinking <mode>       enabled | disabled | auto | JSON object\n  \
   --reasoning-effort <n>  low | medium | high\n  \
   --temperature <n>       Sampling temperature (0 to 2)\n  \
+  --max-steps <n>         Explicit step budget override\n  \
+  --system-prompt <text>  Override the snapshot's base prompt\n  \
   --max-tokens <n>        Output token limit (alias --max-output-tokens)\n  \
   --base-url <url>        Override provider base URL\n  \
   --wire-api <mode>       chat_completions | responses\n  \
@@ -172,11 +174,12 @@ Options:\n  \
   --thinking <mode>       enabled | disabled | auto | JSON object\n  \
   --reasoning-effort <n>  low | medium | high\n  \
   --temperature <n>       Sampling temperature (0 to 2)\n  \
+  --max-steps <n>         Explicit step budget override\n  \
+  --system-prompt <text>  Override the snapshot's base prompt\n  \
   --max-tokens <n>        Output token limit (alias --max-output-tokens)\n  \
   --base-url <url>        Override provider base URL\n  \
   --wire-api <mode>       chat_completions | responses (default: chat_completions)\n  \
   --complexity <tier>     quick | inspection | engineering | multi_file | benchmark\n  \
-  --max-steps <n>         Explicit step budget override\n  \
   --require-cmd <cmd>     Require a successful command before completion (repeatable)\n  \
   --require-file <path>   Required closeout deliverable file (repeatable)\n  \
   --permission <ruleset>  plan_only | readonly | full (default: plan_only)\n  \
@@ -247,7 +250,15 @@ fn cmd_serve(args: &[String]) -> CliOutput {
     cfg.bundled_hooks = settings.cluster.bundled_hooks;
     cfg.provider = settings.provider;
     cfg.fallback_models = settings.fallbacks;
-    cfg.preset = settings.preset;
+    cfg.preset = settings
+        .cluster
+        .snapshot
+        .preset
+        .as_ref()
+        .map(|p| p.name.clone());
+    cfg.snapshot = settings.cluster.snapshot;
+    cfg.max_steps = settings.max_steps;
+    cfg.system_prompt = settings.system_prompt;
     cfg.context_token_budget = settings.context_budget;
     cfg.mcp = settings.mcp;
     cfg.telemetry = settings.telemetry;
@@ -327,16 +338,6 @@ fn cmd_run(args: &[String]) -> CliOutput {
         },
         None => None,
     };
-    let explicit_max_steps = match flag_value(args, "--max-steps") {
-        Some(raw) => match raw.parse::<u64>() {
-            Ok(0) => return CliOutput::err(2, "--max-steps must be positive\n"),
-            Ok(steps) => Some(steps),
-            Err(err) => {
-                return CliOutput::err(2, format!("invalid --max-steps `{raw}`: {err}\n"));
-            }
-        },
-        None => None,
-    };
     let ruleset = match flag_value(args, "--permission") {
         Some(raw) => match parse_ruleset(&raw) {
             Some(r) => Some(r),
@@ -370,9 +371,7 @@ fn cmd_run(args: &[String]) -> CliOutput {
         Err(e) => return CliOutput::err(1, format!("cannot resume session: {e}\n")),
     };
     let mut turn_cfg = TurnConfig::new(&workspace, &session.id, &turn_id, &prompt);
-    if let Some(name) = settings.preset
-        && let Err(e) = turn_cfg.apply_preset(&name)
-    {
+    if let Err(e) = turn_cfg.apply_snapshot(&settings.cluster.snapshot) {
         return CliOutput::err(2, format!("{e}\n"));
     }
     turn_cfg.strict = settings.cluster.strict;
@@ -407,7 +406,8 @@ fn cmd_run(args: &[String]) -> CliOutput {
     if settings.disable_experience {
         turn_cfg.experience.enabled = false;
     }
-    turn_cfg.set_budget(complexity, explicit_max_steps);
+    turn_cfg.set_budget(complexity, settings.max_steps);
+    turn_cfg.system_prompt = settings.system_prompt.or(turn_cfg.system_prompt);
     if let Some(runtime) = runtime_policy {
         runtime.apply(&mut turn_cfg);
     }
@@ -617,7 +617,14 @@ fn cmd_doctor(args: &[String]) -> CliOutput {
     let mut payload = doctor_payload(&workspace, mcp_path.as_deref(), &telemetry);
     match config::ClusterSettings::doctor(&workspace, args) {
         Ok(cluster) => cluster.attach_summary(&mut payload),
-        Err(e) => return CliOutput::err(2, format!("{e}\n")),
+        Err(e) => {
+            let mut output = CliOutput::err(2, format!("{e}\n"));
+            if format == "json" && e.starts_with("bundle verification failed:") {
+                let report = json!({"ok":false,"bundle":{"verified":false,"files":[]},"error":e});
+                output.stdout = format!("{report}\n");
+            }
+            return output;
+        }
     }
 
     if format == "json" {
@@ -629,7 +636,7 @@ fn cmd_doctor(args: &[String]) -> CliOutput {
         let guard = &payload["guard_defaults"];
         let fold = &payload["context_pack_defaults"];
         let mcp = &payload["mcp"];
-        let text = format!(
+        let mut text = format!(
             "{BIN_NAME} {VERSION}\n\
 workspace: {}\n\
 telemetry: configured={} langfuse_host={}\n\
@@ -668,6 +675,24 @@ context_pack: fold_max_bytes={} fold_max_lines={}\n",
             fold["fold_max_bytes"].as_u64().unwrap_or(16384),
             fold["fold_max_lines"].as_u64().unwrap_or(200),
         );
+        if let Some(files) = payload["bundle"]["files"].as_array() {
+            let bundle = &payload["bundle"];
+            text.push_str(&format!(
+                "bundle: {} verified={} sha256={}\n",
+                bundle["schema_version"].as_str().unwrap_or_default(),
+                bundle["verified"],
+                bundle["bundle_sha256"].as_str().unwrap_or_default()
+            ));
+            for file in files {
+                text.push_str(&format!(
+                    "  {} role={} bytes={} sha256={}\n",
+                    file["path"].as_str().unwrap_or_default(),
+                    file["role"].as_str().unwrap_or_default(),
+                    file["bytes"],
+                    file["sha256"].as_str().unwrap_or_default()
+                ));
+            }
+        }
         CliOutput::ok(text)
     }
 }
@@ -841,6 +866,8 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
             | "--base-url"
             | "--wire-api"
             | "--context-budget"
+            | "--system-prompt"
+            | "--max-steps"
             | "--fallback-model"
             | "--permission"
             | "--experience-store"
@@ -850,10 +877,7 @@ fn flag_spec(command: &str, name: &str) -> Option<bool> {
             | "--exp-max-chars"
             | "--exp-placement",
         )
-        | (
-            "run",
-            "--session" | "--complexity" | "--max-steps" | "--require-file" | "--require-cmd",
-        )
+        | ("run", "--session" | "--complexity" | "--require-file" | "--require-cmd")
         | ("serve", "--host" | "--port" | "--auth-token") => Some(true),
         _ => None,
     }

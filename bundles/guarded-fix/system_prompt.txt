@@ -1,0 +1,1 @@
+Preserve the user's existing changes. Keep credentials private. Never push to a remote. Remove temporary files you created. Report verification results concisely.

@@ -60,12 +60,15 @@ impl<'a> TurnTools<'a> {
         ctx.active_domain_scope
             .clone_from(&config.experience.active_domain_scope);
         ctx.bundled_tools.clone_from(&config.bundled_tools);
+        ctx.bundled_skills.clone_from(&config.skill_files);
         // Routed empty generations must also replace the previous leaf,
         // including after a switch to a more restrictive preset.
         let routed = config.bundle_routing.is_some();
-        if (ctx.allow_custom_tool || routed)
-            && (ctx.bundled_tools.is_some() || config.bundle_manifest_sha256.is_some())
-        {
+        // An implicit preset alone must not clear existing workspace assets.
+        // An explicit pin (including an empty generation) still replaces them.
+        let pinned = config.bundle_manifest_sha256.is_some()
+            && config.bundle_manifest_sha256 != config.implicit_default_sha256;
+        if (ctx.allow_custom_tool || routed) && (ctx.bundled_tools.is_some() || pinned) {
             let empty = openharness_tools::ToolsManifest::default();
             let manifest = ctx
                 .bundled_tools
@@ -85,9 +88,7 @@ impl<'a> TurnTools<'a> {
             ctx.agent_options
                 .insert("tools_mount_sha256".into(), digest.into());
         }
-        if (ctx.allow_lifecycle_hooks || routed)
-            && (ctx.bundled_hooks.is_some() || config.bundle_manifest_sha256.is_some())
-        {
+        if (ctx.allow_lifecycle_hooks || routed) && (ctx.bundled_hooks.is_some() || pinned) {
             let empty = openharness_tools::HooksManifest::default();
             let manifest = ctx
                 .bundled_hooks
@@ -178,6 +179,13 @@ impl<'a> TurnTools<'a> {
             schemas.retain(|s| SLIM_CORE_TOOLS.contains(&s.name.as_str()));
             if self.expose_custom_tool_in_slim {
                 schemas.push(openharness_tools::slim_custom_tool_schema());
+            }
+        }
+        // Apply verified text only to built-ins after the policy projection.
+        // Remote descriptors and all parameter schemas remain host-owned.
+        for tool in &mut schemas {
+            if let Some(description) = self.config.tool_descriptions.get(&tool.name) {
+                tool.description.clone_from(description);
             }
         }
         schemas.extend(

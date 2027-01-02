@@ -88,6 +88,35 @@ A default sidecar uses `guarded-fix` and requires approval for edits and shell c
 
 ---
 
+### Verified runtime snapshots
+
+`run`, `serve` and `doctor` select one of the three defaults from `bundles/<name>/` relative to the process working directory. If the directory is missing, the same verifier reads its embedded copy. A present but incomplete or corrupt directory fails verification. The sidecar pins verified bytes at startup. Restart it with the updated directory for new sessions. No rebuild is needed.
+
+For settings supported at multiple levels, the order from lowest to highest priority is **built-in default < verified snapshot (pinned or routed) < CLI option < HTTP session or turn option**. An explicit turn field wins over the session field for that turn. For example, a snapshot with `max_steps = 17`, a launch with `--max-steps 15`, a session with `"max_steps": 13` and a turn with `"max_steps": 11` yields 11 steps. A later turn without that field inherits 13. `--context-budget`, `--max-tokens`, `--system-prompt` and `--tool-surface` also override snapshot defaults.
+
+Security restrictions remain in force at every level. A pinned preset must match an explicit CLI selection. Strict hosts reject full permissions and conflicting CLI settings before launch. A conflicting HTTP request returns **403** with `policy_override_forbidden`. Routing preserves tighter host permissions, disabled tools, and command policy restrictions. The `[runtime]` limits in `policy.toml` are hard caps even when a request supplies a larger step budget. Only an explicit snapshot policy can enable recall.
+
+#### Preparing a v3 directory
+
+Start with a copy of `bundles/guarded-fix/`. The v3 manifest uses the twelve v2 fields with `"schema_version": "openharness.bundle.v3"`. Each entry in `files` has a canonical relative `path`, a `role`, its UTF-8 byte count `bytes` and lowercase `sha256`. Recalculate each changed entry, then set `bundle_sha256` to the SHA-256 of the compact JSON encoding of the entire `files` array with sorted object keys and unchanged array order. This verifies integrity. Use a trusted source for the snapshot.
+
+| Path | Role | Effect |
+| --- | --- | --- |
+| `preset.toml` | `preset` | Complete scenario definition. Includes permissions, tool surface, complexity, step and context budgets, optional high and low compaction watermarks, fold limits, guard thresholds, output limit, hygiene and command policy defaults. |
+| `system_prompt.txt` | `system_prompt` | Base system prompt. Takes precedence over an inline `default_system_prompt` in the same snapshot. |
+| `policy.toml` | `policy` | Preset pin, command policy, runtime caps and opt-in experience policy. |
+| `skills/<name>/SKILL.md` and supporting text files | `skills` | Register every file under `skills/` individually. A document needs YAML frontmatter with `name` and `description`. The model sees the catalog and can call the existing `read` tool with `{"file_path":"bundle://skills/<name>/SKILL.md"}`. Only verified bytes are accessible through this prefix. Symlinks, traversal and unlisted files are rejected. |
+| `tool_descriptions.json` | `tool_descriptions` | Optional map such as `{"read":{"description":"Read a source file."},"edit":"Replace text."}`. Only top-level description text for registered built-ins is accepted. Unknown names, schema fields and parameter changes fail verification. |
+
+To verify the directory offline and inspect each path, role, byte count and digest, run either command below.
+
+```sh
+openharness doctor --bundle bundles/guarded-fix
+openharness doctor --bundle bundles/guarded-fix --format json
+```
+
+The JSON inventory is in `bundle.files`. A checksum mismatch exits with code 2. Existing v1 and v2 directories keep their digest and named-preset semantics. A v1 global base can supply the library fallback. Routing manifests require v2 or v3. In a routed chain, child snapshots can replace the preset and prompt, override descriptions by tool name and replace Skill files by relative path.
+
 ### `GET /v1/policy`
 
 This read-only route uses the same authentication as other `/v1/*` routes and describes the host configuration. Session and turn restrictions do not change the response. The response excludes provider settings, credentials, command patterns, experience content and file paths.

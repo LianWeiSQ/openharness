@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use openharness_core::{BundleManifestV1, ExperienceBank, ToolSurface, VerifiedAssetBundle};
+use openharness_core::{
+    BundleManifestV1, ExperienceBank, SnapshotConfig, ToolSurface, VerifiedAssetBundle,
+    default_bundle, parse_ruleset,
+};
 use openharness_core::{
     DEFAULT_EXPERIENCE_STORE, ExperienceConfig, FallbackModel, ScenarioPreset, TelemetryConfig,
     scenario_preset,
@@ -205,7 +208,8 @@ pub(super) fn telemetry(workspace: &Path, args: &[String]) -> Result<TelemetryCo
 
 pub(super) struct Settings {
     pub cluster: ClusterSettings,
-    pub preset: Option<String>,
+    pub max_steps: Option<u64>,
+    pub system_prompt: Option<String>,
     pub provider: ProviderRequestConfig,
     pub fallbacks: Vec<FallbackModel>,
     pub context_budget: Option<u64>,
@@ -243,12 +247,6 @@ impl Settings {
         let defaults = WorkspaceDefaults::load(workspace)?;
         let telemetry = defaults.telemetry(args)?;
         let cluster = ClusterSettings::load(workspace, args, &defaults)?;
-        if cluster.strict
-            && flag_value(args, "--permission")
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("full"))
-        {
-            return Err("strict mode conflicts with --permission full".into());
-        }
         // Workspace settings alone never authorize recall.
         let mut experience = cluster.experience.clone().unwrap_or(ExperienceConfig {
             enabled: false,
@@ -280,7 +278,14 @@ impl Settings {
                 serde_json::from_value(raw.into()).map_err(|_| "invalid --exp-placement")?;
         }
         experience.validate()?;
-        let preset = cluster.preset.clone();
+        let max_steps = flag_value(args, "--max-steps")
+            .map(|s| {
+                s.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("invalid --max-steps (must be positive)")
+            })
+            .transpose()?;
         let context_budget = flag_value(args, "--context-budget")
             .map(|raw| raw.parse::<u64>().map_err(|_| "invalid --context-budget"))
             .transpose()?
@@ -358,7 +363,8 @@ impl Settings {
             disable_experience: args.iter().any(|arg| arg == "--no-experience"),
             experience,
             experience_store,
-            preset,
+            max_steps,
+            system_prompt: flag_value(args, "--system-prompt"),
             provider,
             fallbacks,
             context_budget,
@@ -454,7 +460,7 @@ pub(super) struct ClusterSettings {
     pub library: Option<Arc<openharness_core::BundleLibrary>>,
     pub runtime_policy: Option<openharness_core::BundleRuntimePolicy>,
     pub strict: bool,
-    pub preset: Option<String>,
+    pub snapshot: SnapshotConfig,
     pub tool_surface: Option<ToolSurface>,
     pub default_bash_timeout_ms: Option<u64>,
     pub turn_timeout_ms: Option<u64>,
@@ -524,22 +530,72 @@ impl ClusterSettings {
                         || !scenario_preset(s).is_ok_and(|p| p.permission_ruleset == "full")
                 })
             });
-        let selected = choose_preset(requested, strict_flag || defaults.strict)?;
-        let strict = selected.permission_ruleset != "full";
-        let preset = Some(selected.name.clone());
-        if let Some(b) = &bundle {
-            b.check_tools_policy(strict).map_err(|e| e.to_string())?;
-        }
-        if locked.is_some() && preset != locked {
+        let base = default_bundle(requested.as_deref().unwrap_or("default"))?;
+        if locked.is_some() && base.resolved_preset != locked {
             return Err("preset conflicts with verified bundle".into());
         }
-        let configured = bundle
+        let mut snapshot = base.snapshot.clone();
+        if let Some(b) = &bundle {
+            snapshot.overlay(&b.snapshot);
+            snapshot.validate_skills().map_err(|e| e.to_string())?;
+        }
+        let selected = snapshot.preset.as_ref().expect("validated default");
+        let permission =
+            parse_ruleset(&selected.permission_ruleset).ok_or("invalid permission_ruleset")?;
+        let strict = permission != openharness_core::PermissionRuleset::Full;
+        if (strict_flag || defaults.strict) && !strict {
+            return Err("strict mode conflicts with sandbox preset".into());
+        }
+        if strict
+            && flag_value(args, "--permission")
+                .as_deref()
+                .and_then(parse_ruleset)
+                .is_some_and(|requested| {
+                    !openharness_core::permission_allows_override(&permission, &requested)
+                })
+        {
+            return Err(format!(
+                "strict mode conflicts with --permission {}",
+                flag_value(args, "--permission").unwrap_or_default()
+            ));
+        }
+        let bundle = bundle
             .as_ref()
+            .or_else(|| library_dir.is_none().then_some(base));
+        if let Some(b) = bundle {
+            b.check_tools_policy(strict).map_err(|e| e.to_string())?;
+        }
+        let configured = bundle
             .and_then(|b| b.command_policy.clone())
+            .or_else(|| base.command_policy.clone())
             .or_else(|| defaults.command_policy.clone());
         // Command profiles remain independent of the three scenario presets.
         let profile = configured.as_ref().and_then(|p| p.profile.clone());
-        let policy = CommandPolicy::for_configuration(profile.as_deref(), configured)?;
+        let mut policy = CommandPolicy::for_configuration(profile.as_deref(), configured)?;
+        if let (Some(host), Some(selected)) = (&defaults.command_policy, &mut policy)
+            && host.enabled
+            && strict
+        {
+            let mut host =
+                CommandPolicy::for_configuration(host.profile.as_deref(), Some(host.clone()))?
+                    .expect("configured command policy");
+            // A profile-only offline pin can further restrict a default-deny
+            // host without adding any command. Keep its namespace lock and
+            // compare every capability, including disabled tools and limits.
+            if selected.profile.as_deref() == Some("airgap-diag")
+                && selected.rules.is_empty()
+                && host.rules.is_empty()
+            {
+                host.profile.clone_from(&selected.profile);
+                if selected.allowed_namespace_regex.is_none() {
+                    selected
+                        .allowed_namespace_regex
+                        .clone_from(&host.allowed_namespace_regex);
+                }
+            }
+            openharness_core::check_command_policy_override(&host, selected)
+                .map_err(|_| "strict mode conflicts with bundle command policy")?;
+        }
         let library = library_dir
             .as_deref()
             .map(|path| {
@@ -565,18 +621,13 @@ impl ClusterSettings {
         let bundled_hooks = bundle.as_ref().and_then(|b| b.hooks_manifest.clone());
         let bundled_tools = bundle.as_ref().and_then(|b| b.tools_manifest.clone());
         let experience = bundle.as_ref().and_then(|b| b.experience_config.clone());
-        let (manifest, bank) = match bundle {
-            Some(b) => (
-                Some(b.manifest),
-                Some(Arc::new(b.experience_bank.unwrap_or_default())),
-            ),
-            None => (None, None),
-        };
+        let manifest = bundle.map(|b| b.manifest.clone());
+        let bank = bundle.map(|b| Arc::new(b.experience_bank.clone().unwrap_or_default()));
         Ok(Self {
             library,
             runtime_policy,
             strict,
-            preset,
+            snapshot,
             tool_surface,
             default_bash_timeout_ms,
             turn_timeout_ms,
@@ -596,7 +647,10 @@ impl ClusterSettings {
         use serde_json::json;
         payload["tool_surface"] = json!(
             self.tool_surface
-                .unwrap_or_else(|| ToolSurface::for_preset(self.preset.as_deref()))
+                .or_else(|| self.snapshot.preset.as_ref().and_then(|p| p.tool_surface))
+                .unwrap_or_else(|| ToolSurface::for_preset(
+                    self.snapshot.preset.as_ref().map(|p| p.name.as_str())
+                ))
         );
         payload["default_bash_timeout_ms"] = json!(
             self.default_bash_timeout_ms
@@ -608,14 +662,19 @@ impl ClusterSettings {
             summary["verified"] = json!(true);
             payload["bundle_library"] = summary;
         }
-        if let Some(name) = &self.preset
-            && let Ok(preset) = scenario_preset(name)
-        {
+        if let Some(preset) = &self.snapshot.preset {
             payload["preset"] = json!(preset.name);
             payload["strict"] = json!(self.strict);
             payload["permission_ruleset"] = json!(preset.permission_ruleset);
             payload["context_pack_defaults"]["context_token_budget"] =
                 json!(preset.context_token_budget);
+            payload["context_pack_defaults"]["compaction_high_watermark_tokens"] =
+                json!(preset.compaction_high_watermark_tokens);
+            payload["guard_defaults"]["remaining_step_warn_threshold"] = json!(
+                preset
+                    .remaining_step_warn_threshold
+                    .unwrap_or(openharness_core::DEFAULT_REMAINING_STEP_WARN_THRESHOLD)
+            );
             payload["context_pack_defaults"]["compaction_low_watermark_tokens"] =
                 json!(preset.compaction_low_watermark_tokens);
             payload["max_output_tokens"] = json!(preset.max_output_tokens);
@@ -665,7 +724,7 @@ impl ClusterSettings {
             None => json!({"enabled": false}),
         };
         payload["bundle"] = json!(self.manifest.as_ref().map(|m| json!({
-            "verified": true, "lifecycle_hook_count": self.bundled_hooks.as_ref().map_or(0, |m|m.hooks.len()), "custom_tool_count": self.bundled_tools.as_ref().map_or(0, |m|m.tools.len()), "bundle_id": m.bundle_id, "version": m.version,
+            "verified": true, "schema_version": m.schema_version, "files": m.files, "lifecycle_hook_count": self.bundled_hooks.as_ref().map_or(0, |m|m.hooks.len()), "custom_tool_count": self.bundled_tools.as_ref().map_or(0, |m|m.tools.len()), "bundle_id": m.bundle_id, "version": m.version,
             "bundle_sha256": m.bundle_sha256, "parent_sha256": m.parent_sha256, "domain_scope": m.domain_scope,
         })));
         *payload = openharness_tools::SecretRedactor::new()

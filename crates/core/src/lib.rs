@@ -3059,6 +3059,7 @@ pub struct SkillDiscoveryReport {
 
 #[derive(Clone, Debug)]
 pub struct SkillRegistry {
+    verified: Option<BTreeMap<String, String>>,
     session_root: PathBuf,
     roots: Vec<String>,
     extra_roots: Vec<String>,
@@ -3081,6 +3082,21 @@ impl Default for SkillRegistryOptions {
 }
 
 impl SkillRegistry {
+    /// Discover only the UTF-8 files that passed bundle verification. Never
+    /// scan workspace/home roots or reopen a path supplied by a manifest.
+    #[must_use]
+    pub fn from_verified_files(files: BTreeMap<String, String>) -> Self {
+        Self {
+            verified: Some(files),
+            session_root: PathBuf::new(),
+            home_dir: PathBuf::new(),
+            roots: Vec::new(),
+            extra_roots: Vec::new(),
+            disabled_names: BTreeSet::new(),
+            include_builtin_skills: false,
+        }
+    }
+
     #[must_use]
     pub fn new(
         session_root: Option<impl Into<PathBuf>>,
@@ -3103,6 +3119,7 @@ impl SkillRegistry {
         options: SkillRegistryOptions,
     ) -> Self {
         Self {
+            verified: None,
             session_root: canonicalize_existing(
                 &session_root.map(Into::into).unwrap_or_else(|| {
                     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
@@ -3238,7 +3255,14 @@ impl SkillRegistry {
         let mut scanned_files = 0u64;
         for path in self.iter_skill_files() {
             scanned_files += 1;
-            let document = match load_skill_document(&path) {
+            let loaded = match &self.verified {
+                Some(files) => files
+                    .get(&path_to_string(&path))
+                    .ok_or_else(|| "invalid verified skill path".to_owned())
+                    .and_then(|text| parse_skill_document(&path, text)),
+                None => load_skill_document(&path),
+            };
+            let document = match loaded {
                 Ok(document) => document,
                 Err(error) => {
                     issues.push(SkillIssue {
@@ -3272,6 +3296,13 @@ impl SkillRegistry {
     }
 
     fn iter_skill_files(&self) -> Vec<PathBuf> {
+        if let Some(files) = &self.verified {
+            return files
+                .keys()
+                .filter(|path| path.ends_with("/SKILL.md"))
+                .map(PathBuf::from)
+                .collect();
+        }
         if !self.roots.is_empty() {
             let mut result = self.iter_explicit_skill_files();
             append_skill_roots(&self.session_root, &self.extra_roots, &mut result);
@@ -3356,7 +3387,11 @@ pub fn load_skill_document(path: impl AsRef<Path>) -> Result<SkillDocument, Stri
         return Err(format!("Skill file not found: {}", skill_path.display()));
     }
     let text = fs::read_to_string(&skill_path).map_err(io_error)?;
-    let parsed = parse_frontmatter(&text, &skill_path)?;
+    parse_skill_document(&skill_path, &text)
+}
+
+fn parse_skill_document(skill_path: &Path, text: &str) -> Result<SkillDocument, String> {
+    let parsed = parse_frontmatter(text, skill_path)?;
     let name = parsed
         .data
         .get("name")
@@ -3391,7 +3426,7 @@ pub fn load_skill_document(path: impl AsRef<Path>) -> Result<SkillDocument, Stri
     Ok(SkillDocument {
         name,
         description,
-        location: path_to_string(&skill_path),
+        location: path_to_string(skill_path),
         directory: path_to_string(skill_path.parent().unwrap_or_else(|| Path::new(""))),
         metadata,
         score: None,
@@ -3416,6 +3451,13 @@ pub fn render_skill_document(document: &SkillDocument, include_header: bool) -> 
 
 #[must_use]
 pub fn render_available_skills(skills: &[SkillInfo]) -> Option<String> {
+    render_skill_catalog(
+        skills,
+        "Use the skill tool to load a skill when a task matches its description.",
+    )
+}
+
+fn render_skill_catalog(skills: &[SkillInfo], instruction: &str) -> Option<String> {
     let mut described = skills
         .iter()
         .filter(|skill| skill_info_model_invocable(skill))
@@ -3427,7 +3469,7 @@ pub fn render_available_skills(skills: &[SkillInfo]) -> Option<String> {
     described.sort_by(|left, right| left.name.cmp(&right.name));
     let mut lines = vec![
         "Skills provide specialized instructions and workflows for specific tasks.".to_string(),
-        "Use the skill tool to load a skill when a task matches its description.".to_string(),
+        instruction.to_owned(),
         "<available_skills>".to_string(),
     ];
     for skill in described {

@@ -81,6 +81,9 @@ pub struct SidecarConfig {
     pub experience: ExperienceConfig,
     pub experience_store: PathBuf,
     pub preset: Option<String>,
+    pub snapshot: openharness_core::SnapshotConfig,
+    pub max_steps: Option<u64>,
+    pub system_prompt: Option<String>,
     pub tool_surface: Option<ToolSurface>,
     pub default_bash_timeout_ms: Option<u64>,
     pub turn_timeout_ms: Option<u64>,
@@ -108,6 +111,9 @@ impl SidecarConfig {
             experience: ExperienceConfig::default(),
             experience_store: DEFAULT_EXPERIENCE_STORE.into(),
             preset: Some("guarded-fix".into()),
+            snapshot: Default::default(),
+            max_steps: None,
+            system_prompt: None,
             tool_surface: None,
             default_bash_timeout_ms: None,
             turn_timeout_ms: None,
@@ -208,21 +214,37 @@ impl SharedState {
             config.default_bash_timeout_ms,
             config.turn_timeout_ms,
         )?;
-        let preset =
-            openharness_core::scenario_preset(config.preset.as_deref().unwrap_or("default"))?;
+        let base = openharness_core::default_bundle(config.preset.as_deref().unwrap_or("default"))?;
+        if config.snapshot.preset.is_none() {
+            let mut snapshot = base.snapshot.clone();
+            snapshot.overlay(&config.snapshot);
+            config.snapshot = snapshot;
+        }
+        let preset = config.snapshot.preset.as_ref().expect("validated preset");
+        let permission = openharness_core::parse_ruleset(&preset.permission_ruleset)
+            .ok_or("invalid preset permission_ruleset")?;
         if config.strict
-            && (preset.permission_ruleset == "full"
-                || config.permission_override == Some(PermissionRuleset::Full))
+            && (permission == PermissionRuleset::Full
+                || config
+                    .permission_override
+                    .as_ref()
+                    .is_some_and(|r| !openharness_core::permission_allows_override(&permission, r)))
         {
-            return Err("strict mode conflicts with full permissions".into());
+            return Err(
+                "strict mode conflicts with full permissions or a wider permission override".into(),
+            );
         }
         config.preset = Some(preset.name.clone());
+        config.permission_ruleset = permission;
         config.experience.enabled &= !config.disable_experience
             && config.bundle_manifest_sha256.is_some()
             && config.experience_bank.is_some();
         config.command_policy = CommandPolicy::for_configuration(
-            config.preset.as_deref(),
-            config.command_policy.take(),
+            preset.command_policy_profile.as_deref(),
+            config
+                .command_policy
+                .take()
+                .or_else(|| base.command_policy.clone()),
         )?
         .filter(|p| p.enabled);
         config.experience.validate()?;
@@ -827,7 +849,7 @@ fn policy_summary(config: &SidecarConfig) -> Value {
     let active = config.command_policy.as_ref();
     let mut summary = json!({
         "enabled": active.is_some(), "host_locked": active.is_some() || config.strict || config.bundle_library.is_some(), "strict": config.strict, "preset": config.preset,
-        "tool_surface": config.tool_surface.unwrap_or_else(|| ToolSurface::for_preset(config.preset.as_deref())),
+        "tool_surface": config.tool_surface.or_else(|| config.snapshot.preset.as_ref().and_then(|p|p.tool_surface)).unwrap_or_else(|| ToolSurface::for_preset(config.preset.as_deref())),
         "default_bash_timeout_ms": config.default_bash_timeout_ms.unwrap_or(openharness_tools::DEFAULT_BASH_TIMEOUT_MS),
         "turn_timeout_ms": config.turn_timeout_ms,
         "bundle_library":config.bundle_library.as_ref().map(|lib|lib.summary()),

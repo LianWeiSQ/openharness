@@ -280,6 +280,16 @@ pub struct TurnConfig {
     pub preset: Option<String>,
     #[serde(default)]
     pub tool_surface: Option<ToolSurface>,
+    #[serde(skip)]
+    pub(crate) preset_tool_surface: Option<ToolSurface>,
+    #[serde(skip)]
+    pub(crate) implicit_default_sha256: Option<String>,
+    #[serde(skip)]
+    pub(crate) tool_descriptions: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) skill_files: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) skill_catalog: Option<String>,
     #[serde(default)]
     pub default_bash_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -321,6 +331,7 @@ impl TurnConfig {
     #[must_use]
     pub fn effective_tool_surface(&self) -> ToolSurface {
         self.tool_surface
+            .or(self.preset_tool_surface)
             .unwrap_or_else(|| ToolSurface::for_preset(self.preset.as_deref()))
     }
 
@@ -383,6 +394,11 @@ impl TurnConfig {
             system_prompt: None,
             preset: None,
             tool_surface: None,
+            preset_tool_surface: None,
+            implicit_default_sha256: None,
+            tool_descriptions: BTreeMap::new(),
+            skill_files: BTreeMap::new(),
+            skill_catalog: None,
             default_bash_timeout_ms: None,
             turn_timeout_ms: None,
             command_policy: None,
@@ -403,7 +419,11 @@ impl TurnConfig {
             compaction: None,
             permission_ruleset: default_permission_ruleset(),
         };
-        turn.apply_preset("default").expect("built-in default");
+        // CLI and HTTP validate their selected snapshot before constructing a
+        // turn. A broken, unrelated default must not panic an embedder.
+        if turn.apply_preset("default").is_err() {
+            turn.permission_ruleset = PermissionRuleset::None;
+        }
         turn
     }
 }
@@ -552,7 +572,13 @@ pub fn run_leased_turn_with_exporter(
         })
         .transpose()?;
     let prompt = redactor.redact(&config.prompt);
-    let system = config.system_prompt.as_deref().map(|s| redactor.redact(s));
+    let mut system = config.system_prompt.clone();
+    if let Some(catalog) = &config.skill_catalog {
+        let text = system.get_or_insert_with(String::new);
+        text.push_str("\n\n");
+        text.push_str(catalog);
+    }
+    let system = system.as_deref().map(|s| redactor.redact(s));
     let mut protection = KernelProtection {
         active_bundle_sha256: config.bundle_manifest_sha256.clone(),
         parent_sha256: config.parent_sha256.clone(),

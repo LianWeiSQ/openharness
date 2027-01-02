@@ -1,5 +1,5 @@
 {
-  "schema_version": "openharness.bundle.v2",
+  "schema_version": "openharness.bundle.v3",
   "bundle_id": "sandbox",
   "version": "0.4.0",
   "domain": "global",
@@ -13,15 +13,21 @@
     {
       "path": "preset.toml",
       "role": "preset",
-      "bytes": 423,
-      "sha256": "f77346c829801eb3234548bb15940c437a7cd826ff77a1da9760f4f3f673ef4e"
+      "bytes": 522,
+      "sha256": "c6c9e00324385b48747a9d17feff2276d8e6cdc63b326ef1454cd4241626f851"
     },
     {
       "path": "system_prompt.txt",
       "role": "system_prompt",
       "bytes": 1460,
       "sha256": "c31a62ff5cb7aed06568741ca75e3b03f9805b63e57d13a6085453ecc1d65586"
+    },
+    {
+      "path": "policy.toml",
+      "role": "policy",
+      "bytes": 49,
+      "sha256": "03dc62eea0ba1c417c6b6e38ed8752d6e0c4617fe425154b9cc80058561b1d83"
     }
   ],
-  "bundle_sha256": "f11dc56d435c5935161289a29280f6999d5d519e0a4d572462fe6c8a0e2dffd2"
+  "bundle_sha256": "2874ef52ef0df1c089f752219e0a1fd57dbbc3872fe54edb4242fb0a0ff5adee"
 }

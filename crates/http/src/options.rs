@@ -240,6 +240,10 @@ fn policy_layer(
         "max_before_finish_vetoes_per_turn",
         "bundle",
         "bundle_manifest_sha256",
+        "snapshot",
+        "tool_descriptions",
+        "skills",
+        "skill_files",
         "bundle_library",
         "routing_manifest",
         "routed_bundle_sha256",
@@ -370,13 +374,6 @@ fn check_host(
         let expected = config
             .permission_override
             .clone()
-            .or_else(|| {
-                config
-                    .preset
-                    .as_deref()
-                    .and_then(|s| scenario_preset(s).ok())
-                    .and_then(|p| parse_ruleset(&p.permission_ruleset))
-            })
             .unwrap_or_else(|| config.permission_ruleset.clone());
         if options
             .preset
@@ -461,14 +458,20 @@ pub(super) fn prepare_turn(
     turn.trace_id = options.trace_id;
     turn.recalled_experience_ids = options.recalled_experience_ids.unwrap_or_default();
     turn.permission_ruleset = config.permission_ruleset.clone();
-    if let Some(name) = options.preset.as_ref().or(config.preset.as_ref()) {
+    if let Some(name) = options
+        .preset
+        .as_ref()
+        .filter(|name| Some(*name) != config.preset.as_ref())
+    {
         turn.apply_preset(name)?;
+    } else {
+        turn.apply_snapshot(&config.snapshot)?;
     }
     turn.strict = config.strict;
     turn.bundled_tools.clone_from(&config.bundled_tools);
     turn.bundled_hooks.clone_from(&config.bundled_hooks);
     turn.parent_sha256.clone_from(&config.parent_sha256);
-    turn.command_policy = policy;
+    turn.command_policy = policy.or(turn.command_policy);
     turn.bundle_manifest_sha256
         .clone_from(&config.bundle_manifest_sha256);
     if let Some(ruleset) = options
@@ -515,7 +518,7 @@ pub(super) fn prepare_turn(
             .complexity
             .as_deref()
             .and_then(TaskComplexity::parse),
-        options.max_steps,
+        options.max_steps.or(config.max_steps),
     );
     if let Some(runtime) = runtime_policy {
         runtime.apply(&mut turn);
@@ -546,7 +549,10 @@ pub(super) fn prepare_turn(
         turn.handover_hygiene.check_git_hygiene = v;
     }
     turn.handover_hygiene.allow_test_file_edits = options.allow_test_file_edits.unwrap_or_default();
-    turn.system_prompt = options.system_prompt.or(turn.system_prompt);
+    turn.system_prompt = options
+        .system_prompt
+        .or_else(|| config.system_prompt.clone())
+        .or(turn.system_prompt);
     turn.mcp = config.mcp.clone();
 
     let mut provider = config.provider.clone();
